@@ -1,0 +1,678 @@
+diff --git a/i18n/gettexttest/gettext_test.go b/i18n/gettexttest/gettext_test.go
+new file mode 100644
+index 0000000..c663b30
+--- /dev/null
++++ b/i18n/gettexttest/gettext_test.go
+@@ -0,0 +1,672 @@
++package gettexttest_test
++
++import (
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"maps"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"testing"
++	"testing/fstest"
++	texttemplate "text/template"
++
++	"github.com/nicksnyder/go-i18n/v2/i18n"
++	"github.com/nicksnyder/go-i18n/v2/i18n/template"
++	"golang.org/x/text/language"
++)
++
++const (
++	singularFirst  = "nplurals=2; plural=(n != 1);"
++	singularSecond = "nplurals=2; plural=(n == 1);"
++)
++
++type catalogFormat struct {
++	extension string
++	byteOrder binary.ByteOrder
++}
++
++var (
++	po             = catalogFormat{extension: ".po"}
++	littleEndianMO = catalogFormat{extension: ".mo", byteOrder: binary.LittleEndian}
++	bigEndianMO    = catalogFormat{extension: ".mo", byteOrder: binary.BigEndian}
++)
++
++type catalogEntry struct {
++	id, context, pluralID string
++	translations          []string
++}
++
++func singular(id, translation string) catalogEntry {
++	return catalogEntry{id: id, translations: []string{translation}}
++}
++
++func plural(id, pluralID string, translations ...string) catalogEntry {
++	return catalogEntry{id: id, pluralID: pluralID, translations: translations}
++}
++
++func header(locale, forms string) string {
++	result := "Content-Type: text/plain; charset=UTF-8\n"
++	if locale != "" {
++		result += "Language: " + locale + "\n"
++	}
++	if forms != "" {
++		result += "Plural-Forms: " + forms + "\n"
++	}
++	return result
++}
++
++func poHeader(headerText string) string {
++	return fmt.Sprintf("msgid \"\"\nmsgstr %q\n\n", headerText)
++}
++
++func catalog(format catalogFormat, headerText string, entries ...catalogEntry) []byte {
++	if format.byteOrder == nil {
++		var out strings.Builder
++		out.WriteString(poHeader(headerText))
++		for _, entry := range entries {
++			if entry.context != "" {
++				fmt.Fprintf(&out, "msgctxt %q\n", entry.context)
++			}
++			fmt.Fprintf(&out, "msgid %q\n", entry.id)
++			if entry.pluralID == "" {
++				fmt.Fprintf(&out, "msgstr %q\n\n", entry.translations[0])
++				continue
++			}
++			fmt.Fprintf(&out, "msgid_plural %q\n", entry.pluralID)
++			for slot, translation := range entry.translations {
++				fmt.Fprintf(&out, "msgstr[%d] %q\n", slot, translation)
++			}
++			out.WriteByte('\n')
++		}
++		return []byte(out.String())
++	}
++
++	records := []moRecord{{original: "", translation: headerText}}
++	for _, entry := range entries {
++		original := entry.id
++		if entry.context != "" {
++			original = entry.context + "\x04" + original
++		}
++		if entry.pluralID != "" {
++			original += "\x00" + entry.pluralID
++		}
++		records = append(records, moRecord{original, strings.Join(entry.translations, "\x00")})
++	}
++	return revisionZeroMO(format.byteOrder, records)
++}
++
++type moRecord struct {
++	original, translation string
++}
++
++// GNU gettext 1.0, "The Format of GNU MO Files", describes the parallel
++// descriptor tables, lexicographic originals, and optional hash table.
++func revisionZeroMO(order binary.ByteOrder, records []moRecord, hashTable ...uint32) []byte {
++	slices.SortFunc(records, func(a, b moRecord) int {
++		return strings.Compare(a.original, b.original)
++	})
++	const originals = 28
++	translations := originals + 8*len(records)
++	endOfDescriptors := translations + 8*len(records)
++	var hashOffset uint32
++	if len(hashTable) > 0 {
++		hashOffset = uint32(endOfDescriptors)
++	}
++	data := make([]byte, endOfDescriptors+4*len(hashTable))
++	for i, field := range []uint32{0x950412de, 0, uint32(len(records)), originals, uint32(translations), uint32(len(hashTable)), hashOffset} {
++		order.PutUint32(data[4*i:], field)
++	}
++	for i, slot := range hashTable {
++		order.PutUint32(data[endOfDescriptors+4*i:], slot)
++	}
++	appendString := func(descriptor int, value string) {
++		order.PutUint32(data[descriptor:], uint32(len(value)))
++		order.PutUint32(data[descriptor+4:], uint32(len(data)))
++		data = append(data, value...)
++		data = append(data, 0)
++	}
++	for i, record := range records {
++		appendString(originals+8*i, record.original)
++	}
++	for i, record := range records {
++		appendString(translations+8*i, record.translation)
++	}
++	return data
++}
++
++func loadFS(bundle *i18n.Bundle, path string, data []byte) error {
++	_, err := bundle.LoadMessageFileFS(fstest.MapFS{
++		path: &fstest.MapFile{Data: data},
++	}, path)
++	return err
++}
++
++func requireLoadFS(t *testing.T, bundle *i18n.Bundle, path string, data []byte) {
++	t.Helper()
++	if err := loadFS(bundle, path, data); err != nil {
++		t.Fatalf("LoadMessageFileFS(%q): %v", path, err)
++	}
++}
++
++func requireTranslation(t *testing.T, localizer *i18n.Localizer, config i18n.LocalizeConfig, want string, wantTag language.Tag, wantMissing *i18n.MessageNotFoundErr) {
++	t.Helper()
++	got, tag, err := localizer.LocalizeWithTag(&config)
++	if got != want || tag != wantTag {
++		t.Fatalf("LocalizeWithTag(%q, count %v) = (%q, %s, %v), want text %q and tag %s",
++			config.MessageID, config.PluralCount, got, tag, err, want, wantTag)
++	}
++	if wantMissing == nil {
++		if err != nil {
++			t.Fatalf("LocalizeWithTag(%q, count %v): %v", config.MessageID, config.PluralCount, err)
++		}
++		return
++	}
++	var missing *i18n.MessageNotFoundErr
++	if !errors.As(err, &missing) || *missing != *wantMissing {
++		t.Fatalf("LocalizeWithTag(%q, count %v) error = %v, want %v", config.MessageID, config.PluralCount, err, wantMissing)
++	}
++}
++
++func TestGettextUTF8TemplateFromPOFile(t *testing.T) {
++	requireUTF8Template(t, po, true)
++}
++
++func TestGettextUTF8TemplateFromLittleEndianMOFile(t *testing.T) {
++	requireUTF8Template(t, littleEndianMO, true)
++}
++
++func TestGettextUTF8TemplateFromBigEndianMOFS(t *testing.T) {
++	requireUTF8Template(t, bigEndianMO, false)
++}
++
++func requireUTF8Template(t *testing.T, format catalogFormat, hostFS bool) {
++	t.Helper()
++	bundle := i18n.NewBundle(language.English)
++	data := catalog(format, header("fr", ""), singular("Résumé", "Résumé de {{.Name}} — prêt"))
++	name := "django.fr" + format.extension
++	if hostFS {
++		path := filepath.Join(t.TempDir(), name)
++		if err := os.WriteFile(path, data, 0600); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := bundle.LoadMessageFile(path); err != nil {
++			t.Fatalf("LoadMessageFile(%q): %v", name, err)
++		}
++	} else {
++		requireLoadFS(t, bundle, "locale/"+name, data)
++	}
++	requireTranslation(t, i18n.NewLocalizer(bundle, "fr"), i18n.LocalizeConfig{
++		MessageID: "Résumé", TemplateData: map[string]string{"Name": "Élodie"},
++	}, "Résumé de Élodie — prêt", language.French, nil)
++}
++
++func TestGettextLoadsMOWithHashTable(t *testing.T) {
++	bundle := i18n.NewBundle(language.English)
++	// Modulo three, the GNU hashes of the empty string and "OK" are 0 and 1.
++	// Nonempty hash slots hold one-based indexes into the original string table.
++	data := revisionZeroMO(binary.LittleEndian, []moRecord{
++		{original: "", translation: header("fr", "")},
++		{original: "OK", translation: "D’accord"},
++	}, 1, 2, 0)
++	requireLoadFS(t, bundle, "fr.mo", data)
++	requireTranslation(t, i18n.NewLocalizer(bundle, "fr"), i18n.LocalizeConfig{MessageID: "OK"}, "D’accord", language.French, nil)
++}
++
++func TestGettextPOHeaderLanguageOverridesFilename(t *testing.T) {
++	requireLanguageHeaderPrecedence(t, po, "fr", "fr", "Compte")
++}
++
++func TestGettextPOHeaderPreservesSerbianLatinScript(t *testing.T) {
++	const id = "Save"
++	cyrillic := language.MustParse("sr-Cyrl-RS")
++	latin := language.MustParse("sr-Latn-RS")
++	bundle := i18n.NewBundle(language.English)
++	bundle.MustAddMessages(cyrillic, &i18n.Message{ID: id, Other: "Сачувај"})
++
++	// GNU gettext 1.0 documents sr_RS@latin as Serbian written in Latin script.
++	requireLoadFS(t, bundle, "locale/django.sr-Cyrl-RS.po",
++		catalog(po, header("sr_RS@latin", ""), singular(id, "Sačuvaj")))
++
++	config := i18n.LocalizeConfig{MessageID: id}
++	requireTranslation(t, i18n.NewLocalizer(bundle, "sr-Latn-RS"), config, "Sačuvaj", latin, nil)
++	requireTranslation(t, i18n.NewLocalizer(bundle, "sr-Cyrl-RS"), config, "Сачувај", cyrillic, nil)
++}
++
++func TestGettextMORegionalHeaderLanguageOverridesFilename(t *testing.T) {
++	requireLanguageHeaderPrecedence(t, bigEndianMO, "pt_BR", "pt-BR", "Conta")
++}
++
++func requireLanguageHeaderPrecedence(t *testing.T, format catalogFormat, locale, wantLocale, want string) {
++	t.Helper()
++	bundle := i18n.NewBundle(language.English)
++	const id = "Account"
++	bundle.MustAddMessages(language.Spanish, &i18n.Message{ID: id, Other: "Cuenta"})
++	requireLoadFS(t, bundle, "locale/django.es"+format.extension, catalog(format, header(locale, ""), singular(id, want)))
++	config := i18n.LocalizeConfig{MessageID: id}
++	requireTranslation(t, i18n.NewLocalizer(bundle, wantLocale), config, want, language.MustParse(wantLocale), nil)
++	requireTranslation(t, i18n.NewLocalizer(bundle, "es"), config, "Cuenta", language.Spanish, nil)
++}
++
++func TestGettextPOAbsentLanguageUsesDottedFilename(t *testing.T) {
++	bundle := i18n.NewBundle(language.English)
++	requireLoadFS(t, bundle, "locale/django.fr.po", catalog(po, header("", ""), singular("Account", "Compte")))
++	requireTranslation(t, i18n.NewLocalizer(bundle, "fr"), i18n.LocalizeConfig{MessageID: "Account"}, "Compte", language.French, nil)
++}
++
++func TestGettextMOEmptyLanguageUsesBasename(t *testing.T) {
++	bundle := i18n.NewBundle(language.English)
++	requireLoadFS(t, bundle, "locale/fr.mo", catalog(littleEndianMO, header("", "")+"Language: \n", singular("Account", "Compte")))
++	requireTranslation(t, i18n.NewLocalizer(bundle, "fr"), i18n.LocalizeConfig{MessageID: "Account"}, "Compte", language.French, nil)
++}
++
++func TestGettextPOContinuesMsgidAndMsgstrAcrossLines(t *testing.T) {
++	const entry = `#. The account's return link.
++#: account.html:12
++msgid ""
++"Back to "
++"your account"
++msgstr ""
++"Retour à "
++"votre compte"
++`
++	requirePOQuotedStrings(t, entry, "Back to your account", "Retour à votre compte")
++}
++
++func TestGettextPODecodesQuotedStringEscapes(t *testing.T) {
++	const entry = `msgid "Print \"summary\"\nand \\ logs"
++msgstr "Imprimer \"résumé\"\net \\ journaux\tterminé"
++`
++	requirePOQuotedStrings(t, entry, "Print \"summary\"\nand \\ logs", "Imprimer \"résumé\"\net \\ journaux\tterminé")
++}
++
++func requirePOQuotedStrings(t *testing.T, entry, id, want string) {
++	t.Helper()
++	bundle := i18n.NewBundle(language.English)
++	requireLoadFS(t, bundle, "fr.po", []byte(poHeader(header("fr", ""))+entry))
++	requireTranslation(t, i18n.NewLocalizer(bundle, "fr"), i18n.LocalizeConfig{MessageID: id}, want, language.French, nil)
++}
++
++func TestGettextPOSharesMsgidAcrossContexts(t *testing.T) {
++	requireDistinctContexts(t, po)
++}
++
++func TestGettextMOSharesMsgidAcrossContexts(t *testing.T) {
++	requireDistinctContexts(t, bigEndianMO)
++}
++
++func requireDistinctContexts(t *testing.T, format catalogFormat) {
++	t.Helper()
++	bundle := i18n.NewBundle(language.English)
++	requireLoadFS(t, bundle, "fr"+format.extension, catalog(format, header("fr", ""),
++		singular("Open", "Ouvrir"),
++		catalogEntry{id: "Open", context: "status", translations: []string{"Ouvert"}},
++		catalogEntry{id: "Open", context: "sign", translations: []string{"Ouverture"}},
++	))
++	localizer := i18n.NewLocalizer(bundle, "fr")
++	requireTranslation(t, localizer, i18n.LocalizeConfig{MessageID: "Open"}, "Ouvrir", language.French, nil)
++	requireTranslation(t, localizer, i18n.LocalizeConfig{MessageID: "status\x04Open"}, "Ouvert", language.French, nil)
++	requireTranslation(t, localizer, i18n.LocalizeConfig{MessageID: "sign\x04Open"}, "Ouverture", language.French, nil)
++}
++
++func TestGettextPOEmptyContextDiffersFromAbsentContext(t *testing.T) {
++	bundle := i18n.NewBundle(language.English)
++	requireLoadFS(t, bundle, "fr.po", []byte(poHeader(header("fr", ""))+`msgid "Open"
++msgstr "Ouvrir"
++
++msgctxt ""
++msgid "Open"
++msgstr "Ouvert"
++`))
++	localizer := i18n.NewLocalizer(bundle, "fr")
++	requireTranslation(t, localizer, i18n.LocalizeConfig{MessageID: "\x04Open"}, "Ouvert", language.French, nil)
++	requireTranslation(t, localizer, i18n.LocalizeConfig{MessageID: "Open"}, "Ouvrir", language.French, nil)
++}
++
++func TestGettextMOPluralUsesContextualSingularID(t *testing.T) {
++	bundle := i18n.NewBundle(language.English)
++	entry := plural("draft", "drafts", "brouillon", "brouillons")
++	entry.context = "email"
++	requireLoadFS(t, bundle, "fr.mo", catalog(littleEndianMO, header("fr", singularFirst),
++		entry, catalogEntry{id: "drafts", context: "email", translations: []string{"Mes brouillons"}},
++	))
++	localizer := i18n.NewLocalizer(bundle, "fr")
++	requireTranslation(t, localizer, i18n.LocalizeConfig{MessageID: "email\x04draft", PluralCount: 3}, "brouillons", language.French, nil)
++	requireTranslation(t, localizer, i18n.LocalizeConfig{MessageID: "email\x04drafts"}, "Mes brouillons", language.French, nil)
++}
++
++func TestGettextPOCountOneCanSelectSecondSlot(t *testing.T) {
++	requirePluralTranslation(t, po, "pt", singularSecond, 1, "arquivo", "arquivos", "arquivo")
++}
++
++func TestGettextMOCountOneCanSelectSecondSlot(t *testing.T) {
++	requirePluralTranslation(t, bigEndianMO, "pt", singularSecond, 1, "arquivo", "arquivos", "arquivo")
++}
++
++func TestGettextPOOmittedCountSelectsFirstSlot(t *testing.T) {
++	requirePluralTranslation(t, po, "fr", singularFirst, nil, "un fichier", "un fichier", "des fichiers")
++}
++
++func TestGettextMOOmittedCountSelectsFirstSlot(t *testing.T) {
++	requirePluralTranslation(t, littleEndianMO, "fr", singularFirst, nil, "un fichier", "un fichier", "des fichiers")
++}
++
++func TestGettextExplicitZeroEvaluatesPluralRule(t *testing.T) {
++	requirePluralTranslation(t, bigEndianMO, "fr", singularFirst, 0, "des fichiers", "un fichier", "des fichiers")
++}
++
++const polishPluralForms = "nplurals=3; plural=(n == 1 ? 0 : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? 1 : 2);"
++
++func TestGettextPolishPluralSelectsFewAfterTwenty(t *testing.T) {
++	requirePluralTranslation(t, po, "pl", polishPluralForms, 22, "pliki", "plik", "pliki", "plików")
++}
++
++func TestGettextPolishPluralTeenExceptionSelectsThirdSlot(t *testing.T) {
++	requirePluralTranslation(t, littleEndianMO, "pl", polishPluralForms, 12, "plików", "plik", "pliki", "plików")
++}
++
++func TestGettextPluralRuleShortCircuitsDivisionByZero(t *testing.T) {
++	// At zero the right operand must be skipped, leaving the result true.
++	const forms = "nplurals=2; plural=(n == 0 || 12 / n >= 2);"
++	requirePluralTranslation(t, po, "fr", forms, 0, "des fichiers", "un fichier", "des fichiers")
++}
++
++func TestGettextLargeIntegerPreservesRemainder(t *testing.T) {
++	const forms = "nplurals=2; plural=n % 2;"
++	requirePluralTranslation(t, littleEndianMO, "fr", forms, int64(9007199254740993),
++		"nombre impair", "nombre pair", "nombre impair")
++}
++
++func TestGettextCatalogCanHaveSinglePluralForm(t *testing.T) {
++	requirePluralTranslation(t, bigEndianMO, "ja", "nplurals=1; plural=0;", 42, "ファイル", "ファイル")
++}
++
++func TestGettextSixFormCatalogCanSelectLastSlot(t *testing.T) {
++	const forms = "nplurals=6; plural=(n == 0 ? 0 : n == 1 ? 1 : n == 2 ? 2 : n % 100 >= 3 && n % 100 <= 10 ? 3 : n % 100 >= 11 && n % 100 <= 99 ? 4 : 5);"
++	requirePluralTranslation(t, po, "ar", forms, 102, "ملف آخر", "لا ملفات", "ملف", "ملفان", "ملفات", "ملفًا", "ملف آخر")
++}
++
++func requirePluralTranslation(t *testing.T, format catalogFormat, locale, forms string, count any, want string, translations ...string) {
++	t.Helper()
++	bundle := i18n.NewBundle(language.English)
++	requireLoadFS(t, bundle, "django."+locale+format.extension,
++		catalog(format, header(locale, forms), plural("file", "files", translations...)))
++	requireTranslation(t, i18n.NewLocalizer(bundle, locale), i18n.LocalizeConfig{
++		MessageID: "file", PluralCount: count,
++	}, want, language.MustParse(locale), nil)
++}
++
++func TestGettextPOFuncsRenderSelectedPluralForm(t *testing.T) {
++	requireTemplateRendering(t, po, plural("cart", "carts", "Panier", "Paniers de {{upper .Name}}"),
++		i18n.LocalizeConfig{
++			PluralCount: 2, TemplateData: map[string]string{"Name": "Ana"},
++			Funcs: texttemplate.FuncMap{"upper": strings.ToUpper},
++		}, "Paniers de ANA")
++}
++
++func TestGettextMOCustomParserCanKeepTemplateLiteral(t *testing.T) {
++	requireTemplateRendering(t, littleEndianMO, singular("cart", "Panier de {{.Name}}"),
++		i18n.LocalizeConfig{
++			TemplateParser: template.IdentityParser{}, TemplateData: map[string]string{"Name": "Ana"},
++		}, "Panier de {{.Name}}")
++}
++
++func TestGettextExplicitTemplateDataSuppliesDisplayedCount(t *testing.T) {
++	requireTemplateRendering(t, po, plural("cart", "carts", "un panier", "{{.PluralCount}} paniers"),
++		i18n.LocalizeConfig{
++			PluralCount: 2, TemplateData: map[string]string{"PluralCount": "deux"},
++		}, "deux paniers")
++}
++
++func TestGettextImplicitTemplateDataIncludesPluralCount(t *testing.T) {
++	requireTemplateRendering(t, bigEndianMO, plural("cart", "carts", "un panier", "{{.PluralCount}} paniers"),
++		i18n.LocalizeConfig{PluralCount: 3}, "3 paniers")
++}
++
++func requireTemplateRendering(t *testing.T, format catalogFormat, entry catalogEntry, config i18n.LocalizeConfig, want string) {
++	t.Helper()
++	bundle := i18n.NewBundle(language.English)
++	requireLoadFS(t, bundle, "fr"+format.extension, catalog(format, header("fr", singularFirst), entry))
++	config.MessageID = entry.id
++	requireTranslation(t, i18n.NewLocalizer(bundle, "fr"), config, want, language.French, nil)
++}
++
++func TestGettextCatalogsForSameTagKeepDistinctPluralRules(t *testing.T) {
++	bundle := i18n.NewBundle(language.English)
++	requireLoadFS(t, bundle, "clicks.fr.po",
++		catalog(po, header("fr", singularSecond), plural("click", "clicks", "clics", "un clic")))
++	requireLoadFS(t, bundle, "views.fr.mo",
++		catalog(littleEndianMO, header("fr", singularFirst), plural("view", "views", "une vue", "vues")))
++	localizer := i18n.NewLocalizer(bundle, "fr")
++	requireTranslation(t, localizer, i18n.LocalizeConfig{MessageID: "click", PluralCount: 1}, "un clic", language.French, nil)
++	requireTranslation(t, localizer, i18n.LocalizeConfig{MessageID: "view", PluralCount: 1}, "une vue", language.French, nil)
++}
++
++func TestGettextReplacementUsesNewCatalogRule(t *testing.T) {
++	bundle := i18n.NewBundle(language.English)
++	localizer := i18n.NewLocalizer(bundle, "fr")
++	config := i18n.LocalizeConfig{MessageID: "click", PluralCount: 1}
++	requireLoadFS(t, bundle, "old.fr.mo",
++		catalog(bigEndianMO, header("fr", singularFirst), plural("click", "clicks", "un clic", "des clics")))
++	requireTranslation(t, localizer, config, "un clic", language.French, nil)
++	requireLoadFS(t, bundle, "new.fr.po",
++		catalog(po, header("fr", singularSecond), plural("click", "clicks", "clics détectés", "clic détecté")))
++	requireTranslation(t, localizer, config, "clic détecté", language.French, nil)
++}
++
++func TestGettextSameTagNativeMessageKeepsNativePluralRule(t *testing.T) {
++	bundle := i18n.NewBundle(language.English)
++	requireLoadFS(t, bundle, "en.json", []byte(`{"view":{"one":"one view","other":"many views"}}`))
++	requireLoadFS(t, bundle, "en.po",
++		catalog(po, header("en", singularSecond), plural("click", "clicks", "clicks", "one click")))
++	localizer := i18n.NewLocalizer(bundle, "en")
++	requireTranslation(t, localizer, i18n.LocalizeConfig{
++		MessageID: "click", PluralCount: 1,
++	}, "one click", language.English, nil)
++	requireTranslation(t, localizer, i18n.LocalizeConfig{
++		MessageID: "view", PluralCount: 1,
++	}, "one view", language.English, nil)
++}
++
++func TestGettextEmptyPOSlotFallsBackToMOCatalogRule(t *testing.T) {
++	bundle := i18n.NewBundle(language.English)
++	requireLoadFS(t, bundle, "en.mo", catalog(bigEndianMO, header("en", singularSecond),
++		plural("notice", "notices", "multiple notices", "{{.PluralCount}} notice")))
++	requireLoadFS(t, bundle, "fr.po", catalog(po, header("fr", singularFirst),
++		plural("notice", "notices", "", "des avis")))
++	requireTranslation(t, i18n.NewLocalizer(bundle, "fr"), i18n.LocalizeConfig{
++		MessageID: "notice", PluralCount: 1,
++	}, "1 notice", language.English, &i18n.MessageNotFoundErr{Tag: language.French, MessageID: "notice"})
++}
++
++func TestGettextEmptyMOSlotFallsBackToNativePlural(t *testing.T) {
++	bundle := i18n.NewBundle(language.English)
++	bundle.MustAddMessages(language.English, &i18n.Message{ID: "notice", One: "one notice", Other: "multiple notices"})
++	requireLoadFS(t, bundle, "fr.mo", catalog(littleEndianMO, header("fr", singularSecond),
++		plural("notice", "notices", "des avis", "")))
++	requireTranslation(t, i18n.NewLocalizer(bundle, "fr"), i18n.LocalizeConfig{
++		MessageID: "notice", PluralCount: 1,
++	}, "one notice", language.English, &i18n.MessageNotFoundErr{Tag: language.French, MessageID: "notice"})
++}
++
++func TestGettextEmptyDefaultLanguageSlotUsesDefaultMessage(t *testing.T) {
++	bundle := i18n.NewBundle(language.English)
++	requireLoadFS(t, bundle, "en.po", catalog(po, header("en", singularSecond),
++		plural("notice", "notices", "recorded notices", "")))
++	requireTranslation(t, i18n.NewLocalizer(bundle, "en"), i18n.LocalizeConfig{
++		MessageID: "notice", PluralCount: 1,
++		DefaultMessage: &i18n.Message{ID: "notice", One: "There is {{.PluralCount}} notice", Other: "There are notices"},
++	}, "There is 1 notice", language.English, nil)
++}
++
++func TestGettextEmptySlotWithoutFallbackReportsMissing(t *testing.T) {
++	bundle := i18n.NewBundle(language.English)
++	requireLoadFS(t, bundle, "fr.mo", catalog(bigEndianMO, header("fr", singularFirst),
++		plural("notice", "notices", "un avis", "")))
++	requireTranslation(t, i18n.NewLocalizer(bundle, "fr"), i18n.LocalizeConfig{
++		MessageID: "notice", PluralCount: 2,
++	}, "", language.Und, &i18n.MessageNotFoundErr{Tag: language.French, MessageID: "notice"})
++}
++
++func TestGettextEmptySingularTranslationUsesDefault(t *testing.T) {
++	bundle := i18n.NewBundle(language.English)
++	requireLoadFS(t, bundle, "en.mo", catalog(littleEndianMO, header("en", ""), singular("Continue", "Keep going")))
++	requireLoadFS(t, bundle, "fr.po", catalog(po, header("fr", ""), singular("Continue", ""), singular("Cancel", "Annuler")))
++	requireTranslation(t, i18n.NewLocalizer(bundle, "fr"), i18n.LocalizeConfig{
++		MessageID: "Continue",
++	}, "Keep going", language.English, &i18n.MessageNotFoundErr{Tag: language.French, MessageID: "Continue"})
++}
++
++func TestGettextMissingContextFallsBackByFullID(t *testing.T) {
++	bundle := i18n.NewBundle(language.English)
++	const id = "status\x04Open"
++	bundle.MustAddMessages(language.English, &i18n.Message{ID: id, Other: "Currently open"})
++	requireLoadFS(t, bundle, "fr.po", catalog(po, header("fr", ""), singular("Open", "Ouvrir")))
++	requireTranslation(t, i18n.NewLocalizer(bundle, "fr"), i18n.LocalizeConfig{MessageID: id},
++		"Currently open", language.English, &i18n.MessageNotFoundErr{Tag: language.French, MessageID: id})
++}
++
++func TestGettextFuzzyContextualPluralUsesFallback(t *testing.T) {
++	bundle := i18n.NewBundle(language.English)
++	const id = "inbox\x04message"
++	bundle.MustAddMessages(language.English, &i18n.Message{ID: id, One: "one message", Other: "new messages"})
++	requireLoadFS(t, bundle, "fr.po", []byte(poHeader(header("fr", singularFirst))+`#, python-format, fuzzy
++#| msgid "notification"
++msgctxt "inbox"
++msgid "message"
++msgid_plural "messages"
++msgstr[0] "une notification"
++msgstr[1] "des notifications"
++
++msgid "Continue"
++msgstr "Continuer"
++`))
++	localizer := i18n.NewLocalizer(bundle, "fr")
++	requireTranslation(t, localizer, i18n.LocalizeConfig{MessageID: id, PluralCount: 2},
++		"new messages", language.English, &i18n.MessageNotFoundErr{Tag: language.French, MessageID: id})
++	requireTranslation(t, localizer, i18n.LocalizeConfig{MessageID: "Continue"}, "Continuer", language.French, nil)
++}
++
++func TestGettextObsoleteMultilineEntryUsesFallback(t *testing.T) {
++	bundle := i18n.NewBundle(language.English)
++	const id = "Open the archive"
++	requireLoadFS(t, bundle, "en.mo", catalog(bigEndianMO, header("en", ""), singular(id, "Show archived items")))
++	requireLoadFS(t, bundle, "fr.po", []byte(poHeader(header("fr", ""))+`msgid "Continue"
++msgstr "Continuer"
++
++#~ msgid ""
++#~ "Open the "
++#~ "archive"
++#~ msgstr ""
++#~ "Ouvrir les "
++#~ "archives"
++`))
++	requireTranslation(t, i18n.NewLocalizer(bundle, "fr"), i18n.LocalizeConfig{MessageID: id},
++		"Show archived items", language.English, &i18n.MessageNotFoundErr{Tag: language.French, MessageID: id})
++}
++
++func TestGettextRejectsUnterminatedPOWithoutAddingLocale(t *testing.T) {
++	requireRejectedPOUpdate(t, "de", singularSecond, "msgid \"late entry\"\nmsgstr \"never closes\n")
++}
++
++func TestGettextRejectsPOWithoutMsgstrAtomically(t *testing.T) {
++	requireRejectedPOUpdate(t, "fr", singularSecond, "msgid \"late entry\"\n")
++}
++
++func TestGettextRejectsInvalidPOUTF8Atomically(t *testing.T) {
++	requireRejectedPOUpdate(t, "fr", singularSecond, "msgid \"late entry\"\nmsgstr \"\xff\"\n")
++}
++
++func TestGettextRejectsDuplicateActivePOMsgidAtomically(t *testing.T) {
++	requireRejectedPOUpdate(t, "fr", singularSecond, "msgid \"new item\"\nmsgstr \"second definition\"\n")
++}
++
++func TestGettextRejectsIncompletePluralExpressionAtomically(t *testing.T) {
++	requireRejectedPOUpdate(t, "fr", "nplurals=2; plural=(n == );", "")
++}
++
++func TestGettextRejectsPluralRuleWithOutOfRangeSlotAtomically(t *testing.T) {
++	requireRejectedPOUpdate(t, "fr", "nplurals=2; plural=2;", "")
++}
++
++func requireRejectedPOUpdate(t *testing.T, locale, forms, extra string) {
++	t.Helper()
++	data := catalog(po, header(locale, forms), singular("new item", "nouveau"),
++		plural("notice", "notices", "avis modifiés", "un avis modifié"))
++	requireAtomicRejection(t, po, append(data, extra...))
++}
++
++func TestGettextRejectsInvalidMOMagicAtomically(t *testing.T) {
++	data := moUpdate(bigEndianMO, "fr")
++	data[0] = 0
++	requireAtomicRejection(t, bigEndianMO, data)
++}
++
++func TestGettextRejectsTruncatedMOOriginalTableAtomically(t *testing.T) {
++	data := moUpdate(littleEndianMO, "fr")
++	binary.LittleEndian.PutUint32(data[12:], uint32(len(data)-4))
++	requireAtomicRejection(t, littleEndianMO, data)
++}
++
++func TestGettextRejectsMissingMOTerminatorWithoutAddingLocale(t *testing.T) {
++	data := moUpdate(bigEndianMO, "de")
++	data[len(data)-1] = '!'
++	requireAtomicRejection(t, bigEndianMO, data)
++}
++
++func TestGettextRejectsMOTranslationOffsetOutsideFileAtomically(t *testing.T) {
++	data := moUpdate(littleEndianMO, "fr")
++	descriptor := lastMOTranslationDescriptor(data, binary.LittleEndian)
++	binary.LittleEndian.PutUint32(data[descriptor+4:], uint32(len(data)))
++	requireAtomicRejection(t, littleEndianMO, data)
++}
++
++func TestGettextRejectsInvalidMOUTF8Atomically(t *testing.T) {
++	data := moUpdate(bigEndianMO, "fr")
++	descriptor := lastMOTranslationDescriptor(data, binary.BigEndian)
++	data[binary.BigEndian.Uint32(data[descriptor+4:])] = 0xff
++	requireAtomicRejection(t, bigEndianMO, data)
++}
++
++func moUpdate(format catalogFormat, locale string) []byte {
++	return catalog(format, header(locale, singularSecond), singular("new item", "nouveau"),
++		plural("notice", "notices", "avis modifiés", "un avis modifié"), singular("zz-late entry", "dernier"))
++}
++
++func lastMOTranslationDescriptor(data []byte, order binary.ByteOrder) int {
++	count := int(order.Uint32(data[8:]))
++	translations := int(order.Uint32(data[16:]))
++	return translations + 8*(count-1)
++}
++
++func requireAtomicRejection(t *testing.T, format catalogFormat, malformed []byte) {
++	t.Helper()
++	bundle := i18n.NewBundle(language.English)
++	requireLoadFS(t, bundle, "original.fr"+format.extension, catalog(format, header("fr", singularFirst),
++		plural("notice", "notices", "un avis", "des avis")))
++	localizer := i18n.NewLocalizer(bundle, "de, fr")
++	config := i18n.LocalizeConfig{MessageID: "notice", PluralCount: 1}
++	requireTranslation(t, localizer, config, "un avis", language.French, nil)
++	before := loadedTags(bundle)
++
++	path := "update.de" + format.extension
++	if err := loadFS(bundle, path, malformed); err == nil {
++		t.Fatalf("LoadMessageFileFS(%q) accepted malformed data", path)
++	}
++	requireTranslation(t, localizer, config, "un avis", language.French, nil)
++	requireTranslation(t, i18n.NewLocalizer(bundle, "de, fr"), i18n.LocalizeConfig{MessageID: "new item"},
++		"", language.Und, &i18n.MessageNotFoundErr{Tag: language.French, MessageID: "new item"})
++	if after := loadedTags(bundle); !maps.Equal(before, after) {
++		t.Fatalf("loaded language tags after rejected load = %v, want %v", after, before)
++	}
++}
++
++func loadedTags(bundle *i18n.Bundle) map[language.Tag]bool {
++	tags := make(map[language.Tag]bool)
++	for _, tag := range bundle.LanguageTags() {
++		tags[tag] = true
++	}
++	return tags
++}

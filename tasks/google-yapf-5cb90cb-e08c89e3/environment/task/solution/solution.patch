@@ -1,0 +1,932 @@
+diff --git a/README.md b/README.md
+index 7bb6b22..09cf207 100644
+--- a/README.md
++++ b/README.md
+@@ -351,9 +351,14 @@ optional arguments:
+   --binary BINARY       location of binary to use for YAPF
+ ```
+ 
+-## Python features not yet supported
++## Python syntax support
++
++YAPF formats PEP 701 f-strings when run with Python 3.12 or later.
++[PEP 701](https://peps.python.org/pep-0701/)
++
++### Python features not yet supported
++
+ * Python 3.12 – [PEP 695 – Type Parameter Syntax](https://peps.python.org/pep-0695/) – [YAPF #1170](https://github.com/google/yapf/issues/1170)
+-* Python 3.12 – [PEP 701 – Syntactic formalization of f-strings](https://peps.python.org/pep-0701/) – [YAPF #1136](https://github.com/google/yapf/issues/1136)
+ 
+ ## Knobs
+ 
+diff --git a/third_party/yapf_third_party/_ylib2to3/Grammar.txt b/third_party/yapf_third_party/_ylib2to3/Grammar.txt
+index bd8a452..57472ba 100644
+--- a/third_party/yapf_third_party/_ylib2to3/Grammar.txt
++++ b/third_party/yapf_third_party/_ylib2to3/Grammar.txt
+@@ -159,7 +159,11 @@ atom: ('(' [yield_expr|testlist_gexp] ')' |
+        '[' [listmaker] ']' |
+        '{' [dictsetmaker] '}' |
+        '`' testlist1 '`' |
+-       NAME | NUMBER | STRING+ | '.' '.' '.')
++       NAME | NUMBER | (STRING | fstring)+ | '.' '.' '.')
++# The f-string delimiters carry the surrounding literal and conversion text.
++fstring: FSTRING_START fstring_field* FSTRING_END
++fstring_field: (FSTRING_LBRACE (yield_expr | testlist_star_expr | FSTRING_DEBUG)
++                [FSTRING_COLON fstring_field*] FSTRING_RBRACE)
+ listmaker: (namedexpr_test|star_expr) ( old_comp_for | (',' (namedexpr_test|star_expr))* [','] )
+ testlist_gexp: (namedexpr_test|star_expr) ( old_comp_for | (',' (namedexpr_test|star_expr))* [','] )
+ lambdef: 'lambda' [varargslist] ':' test
+diff --git a/third_party/yapf_third_party/_ylib2to3/pgen2/driver.py b/third_party/yapf_third_party/_ylib2to3/pgen2/driver.py
+index 76b31a1..d677ec6 100644
+--- a/third_party/yapf_third_party/_ylib2to3/pgen2/driver.py
++++ b/third_party/yapf_third_party/_ylib2to3/pgen2/driver.py
+@@ -159,7 +159,8 @@ class Driver(object):
+         break
+       prefix = ''
+       lineno, column = end
+-      if value.endswith('\n'):
++      # A multiline token can already end in column zero of the next line.
++      if column and value.endswith('\n'):
+         lineno += 1
+         column = 0
+     else:
+diff --git a/third_party/yapf_third_party/_ylib2to3/pgen2/fstring.py b/third_party/yapf_third_party/_ylib2to3/pgen2/fstring.py
+new file mode 100644
+index 0000000..405376a
+--- /dev/null
++++ b/third_party/yapf_third_party/_ylib2to3/pgen2/fstring.py
+@@ -0,0 +1,190 @@
++# Copyright 2026 Google Inc. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Adapt Python 3.12's f-string tokens to the pgen2 grammar."""
++
++import re
++import sys
++import tokenize
++
++from . import token
++
++_FSTRING_PREFIX = re.compile(r'''(?:[fF][rR]?|[rR][fF])['"]''')
++_BARE_EQUAL = re.compile(r'(?<![=!:<>+\-*/%@&|^])=(?!=)')
++_HAS_FSTRING_TOKENS = hasattr(tokenize, 'FSTRING_START')
++_NEEDS_DEBUG_WORKAROUND = sys.version_info[:2] == (3, 12)
++_ASYNC_KEYWORDS = {'async': token.ASYNC, 'await': token.AWAIT}
++_TOKEN_TYPES = {
++    tokenize.NAME: token.NAME,
++    tokenize.NUMBER: token.NUMBER,
++    tokenize.STRING: token.STRING,
++    tokenize.OP: token.OP,
++    tokenize.COMMENT: token.COMMENT,
++    tokenize.NL: token.NL,
++}
++
++
++def starts_fstring(line, column):
++  return (_HAS_FSTRING_TOKENS and
++          _FSTRING_PREFIX.match(line, column) is not None)
++
++
++def scan(line, lineno, column, readline):
++  """Read one f-string and return its tokens and the position after it."""
++  return _FStringScanner(line, lineno, column, readline).scan()
++
++
++class _FStringScanner:
++  """Keep literal text in the delimiter tokens and tokenize field expressions."""
++
++  def __init__(self, line, lineno, column, readline):
++    self._lineno = lineno
++    self._lines = [line]
++    self._result = []
++
++    # The native tokenizer reads from the opening quote's prefix and stops
++    # at the closing quote, so the caller can resume scanning the same line.
++    def ReadLines():
++      yield line[column:]
++      for next_line in iter(readline, ''):
++        self._lines.append(next_line)
++        yield next_line
++
++    def SourcePosition(position):
++      row, col = position
++      return lineno + row - 1, col + (column if row == 1 else 0)
++
++    lines = ReadLines()
++
++    def ReadForTokenizer():
++      line = next(lines, '')
++      # In 3.12 a bare '=' can enable debug capture even inside an expression
++      # such as a lambda. That capture can fail for multiline fields. Use an
++      # operator of the same width and read the real spelling from the source.
++      return _BARE_EQUAL.sub('~', line) if _NEEDS_DEBUG_WORKAROUND else line
++
++    def ReadTokens():
++      for tok in tokenize.generate_tokens(ReadForTokenizer):
++        start = SourcePosition(tok.start)
++        end = SourcePosition(tok.end)
++        value = tok.string
++        if tok.type == tokenize.OP:
++          value = self._line_at(start[0])[start[1]:end[1]]
++        elif tok.type == tokenize.STRING and start[0] != end[0]:
++          # Early 3.12 releases used the first line to convert the last line's
++          # byte offset to a character offset.
++          end = (end[0], len(value) - value.rfind('\n') - 1)
++        yield tok._replace(start=start, end=end, string=value)
++
++    self._tokens = ReadTokens()
++
++  def _line_at(self, lineno):
++    return self._lines[lineno - self._lineno]
++
++  def scan(self):
++    end = self._scan_fstring(next(self._tokens))
++    return self._result, self._line_at(end[0]), end
++
++  def _scan_fstring(self, opening):
++    self._emit(token.FSTRING_START, opening.start, opening.end)
++    return self._scan_fields(opening.end, token.FSTRING_END)
++
++  def _scan_fields(self, literal_start, delimiter_type):
++    # FSTRING_MIDDLE strings can omit doubled braces. Slice the original
++    # source between delimiters to preserve all literal text verbatim.
++    for tok in self._tokens:
++      if tok.type == tokenize.OP and tok.string == '{':
++        self._emit(token.FSTRING_LBRACE, literal_start, tok.end)
++        literal_start = self._scan_field(tok.end)
++      elif (tok.type == tokenize.FSTRING_END or
++            (tok.type == tokenize.OP and tok.string == '}')):
++        self._emit(delimiter_type, literal_start, tok.end)
++        return tok.end
++
++  def _scan_field(self, expression_start):
++    first_token = len(self._result)
++    marker = self._scan_expression(expression_start)
++
++    if marker.string == '=':
++      # Whitespace and nested strings in a debug expression contribute to its
++      # echoed source. Keep everything up to the conversion or format spec.
++      del self._result[first_token:]
++      marker = self._read_suffix_marker()
++      self._emit(token.FSTRING_DEBUG, expression_start, marker.start)
++
++    suffix_start = marker.start
++    if marker.string == '!':
++      marker = self._read_suffix_marker()
++    if marker.string == ':':
++      self._emit(token.FSTRING_COLON, suffix_start, marker.end)
++      return self._scan_fields(marker.end, token.FSTRING_RBRACE)
++
++    self._emit(token.FSTRING_RBRACE, suffix_start, marker.end)
++    return marker.end
++
++  def _scan_expression(self, previous_end):
++    depth = 0
++    for tok in self._tokens:
++      self._emit_continuations(previous_end, tok.start)
++      previous_end = tok.end
++      if tok.type == tokenize.FSTRING_START:
++        previous_end = self._scan_fstring(tok)
++        continue
++      if tok.type == tokenize.OP:
++        if depth == 0 and tok.string in ('=', '!', ':', '}'):
++          return tok
++        if tok.string in ('(', '[', '{'):
++          depth += 1
++        elif tok.string in (')', ']', '}'):
++          depth -= 1
++        elif tok.string == '...':
++          # pgen2 expects the three dots of an ellipsis as separate tokens.
++          row, col = tok.start
++          for pos in range(col, col + 3):
++            self._emit(token.OP, (row, pos), (row, pos + 1))
++          continue
++
++      tok_type = _TOKEN_TYPES[tok.type]
++      if tok_type == token.NAME:
++        tok_type = _ASYNC_KEYWORDS.get(tok.string, tok_type)
++      self._emit(tok_type, tok.start, tok.end)
++
++  def _read_suffix_marker(self):
++    for tok in self._tokens:
++      if tok.type == tokenize.OP and tok.string in ('!', ':', '}'):
++        return tok
++
++  def _emit_continuations(self, start, end):
++    # The native tokenizer omits explicit line continuations.
++    start_row, start_column = start
++    for row in range(start_row, end[0]):
++      line = self._line_at(row)
++      marker = len(line.rstrip('\r\n')) - 1
++      if (marker >= (start_column if row == start_row else 0) and
++          line[marker] == '\\'):
++        self._emit(token.NL, (row, marker), (row, len(line)))
++
++  def _emit(self, tok_type, start, end):
++    start_row, start_col = start
++    end_row, end_col = end
++    first = start_row - self._lineno
++    last = end_row - self._lineno
++    line = self._lines[first]
++    if first == last:
++      value = line[start_col:end_col]
++    else:
++      value = ''.join([
++          line[start_col:], *self._lines[first + 1:last],
++          self._lines[last][:end_col]
++      ])
++    self._result.append((tok_type, value, start, end, line))
+diff --git a/third_party/yapf_third_party/_ylib2to3/pgen2/token.py b/third_party/yapf_third_party/_ylib2to3/pgen2/token.py
+index fbcd155..5c8b673 100644
+--- a/third_party/yapf_third_party/_ylib2to3/pgen2/token.py
++++ b/third_party/yapf_third_party/_ylib2to3/pgen2/token.py
+@@ -65,7 +65,13 @@ AWAIT = 56
+ ASYNC = 57
+ ERRORTOKEN = 58
+ COLONEQUAL = 59
+-N_TOKENS = 60
++FSTRING_START = 60
++FSTRING_END = 61
++FSTRING_LBRACE = 62
++FSTRING_RBRACE = 63
++FSTRING_COLON = 64
++FSTRING_DEBUG = 65
++N_TOKENS = 66
+ NT_OFFSET = 256
+ # --end constants--
+ 
+diff --git a/third_party/yapf_third_party/_ylib2to3/pgen2/tokenize.py b/third_party/yapf_third_party/_ylib2to3/pgen2/tokenize.py
+index dda8329..d2404a8 100644
+--- a/third_party/yapf_third_party/_ylib2to3/pgen2/tokenize.py
++++ b/third_party/yapf_third_party/_ylib2to3/pgen2/tokenize.py
+@@ -32,7 +32,9 @@ import re
+ import string
+ from codecs import BOM_UTF8
+ from codecs import lookup
++from tokenize import TokenError as PythonTokenError
+ 
++from . import fstring
+ from . import token
+ from .token import ASYNC
+ from .token import AWAIT
+@@ -497,7 +499,21 @@ def generate_tokens(readline):
+         spos, epos, pos = (lnum, start), (lnum, end), end
+         token, initial = line[start:end], line[start]
+ 
+-        if initial in string.digits or \
++        if initial in 'fFrR' and fstring.starts_fstring(line, start):
++          if stashed:
++            yield stashed
++            stashed = None
++          try:
++            tokens, line, (lnum, pos) = fstring.scan(line, lnum, start,
++                                                     readline)
++          except PythonTokenError as error:
++            row, col = error.args[1]
++            if row == 1:
++              col += start
++            raise TokenError(error.args[0], (lnum + row - 1, col)) from error
++          max = len(line)
++          yield from tokens
++        elif initial in string.digits or \
+            (initial == '.' and token != '.'):      # ordinary number
+           yield (NUMBER, token, spos, epos, line)
+         elif initial in '\r\n':
+diff --git a/yapf/pytree/comment_splicer.py b/yapf/pytree/comment_splicer.py
+index a9180f3..8179725 100644
+--- a/yapf/pytree/comment_splicer.py
++++ b/yapf/pytree/comment_splicer.py
+@@ -21,12 +21,16 @@ making them easier to process.
+   SpliceComments(): the main function exported by this module.
+ """
+ 
++import re
++
+ from yapf_third_party._ylib2to3 import pygram
+ from yapf_third_party._ylib2to3 import pytree
+ from yapf_third_party._ylib2to3.pgen2 import token
+ 
+ from yapf.pytree import pytree_utils
+ 
++_EXPLICIT_CONTINUATION = re.compile(r'(?m)^[ \t\f]*\\(?=\r?$)')
++
+ 
+ def SpliceComments(tree):
+   """Given a pytree, splice comments into nodes of their own right.
+@@ -43,14 +47,26 @@ def SpliceComments(tree):
+   prev_leaf = [None]
+   _AnnotateIndents(tree)
+ 
+-  def _VisitNodeRec(node):
++  def _VisitNodeRec(node, in_fstring_field=False):
+     """Recursively visit each node to splice comments into the AST."""
+     # This loop may insert into node.children, so we'll iterate over a copy.
+     for child in node.children[:]:
+       if isinstance(child, pytree.Node):
+         # Nodes don't have prefixes.
+-        _VisitNodeRec(child)
++        if child.type == pygram.python_symbols.fstring and not in_fstring_field:
++          # Disabled logical lines need the exact source before comment splicing.
++          first = child.children[0]
++          source = str(child)[len(first.prefix):]
++          pytree_utils.SetNodeAnnotation(first,
++                                         pytree_utils.Annotation.FSTRING_SOURCE,
++                                         source)
++        _VisitNodeRec(
++            child, in_fstring_field or
++            child.type == pygram.python_symbols.fstring_field)
+       else:
++        if in_fstring_field and '\\' in child.prefix:
++          # A replacement field already allows implicit line continuation.
++          child.prefix = _EXPLICIT_CONTINUATION.sub('', child.prefix)
+         if child.prefix.lstrip().startswith('#'):
+           # We have a comment prefix in this child, so splicing is needed.
+           comment_prefix = child.prefix
+@@ -169,17 +185,21 @@ def SpliceComments(tree):
+                     node_with_line_parent)
+                 break
+               else:
+-                if comment_lineno == prev_leaf[0].lineno:
+-                  comment_lines = comment_prefix.splitlines()
+-                  value = comment_lines[0].lstrip()
+-                  if value.rstrip('\n'):
+-                    comment_column = prev_leaf[0].column
+-                    comment_column += len(prev_leaf[0].value)
++                previous = prev_leaf[0]
++                previous_lineno, previous_column = pytree_utils.EndPosition(
++                    previous)
++                if previous.type == token.NEWLINE:
++                  previous_lineno = previous.lineno
++                if comment_lineno == previous_lineno:
++                  comment_lines = comment_prefix.split('\n')
++                  value = comment_lines[0].lstrip().rstrip('\r')
++                  if value:
++                    comment_column = previous_column
+                     comment_column += (
+                         len(comment_lines[0]) - len(comment_lines[0].lstrip()))
+                     comment_leaf = pytree.Leaf(
+                         type=token.COMMENT,
+-                        value=value.rstrip('\n'),
++                        value=value,
+                         context=('', (comment_lineno, comment_column)))
+                     pytree_utils.InsertNodesAfter([comment_leaf], prev_leaf[0])
+                     comment_prefix = '\n'.join(comment_lines[1:])
+diff --git a/yapf/pytree/pytree_unwrapper.py b/yapf/pytree/pytree_unwrapper.py
+index 80e050f..a4650c3 100644
+--- a/yapf/pytree/pytree_unwrapper.py
++++ b/yapf/pytree/pytree_unwrapper.py
+@@ -40,9 +40,6 @@ from yapf.yapflib import object_state
+ from yapf.yapflib import style
+ from yapf.yapflib import subtypes
+ 
+-_OPENING_BRACKETS = frozenset({'(', '[', '{'})
+-_CLOSING_BRACKETS = frozenset({')', ']', '}'})
+-
+ 
+ def UnwrapPyTree(tree):
+   """Create and return a list of logical lines from the given pytree.
+@@ -323,9 +320,6 @@ class PyTreeUnwrapper(pytree_visitor.PyTreeVisitor):
+           format_token.FormatToken(leaf, pytree_utils.NodeName(leaf)))
+ 
+ 
+-_BRACKET_MATCH = {')': '(', '}': '{', ']': '['}
+-
+-
+ def _MatchBrackets(line):
+   """Visit the node and match the brackets.
+ 
+@@ -338,9 +332,9 @@ def _MatchBrackets(line):
+   """
+   bracket_stack = []
+   for token in line.tokens:
+-    if token.value in _OPENING_BRACKETS:
++    if token.OpensScope():
+       bracket_stack.append(token)
+-    elif token.value in _CLOSING_BRACKETS:
++    elif token.ClosesScope():
+       bracket_stack[-1].matching_bracket = token
+       token.matching_bracket = bracket_stack[-1]
+       bracket_stack.pop()
+@@ -399,9 +393,9 @@ def _AdjustSplitPenalty(line):
+       pytree_utils.SetNodeAnnotation(token.node,
+                                      pytree_utils.Annotation.SPLIT_PENALTY,
+                                      split_penalty.UNBREAKABLE)
+-    if token.value in _OPENING_BRACKETS:
++    if token.OpensScope():
+       bracket_level += 1
+-    elif token.value in _CLOSING_BRACKETS:
++    elif token.ClosesScope():
+       bracket_level -= 1
+ 
+ 
+diff --git a/yapf/pytree/pytree_utils.py b/yapf/pytree/pytree_utils.py
+index e7aa6f5..8dcdcea 100644
+--- a/yapf/pytree/pytree_utils.py
++++ b/yapf/pytree/pytree_utils.py
+@@ -43,6 +43,7 @@ NONSEMANTIC_TOKENS = frozenset(['DEDENT', 'INDENT', 'NEWLINE', 'ENDMARKER'])
+ class Annotation(object):
+   """Annotation names associated with pytrees."""
+   CHILD_INDENT = 'child_indent'
++  FSTRING_SOURCE = 'fstring_source'
+   NEWLINES = 'newlines'
+   MUST_SPLIT = 'must_split'
+   SPLIT_PENALTY = 'split_penalty'
+@@ -79,6 +80,14 @@ def LastLeafNode(node):
+   return LastLeafNode(node.children[-1])
+ 
+ 
++def EndPosition(leaf):
++  """Return the exclusive source end of a parsed leaf."""
++  newlines = leaf.value.count('\n')
++  if newlines:
++    return leaf.lineno + newlines, len(leaf.value.rsplit('\n', 1)[-1])
++  return leaf.lineno, leaf.column + len(leaf.value)
++
++
+ # lib2to3 thoughtfully provides pygram.python_grammar_no_print_statement for
+ # parsing Python 3 code that wouldn't parse otherwise (when 'print' is used in a
+ # context where a keyword is disallowed).
+diff --git a/yapf/pytree/split_penalty.py b/yapf/pytree/split_penalty.py
+index 03b3638..ea6d5f8 100644
+--- a/yapf/pytree/split_penalty.py
++++ b/yapf/pytree/split_penalty.py
+@@ -479,8 +479,10 @@ class _SplitPenaltyAssigner(pytree_visitor.PyTreeVisitor):
+     #           '[' [listmaker] ']' |
+     #           '{' [dictsetmaker] '}')
+     self.DefaultNodeVisit(node)
+-    if (node.children[0].value == '(' and
+-        not hasattr(node.children[0], 'is_pseudo')):
++    first = node.children[0]
++    if not isinstance(first, pytree.Leaf):
++      return  # An implicit concatenation can start with an f-string node.
++    if first.value == '(' and not hasattr(first, 'is_pseudo'):
+       if node.children[-1].value == ')':
+         if pytree_utils.NodeName(node.parent) == 'if_stmt':
+           _SetSplitPenalty(node.children[-1], STRONGLY_CONNECTED)
+@@ -488,7 +490,7 @@ class _SplitPenaltyAssigner(pytree_visitor.PyTreeVisitor):
+           if len(node.children) > 2:
+             _SetSplitPenalty(pytree_utils.FirstLeafNode(node.children[1]), EXPR)
+           _SetSplitPenalty(node.children[-1], ATOM)
+-    elif node.children[0].value in '[{' and len(node.children) == 2:
++    elif first.value in '[{' and len(node.children) == 2:
+       # Keep empty containers together if we can.
+       _SetUnbreakable(node.children[-1])
+ 
+diff --git a/yapf/pytree/subtype_assigner.py b/yapf/pytree/subtype_assigner.py
+index e3b3277..d0f7fdd 100644
+--- a/yapf/pytree/subtype_assigner.py
++++ b/yapf/pytree/subtype_assigner.py
+@@ -465,16 +465,9 @@ def _InsertPseudoParentheses(node):
+       grammar_token.LPAR,
+       '(',
+       context=('', (first.get_lineno(), first.column - 1)))
+-  last_lineno = last.get_lineno()
+-  if last.type == grammar_token.STRING and '\n' in last.value:
+-    last_lineno += last.value.count('\n')
+-
+-  if last.type == grammar_token.STRING and '\n' in last.value:
+-    last_column = len(last.value.split('\n')[-1]) + 1
+-  else:
+-    last_column = last.column + len(last.value) + 1
++  last_lineno, last_column = pytree_utils.EndPosition(last)
+   rparen = pytree.Leaf(
+-      grammar_token.RPAR, ')', context=('', (last_lineno, last_column)))
++      grammar_token.RPAR, ')', context=('', (last_lineno, last_column + 1)))
+ 
+   lparen.is_pseudo = True
+   rparen.is_pseudo = True
+diff --git a/yapf/yapflib/format_decision_state.py b/yapf/yapflib/format_decision_state.py
+index 06f3455..8232313 100644
+--- a/yapf/yapflib/format_decision_state.py
++++ b/yapf/yapflib/format_decision_state.py
+@@ -26,6 +26,8 @@ through the code to commit the whitespace formatting.
+   FormatDecisionState: main class exported by this module.
+ """
+ 
++from yapf_third_party._ylib2to3.pgen2 import token as grammar_token
++
+ from yapf.pytree import split_penalty
+ from yapf.pytree.pytree_utils import NodeName
+ from yapf.yapflib import logical_line
+@@ -176,7 +178,7 @@ class FormatDecisionState(object):
+     if current.must_break_before:
+       return True
+ 
+-    if not previous:
++    if not previous or logical_line.IsFStringBoundary(previous, current):
+       return False
+ 
+     if style.Get('SPLIT_ALL_COMMA_SEPARATED_VALUES') and previous.value == ',':
+@@ -242,7 +244,8 @@ class FormatDecisionState(object):
+         style.Get('SPLIT_BEFORE_FIRST_ARGUMENT')):
+       bracket = current if current.ClosesScope() else previous
+       if subtypes.SUBSCRIPT_BRACKET not in bracket.subtypes:
+-        if bracket.OpensScope():
++        if (bracket.type != grammar_token.FSTRING_LBRACE and
++            bracket.OpensScope()):
+           if style.Get('COALESCE_BRACKETS'):
+             if current.OpensScope():
+               # Prefer to keep all opening brackets together.
+@@ -372,7 +375,7 @@ class FormatDecisionState(object):
+         if not self._EachDictEntryFitsOnOneLine(opening):
+           return style.Get('ALLOW_SPLIT_BEFORE_DICT_VALUE')
+ 
+-    if previous.value == '{':
++    if previous.type == grammar_token.LBRACE:
+       # Split if the dict/set cannot fit on one line and ends in a comma.
+       closing = previous.matching_bracket
+       if (not self._FitsOnLine(previous, closing) and
+@@ -517,8 +520,12 @@ class FormatDecisionState(object):
+                  not opening.matching_bracket.next_token.ClosesScope())):
+               return True
+ 
+-    if (previous.OpensScope() and not current.OpensScope() and
+-        not current.is_comment and
++    # Replacement braces allow line breaks, but their opening token can carry
++    # text from earlier physical lines. Leave the decision to the column-based
++    # search instead of treating that text as part of a container on this line.
++    if (previous.OpensScope() and
++        previous.type != grammar_token.FSTRING_LBRACE and
++        not current.OpensScope() and not current.is_comment and
+         subtypes.SUBSCRIPT_BRACKET not in previous.subtypes):
+       if pprevious and not pprevious.is_keyword and not pprevious.is_name:
+         # We want to split if there's a comment in the container.
+@@ -566,7 +573,7 @@ class FormatDecisionState(object):
+       return True
+ 
+     if (current.is_comment and
+-        previous.lineno < current.lineno - current.value.count('\n')):
++        previous.end_lineno < current.lineno - current.value.count('\n')):
+       # If a comment comes in the middle of a logical line (like an if
+       # conditional with comments interspersed), then we want to split if the
+       # original comments were on a separate line.
+@@ -743,10 +750,10 @@ class FormatDecisionState(object):
+       self.stack.pop()
+       self.paren_level -= 1
+ 
+-    is_multiline_string = current.is_string and '\n' in current.value
++    is_multiline_string = current.is_multiline_string and '\n' in current.value
+     if is_multiline_string:
+       # This is a multiline string. Only look at the first line.
+-      self.column += len(current.value.split('\n')[0])
++      self.column += current.value.find('\n')
+     elif not current.is_pseudo:
+       self.column += len(current.value)
+ 
+@@ -762,7 +769,7 @@ class FormatDecisionState(object):
+     if is_multiline_string:
+       # If this is a multiline string, the column is actually the
+       # end of the last line in the string.
+-      self.column = len(current.value.split('\n')[-1])
++      self.column = len(current.value) - current.value.rfind('\n') - 1
+ 
+     return penalty
+ 
+@@ -1095,7 +1102,7 @@ class FormatDecisionState(object):
+     """Check if the function argument list has a dictionary as an arg."""
+     if _IsArgumentToFunction(token):
+       while token:
+-        if token.value == '{':
++        if token.type == grammar_token.LBRACE:
+           length = token.matching_bracket.total_length - token.total_length
+           return length + self.stack[-2].indent > self.column_limit
+         if token.ClosesScope():
+diff --git a/yapf/yapflib/format_token.py b/yapf/yapflib/format_token.py
+index 141c265..fa37602 100644
+--- a/yapf/yapflib/format_token.py
++++ b/yapf/yapflib/format_token.py
+@@ -28,6 +28,10 @@ CONTINUATION = token.N_TOKENS
+ 
+ _OPENING_BRACKETS = frozenset({'(', '[', '{'})
+ _CLOSING_BRACKETS = frozenset({')', ']', '}'})
++_MULTILINE_FSTRING_TOKENS = frozenset({
++    token.FSTRING_LBRACE, token.FSTRING_RBRACE, token.FSTRING_COLON,
++    token.FSTRING_DEBUG, token.FSTRING_END
++})
+ 
+ 
+ def _TabbedContinuationAlignPadding(spaces, align_style, tab_width):
+@@ -156,7 +160,7 @@ class FormatToken(object):
+                        ' ' * spaces)
+ 
+     if self.is_comment:
+-      comment_lines = [s.lstrip() for s in self.value.splitlines()]
++      comment_lines = [s.lstrip().rstrip('\r') for s in self.value.split('\n')]
+       self.value = ('\n' + indent_before).join(comment_lines)
+ 
+       # Update our own value since we are changing node value
+@@ -212,10 +216,10 @@ class FormatToken(object):
+     self.spaces_required_before = cur_column - (prev_column + prev_len)
+ 
+   def OpensScope(self):
+-    return self.value in _OPENING_BRACKETS
++    return self.type == token.FSTRING_LBRACE or self.value in _OPENING_BRACKETS
+ 
+   def ClosesScope(self):
+-    return self.value in _CLOSING_BRACKETS
++    return self.type == token.FSTRING_RBRACE or self.value in _CLOSING_BRACKETS
+ 
+   def AddSubtype(self, subtype):
+     self.subtypes.add(subtype)
+@@ -296,18 +300,19 @@ class FormatToken(object):
+ 
+   @property
+   def is_string(self):
+-    return self.type == token.STRING
++    return self.type in (token.STRING, token.FSTRING_START, token.FSTRING_END)
+ 
+   @property
+   def is_multiline_string(self):
+-    """Test if this string is a multiline string.
++    """Return whether this token can contain physical lines of string source."""
++    if self.type == token.STRING:
++      return '\n' in self.value or self.value.endswith(('"""', "'''"))
++    return self.type in _MULTILINE_FSTRING_TOKENS and '\n' in self.value
+ 
+-    Returns:
+-      A multiline string always ends with triple quotes, so if it is a string
+-      token, inspect the last 3 characters and return True if it is a triple
+-      double or triple single quote mark.
+-    """
+-    return self.is_string and self.value.endswith(('"""', "'''"))
++  @property
++  def end_lineno(self):
++    return self.lineno + (
++        self.value.count('\n') if self.is_multiline_string else 0)
+ 
+   @property
+   def is_docstring(self):
+diff --git a/yapf/yapflib/logical_line.py b/yapf/yapflib/logical_line.py
+index 4433276..ff2ee0d 100644
+--- a/yapf/yapflib/logical_line.py
++++ b/yapf/yapflib/logical_line.py
+@@ -20,6 +20,7 @@ perform the wrapping required to comply with the style guide.
+ """
+ 
+ from yapf_third_party._ylib2to3.fixer_util import syms as python_symbols
++from yapf_third_party._ylib2to3.pgen2 import token
+ 
+ from yapf.pytree import pytree_utils
+ from yapf.pytree import split_penalty
+@@ -275,6 +276,12 @@ def _IsSubscriptColonAndValuePair(token1, token2):
+ 
+ def _SpaceRequiredBetween(left, right, is_line_disabled):
+   """Return True if a space is required between the left and right token."""
++  if IsFStringBoundary(left, right) or right.type == token.FSTRING_RBRACE:
++    return False
++  if left.type == token.FSTRING_LBRACE:
++    # An adjacent '{' would escape the opening brace instead of starting a
++    # dictionary or set expression.
++    return right.type == token.LBRACE
+   lval = left.value
+   rval = right.value
+   if (left.is_pseudo and _IsIdNumberStringToken(right) and
+@@ -491,6 +498,8 @@ def _MustBreakBefore(prev_token, cur_token):
+                                prev_token.previous_token.is_comment):
+     # Must break if the previous token was a comment.
+     return True
++  if IsFStringBoundary(prev_token, cur_token):
++    return False
+   if (cur_token.is_string and prev_token.is_string and
+       IsSurroundedByBrackets(cur_token)):
+     # We want consecutive strings to be on separate lines. This is a
+@@ -502,6 +511,8 @@ def _MustBreakBefore(prev_token, cur_token):
+ 
+ def _CanBreakBefore(prev_token, cur_token):
+   """Return True if a line break may occur before the current token."""
++  if IsFStringBoundary(prev_token, cur_token):
++    return False
+   pval = prev_token.value
+   cval = cur_token.value
+   if pval == 'yield' and cval == 'from':
+@@ -527,7 +538,7 @@ def _CanBreakBefore(prev_token, cur_token):
+   if prev_token.is_name and cval == '[':
+     # Don't break in the middle of an array dereference.
+     return False
+-  if cur_token.is_comment and prev_token.lineno == cur_token.lineno:
++  if cur_token.is_comment and prev_token.end_lineno == cur_token.lineno:
+     # Don't break a comment at the end of the line.
+     return False
+   if subtypes.UNARY_OPERATOR in prev_token.subtypes:
+@@ -540,34 +551,24 @@ def _CanBreakBefore(prev_token, cur_token):
+   return True
+ 
+ 
++def IsFStringBoundary(left, right):
++  """Return whether the f-string boundary needs to stay together."""
++  if right.type == token.FSTRING_RBRACE:
++    return left.type in (token.FSTRING_RBRACE, token.FSTRING_COLON,
++                         token.FSTRING_DEBUG)
++  return right.type in (token.FSTRING_LBRACE, token.FSTRING_END,
++                        token.FSTRING_COLON, token.FSTRING_DEBUG)
++
++
+ def IsSurroundedByBrackets(tok):
+-  """Return True if the token is surrounded by brackets."""
+-  paren_count = 0
+-  brace_count = 0
+-  sq_bracket_count = 0
+-  previous_token = tok.previous_token
+-  while previous_token:
+-    if previous_token.value == ')':
+-      paren_count -= 1
+-    elif previous_token.value == '}':
+-      brace_count -= 1
+-    elif previous_token.value == ']':
+-      sq_bracket_count -= 1
+-
+-    if previous_token.value == '(':
+-      if paren_count == 0:
+-        return previous_token
+-      paren_count += 1
+-    elif previous_token.value == '{':
+-      if brace_count == 0:
+-        return previous_token
+-      brace_count += 1
+-    elif previous_token.value == '[':
+-      if sq_bracket_count == 0:
+-        return previous_token
+-      sq_bracket_count += 1
+-
+-    previous_token = previous_token.previous_token
++  """Return the opening bracket of the innermost scope containing the token."""
++  previous = tok.previous_token
++  while previous:
++    if previous.ClosesScope():
++      previous = previous.matching_bracket
++    elif previous.OpensScope():
++      return previous
++    previous = previous.previous_token
+   return None
+ 
+ 
+diff --git a/yapf/yapflib/reformatter.py b/yapf/yapflib/reformatter.py
+index ff09525..208975b 100644
+--- a/yapf/yapflib/reformatter.py
++++ b/yapf/yapflib/reformatter.py
+@@ -129,15 +129,13 @@ def _RetainRequiredVerticalSpacingBetweenTokens(cur_tok, prev_tok, lines):
+   if prev_tok is None:
+     return
+ 
+-  if prev_tok.is_string:
+-    prev_lineno = prev_tok.lineno + prev_tok.value.count('\n')
+-  elif prev_tok.is_pseudo:
++  if prev_tok.is_pseudo:
+     if not prev_tok.previous_token.is_multiline_string:
+       prev_lineno = prev_tok.previous_token.lineno
+     else:
+       prev_lineno = prev_tok.lineno
+   else:
+-    prev_lineno = prev_tok.lineno
++    prev_lineno = prev_tok.end_lineno
+ 
+   if cur_tok.is_comment:
+     cur_lineno = cur_tok.lineno - cur_tok.value.count('\n')
+@@ -166,7 +164,7 @@ def _RetainVerticalSpacingBeforeComments(line):
+   prev_token = None
+   for tok in line.tokens:
+     if tok.is_comment and prev_token:
+-      if tok.lineno - tok.value.count('\n') - prev_token.lineno > 1:
++      if tok.lineno - tok.value.count('\n') - prev_token.end_lineno > 1:
+         tok.AdjustNewlinesBefore(ONE_BLANK_LINE)
+ 
+     prev_token = tok
+@@ -186,15 +184,10 @@ def _EmitLineUnformatted(state):
+   """
+   while state.next_token:
+     previous_token = state.next_token.previous_token
+-    previous_lineno = previous_token.lineno
+-
+-    if previous_token.is_multiline_string or previous_token.is_string:
+-      previous_lineno += previous_token.value.count('\n')
+-
+     if previous_token.is_continuation:
+       newline = False
+     else:
+-      newline = state.next_token.lineno > previous_lineno
++      newline = state.next_token.lineno > previous_token.end_lineno
+ 
+     state.AddTokenToState(newline=newline, dry_run=False)
+ 
+@@ -228,7 +221,8 @@ def _LineContainsI18n(line):
+ 
+ def _LineContainsPylintDisableLineTooLong(line):
+   """Return true if there is a "pylint: disable=line-too-long" comment."""
+-  return re.search(r'\bpylint:\s+disable=line-too-long\b', line.last.value)
++  return (line.last.is_comment and
++          re.search(r'\bpylint:\s+disable=line-too-long\b', line.last.value))
+ 
+ 
+ def _LineHasContinuationMarkers(line):
+@@ -400,7 +394,19 @@ def _FormatFinalLines(final_lines):
+   formatted_code = []
+   for line in final_lines:
+     formatted_line = []
++    fstring_depth = 0
+     for tok in line.tokens:
++      if line.disable and tok.type == token.FSTRING_START:
++        if not fstring_depth:
++          source = pytree_utils.GetNodeAnnotation(
++              tok.node, pytree_utils.Annotation.FSTRING_SOURCE)
++          formatted_line.extend((tok.formatted_whitespace_prefix, source))
++        fstring_depth += 1
++      if fstring_depth:
++        # The preserved source already includes nested f-strings and comments.
++        if tok.type == token.FSTRING_END:
++          fstring_depth -= 1
++        continue
+       if not tok.is_pseudo:
+         formatted_line.append(tok.formatted_whitespace_prefix)
+         formatted_line.append(tok.value)
+@@ -705,11 +711,7 @@ def _CalculateNumberOfNewlines(first_token, indent_depth, prev_line,
+   else:
+     first_token_lineno = first_token.lineno
+ 
+-  prev_last_token_lineno = prev_last_token.lineno
+-  if prev_last_token.is_multiline_string:
+-    prev_last_token_lineno += prev_last_token.value.count('\n')
+-
+-  if first_token_lineno - prev_last_token_lineno > 1:
++  if first_token_lineno - prev_last_token.end_lineno > 1:
+     return ONE_BLANK_LINE
+ 
+   return NO_BLANK_LINES
+diff --git a/yapf/yapflib/yapf_api.py b/yapf/yapflib/yapf_api.py
+index aa010bb..2ab2a6c 100644
+--- a/yapf/yapflib/yapf_api.py
++++ b/yapf/yapflib/yapf_api.py
+@@ -31,8 +31,8 @@ These APIs have some common arguments:
+     diff that turns the formatted source into reformatter source.
+ """
+ 
+-import codecs
+ import difflib
++import io
+ import re
+ 
+ from yapf.pyparser import pyparser
+@@ -233,8 +233,9 @@ def ReadFile(filename, logger=None):
+   try:
+     encoding = file_resources.FileEncoding(filename)
+ 
+-    # Preserves line endings.
+-    with codecs.open(filename, mode='r', encoding=encoding) as fd:
++    # Recognize Python's physical line endings without translating them or
++    # treating Unicode separators inside a string as newlines.
++    with open(filename, mode='r', encoding=encoding, newline='') as fd:
+       lines = fd.readlines()
+ 
+     line_ending = file_resources.LineEnding(lines)
+@@ -281,9 +282,14 @@ def _LineRangesToSet(line_ranges):
+ def _MarkLinesToFormat(llines, lines):
+   """Skip sections of code that we shouldn't reformat."""
+   if lines:
++    # An inline suite and its header can start on the same physical line.
++    selected_starts = {
++        uwline.lineno
++        for uwline in llines
++        if lines.intersection(range(uwline.lineno, uwline.last.end_lineno + 1))
++    }
+     for uwline in llines:
+-      uwline.disable = not lines.intersection(
+-          range(uwline.lineno, uwline.last.lineno + 1))
++      uwline.disable = uwline.lineno not in selected_starts
+ 
+   # Now go through the lines and disable any lines explicitly marked as
+   # disabled.
+@@ -301,8 +307,13 @@ def _MarkLinesToFormat(llines, lines):
+               break
+           uwline.disable = True
+           index += 1
+-    elif re.search(DISABLE_PATTERN, uwline.last.value.strip(), re.IGNORECASE):
++    elif uwline.last.is_comment and re.search(
++        DISABLE_PATTERN, uwline.last.value.strip(), re.IGNORECASE):
+       uwline.disable = True
++      previous = index - 1
++      while previous >= 0 and llines[previous].lineno == uwline.lineno:
++        llines[previous].disable = True
++        previous -= 1
+     index += 1
+ 
+ 
+@@ -331,8 +342,8 @@ def _GetUnifiedDiff(before, after, filename='code'):
+   Returns:
+     The unified diff text.
+   """
+-  before = before.splitlines()
+-  after = after.splitlines()
++  before = [line.rstrip('\r\n') for line in io.StringIO(before, newline='')]
++  after = [line.rstrip('\r\n') for line in io.StringIO(after, newline='')]
+   return '\n'.join(
+       difflib.unified_diff(
+           before,

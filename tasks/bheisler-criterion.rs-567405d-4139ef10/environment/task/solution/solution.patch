@@ -1,0 +1,1130 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 1eeb310..dee3b29 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -35,6 +35,7 @@ cast           = "0.3"
+ num-traits     = { version = "0.2", default-features = false, features = ["std"] }
+ oorandom       = "11.1"
+ regex          = { version = "1.5.1", default-features = false, features = ["std"] }
++tempfile       = "3.20.0"
+ 
+ # Optional dependencies
+ rayon = { version = "1.3", optional = true }
+@@ -53,7 +54,6 @@ default-features = false
+ features         = ["svg_backend", "area_series", "line_series"]
+ 
+ [dev-dependencies]
+-tempfile   = "3.5.0"
+ approx     = "0.5.0"
+ quickcheck = { version = "1.0", default-features = false }
+ rand       = "0.8"
+diff --git a/book/src/user_guide/command_line_options.md b/book/src/user_guide/command_line_options.md
+index a38422f..d7ba9ef 100644
+--- a/book/src/user_guide/command_line_options.md
++++ b/book/src/user_guide/command_line_options.md
+@@ -26,11 +26,14 @@ regular expression matching the benchmark ID. For example, running
+ 
+ By default, Criterion.rs will compare the measurements against the previous run (if any). Sometimes it's useful to keep a set of measurements around for several runs. For example, you might want to make multiple changes to the code while comparing against the master branch. For this situation, Criterion.rs supports custom baselines.
+ 
+-* `--save-baseline <name>` will compare against the named baseline, then overwrite it.
++* `--save-baseline <name>` compares against the named baseline. A standalone benchmark executable updates it after every selected benchmark produces a result and the run finishes successfully. Results outside the filter are kept.
+ * `--baseline <name>` will compare against the named baseline without overwriting it. Will fail if the specified baseline is missing any benchmark results.
+ * `--baseline-lenient <name>` will compare against the named baseline without overwriting it. Will not fail if the specified baseline is missing any benchmark results. This is useful for automatically comparing benchmark results between branches in CI.
+ * `--load-baseline <name>` will load the named baseline as the new data set rather than the previous baseline.
+ 
++Each standalone run uses the version of each saved baseline it first accesses throughout the run.
++The name `new` refers to the latest measurement output until a baseline named `new` is saved explicitly.
++
+ Using these options, you can manage multiple baseline measurements. For instance, if you want to compare against a static reference point such as the master branch, you might run:
+ 
+ ```sh
+diff --git a/book/src/user_guide/plots_and_graphs.md b/book/src/user_guide/plots_and_graphs.md
+index 3130801..979f74f 100644
+--- a/book/src/user_guide/plots_and_graphs.md
++++ b/book/src/user_guide/plots_and_graphs.md
+@@ -16,16 +16,11 @@ criterion = { version = "0.5", features = ["html_reports"] }
+ 
+ ## File Structure
+ 
+-The plots and saved data are stored under `target/criterion/$BENCHMARK_NAME/`. Here's an example of
+-the folder structure:
++The plots and measurement output are stored under `target/criterion/$BENCHMARK_NAME/`. Here's an
++example of the folder structure:
+ 
+ ```
+ $BENCHMARK_NAME/
+-├── base/
+-│  ├── raw.csv
+-│  ├── estimates.json
+-│  ├── sample.json
+-│  └── tukey.json
+ ├── change/
+ │  └── estimates.json
+ ├── new/
+@@ -59,15 +54,16 @@ $BENCHMARK_NAME/
+    └── slope.svg
+ ```
+ 
+-The `new` folder contains the statistics for the last benchmarking run, while the `base` folder
+-contains those for the last run on the `base` baseline (see [Command-Line
+-Options](./command_line_options.md#baselines) for more information on baselines). The plots are in
+-the `report` folder. Criterion.rs only keeps historical data for the last run. The `report/both`
+-folder contains plots which show both runs on one plot, while the `report/change` folder contains
+-plots showing the differences between the last two runs. This example shows the plots produced by
++The `new` folder contains the latest measurement output. Standalone runs keep saved baselines in
++versioned storage under `target/criterion/` and can read older baselines such as those in a
++benchmark's `base` folder. The plots are in the `report` folder. The `report/both` folder contains
++plots showing both the measurement and the comparison baseline, while the `report/change` folder
++contains plots showing the differences between them. This example shows the plots produced by
+ the default `bench_function` benchmark method. Other methods may produce additional charts, which
+ will be detailed in their respective pages.
+ 
++See [Command-Line Options](./command_line_options.md#baselines) for more information on baselines.
++
+ ## MAD/Mean/Median/SD/Slope
+ 
+ ![Mean Chart](./mean.svg)
+diff --git a/src/analysis/compare.rs b/src/analysis/compare.rs
+index ab8c9d4..16995de 100644
+--- a/src/analysis/compare.rs
++++ b/src/analysis/compare.rs
+@@ -1,3 +1,5 @@
++use std::path::Path;
++
+ use crate::stats::univariate::Sample;
+ use crate::stats::univariate::{self, mixed};
+ use crate::stats::Distribution;
+@@ -7,17 +9,17 @@ use crate::error::Result;
+ use crate::estimate::{
+     build_change_estimates, ChangeDistributions, ChangeEstimates, ChangePointEstimates, Estimates,
+ };
+-use crate::measurement::Measurement;
+ use crate::report::BenchmarkId;
+-use crate::{fs, Criterion, SavedSample};
++use crate::{fs, SavedSample};
+ 
+ // Common comparison procedure
+ #[allow(clippy::type_complexity)]
+-pub(crate) fn common<M: Measurement>(
++pub(crate) fn common(
+     id: &BenchmarkId,
++    base_dir: &Path,
+     avg_times: &Sample<f64>,
+     config: &BenchmarkConfig,
+-    criterion: &Criterion<M>,
++    output_directory: &Path,
+ ) -> Result<(
+     f64,
+     Distribution<f64>,
+@@ -28,18 +30,10 @@ pub(crate) fn common<M: Measurement>(
+     Vec<f64>,
+     Estimates,
+ )> {
+-    let mut sample_file = criterion.output_directory.clone();
+-    sample_file.push(id.as_directory_name());
+-    sample_file.push(&criterion.baseline_directory);
+-    sample_file.push("sample.json");
+-    let sample: SavedSample = fs::load(&sample_file)?;
++    let sample: SavedSample = fs::load(&base_dir.join("sample.json"))?;
+     let SavedSample { iters, times, .. } = sample;
+ 
+-    let mut estimates_file = criterion.output_directory.clone();
+-    estimates_file.push(id.as_directory_name());
+-    estimates_file.push(&criterion.baseline_directory);
+-    estimates_file.push("estimates.json");
+-    let base_estimates: Estimates = fs::load(&estimates_file)?;
++    let base_estimates: Estimates = fs::load(&base_dir.join("estimates.json"))?;
+ 
+     let base_avg_times: Vec<f64> = iters
+         .iter()
+@@ -48,14 +42,17 @@ pub(crate) fn common<M: Measurement>(
+         .collect();
+     let base_avg_time_sample = Sample::new(&base_avg_times);
+ 
+-    let mut change_dir = criterion.output_directory.clone();
+-    change_dir.push(id.as_directory_name());
+-    change_dir.push("change");
+-    fs::mkdirp(&change_dir)?;
+     let (t_statistic, t_distribution) = t_test(avg_times, base_avg_time_sample, config);
+ 
+-    let (estimates, relative_distributions) =
+-        estimates(id, avg_times, base_avg_time_sample, config, criterion);
++    let (estimates, relative_distributions) = estimates(avg_times, base_avg_time_sample, config);
++
++    let change_dir = output_directory.join(id.as_directory_name()).join("change");
++    // An older run could have saved a baseline named "change" at this path.
++    if !change_dir.join("sample.json").exists() {
++        log_if_err!(fs::mkdirp(&change_dir)
++            .and_then(|()| fs::save(&estimates, &change_dir.join("estimates.json"))));
++    }
++
+     Ok((
+         t_statistic,
+         t_distribution,
+@@ -98,12 +95,10 @@ fn t_test(
+ }
+ 
+ // Estimates the relative change in the statistics of the population
+-fn estimates<M: Measurement>(
+-    id: &BenchmarkId,
++fn estimates(
+     avg_times: &Sample<f64>,
+     base_avg_times: &Sample<f64>,
+     config: &BenchmarkConfig,
+-    criterion: &Criterion<M>,
+ ) -> (ChangeEstimates, ChangeDistributions) {
+     fn stats(a: &Sample<f64>, b: &Sample<f64>) -> (f64, f64) {
+         (
+@@ -130,14 +125,5 @@ fn estimates<M: Measurement>(
+ 
+     let estimates = build_change_estimates(&distributions, &points, cl);
+ 
+-    {
+-        log_if_err!({
+-            let mut estimates_path = criterion.output_directory.clone();
+-            estimates_path.push(id.as_directory_name());
+-            estimates_path.push("change");
+-            estimates_path.push("estimates.json");
+-            fs::save(&estimates, &estimates_path)
+-        });
+-    }
+     (estimates, distributions)
+ }
+diff --git a/src/analysis/mod.rs b/src/analysis/mod.rs
+index 03b82fb..56439a2 100644
+--- a/src/analysis/mod.rs
++++ b/src/analysis/mod.rs
+@@ -1,4 +1,4 @@
+-use std::path::Path;
++use std::path::{Path, PathBuf};
+ 
+ use crate::stats::bivariate::regression::Slope;
+ use crate::stats::bivariate::Data;
+@@ -6,8 +6,10 @@ use crate::stats::univariate::outliers::tukey;
+ use crate::stats::univariate::Sample;
+ use crate::stats::{Distribution, Tails};
+ 
++use crate::baseline;
+ use crate::benchmark::BenchmarkConfig;
+ use crate::connection::OutgoingMessage;
++use crate::error::Result;
+ use crate::estimate::{
+     build_estimates, ConfidenceInterval, Distributions, Estimate, Estimates, PointEstimates,
+ };
+@@ -45,28 +47,30 @@ pub(crate) fn common<M: Measurement, T: ?Sized>(
+     parameter: &T,
+     throughput: Option<Throughput>,
+ ) {
++    let tracked = criterion.connection.is_none() && baseline::benchmark_started();
+     criterion.report.benchmark_start(id, report_context);
+ 
+-    if let Baseline::CompareStrict = criterion.baseline {
+-        if !base_dir_exists(
+-            id,
+-            &criterion.baseline_directory,
+-            &criterion.output_directory,
+-        ) {
++    // Resolve the comparison before sampling so a save compares all of its results to the
++    // same version, even if another run publishes while this benchmark is measuring.
++    let base_dir = if criterion.connection.is_none() {
++        let directory = resolve_baseline(criterion, &criterion.baseline_directory, id);
++        if matches!(criterion.baseline, Baseline::CompareStrict) && directory.is_none() {
+             panic!(
+                 "Baseline '{base}' must exist before comparison is allowed; try --save-baseline {base}",
+-                base=criterion.baseline_directory,
++                base = criterion.baseline_directory,
+             );
+         }
+-    }
++        directory
++    } else {
++        None
++    };
+ 
+     let (sampling_mode, iters, times);
+     if let Some(baseline) = &criterion.load_baseline {
+-        let mut sample_path = criterion.output_directory.clone();
+-        sample_path.push(id.as_directory_name());
+-        sample_path.push(baseline);
+-        sample_path.push("sample.json");
+-        let loaded = fs::load::<SavedSample, _>(&sample_path);
++        let directory = resolve_baseline(criterion, baseline, id).unwrap_or_else(|| {
++            panic!("Baseline '{baseline}' must exist before it can be loaded; try --save-baseline {baseline}")
++        });
++        let loaded = fs::load::<SavedSample, _>(&directory.join("sample.json"));
+ 
+         match loaded {
+             Err(err) => panic!(
+@@ -128,26 +132,8 @@ pub(crate) fn common<M: Measurement, T: ?Sized>(
+         .collect::<Vec<f64>>();
+     let avg_times = Sample::new(&avg_times);
+ 
+-    if criterion.should_save_baseline() {
+-        log_if_err!({
+-            let mut new_dir = criterion.output_directory.clone();
+-            new_dir.push(id.as_directory_name());
+-            new_dir.push("new");
+-            fs::mkdirp(&new_dir)
+-        });
+-    }
+-
+     let data = Data::new(&iters, &times);
+     let labeled_sample = tukey::classify(avg_times);
+-    if criterion.should_save_baseline() {
+-        log_if_err!({
+-            let mut tukey_file = criterion.output_directory.to_owned();
+-            tukey_file.push(id.as_directory_name());
+-            tukey_file.push("new");
+-            tukey_file.push("tukey.json");
+-            fs::save(&labeled_sample.fences(), &tukey_file)
+-        });
+-    }
+     let (mut distributions, mut estimates) = estimates(avg_times, config);
+     if sampling_mode.is_linear() {
+         let (distribution, slope) = regression(&data, config);
+@@ -156,36 +142,14 @@ pub(crate) fn common<M: Measurement, T: ?Sized>(
+         distributions.slope = Some(distribution);
+     }
+ 
+-    if criterion.should_save_baseline() {
+-        log_if_err!({
+-            let mut sample_file = criterion.output_directory.clone();
+-            sample_file.push(id.as_directory_name());
+-            sample_file.push("new");
+-            sample_file.push("sample.json");
+-            fs::save(
+-                &SavedSample {
+-                    sampling_mode,
+-                    iters: data.x().as_ref().to_vec(),
+-                    times: data.y().as_ref().to_vec(),
+-                },
+-                &sample_file,
+-            )
+-        });
+-        log_if_err!({
+-            let mut estimates_file = criterion.output_directory.clone();
+-            estimates_file.push(id.as_directory_name());
+-            estimates_file.push("new");
+-            estimates_file.push("estimates.json");
+-            fs::save(&estimates, &estimates_file)
+-        });
+-    }
+-
+-    let compare_data = if base_dir_exists(
+-        id,
+-        &criterion.baseline_directory,
+-        &criterion.output_directory,
+-    ) {
+-        let result = compare::common(id, avg_times, config, criterion);
++    let compare_data = if let Some(base_dir) = base_dir {
++        let result = compare::common(
++            id,
++            &base_dir,
++            avg_times,
++            config,
++            &criterion.output_directory,
++        );
+         match result {
+             Ok((
+                 t_value,
+@@ -222,7 +186,7 @@ pub(crate) fn common<M: Measurement, T: ?Sized>(
+     };
+ 
+     let measurement_data = crate::report::MeasurementData {
+-        data: Data::new(&iters, &times),
++        data,
+         avg_times: labeled_sample,
+         absolute_estimates: estimates,
+         distributions,
+@@ -230,39 +194,76 @@ pub(crate) fn common<M: Measurement, T: ?Sized>(
+         throughput,
+     };
+ 
+-    criterion.report.measurement_complete(
+-        id,
+-        report_context,
+-        &measurement_data,
+-        criterion.measurement.formatter(),
+-    );
++    let formatter = criterion.measurement.formatter();
++    criterion
++        .report
++        .measurement_complete(id, report_context, &measurement_data, formatter);
+ 
+     if criterion.should_save_baseline() {
+-        log_if_err!({
+-            let mut benchmark_file = criterion.output_directory.clone();
+-            benchmark_file.push(id.as_directory_name());
+-            benchmark_file.push("new");
+-            benchmark_file.push("benchmark.json");
+-            fs::save(&id, &benchmark_file)
+-        });
+-    }
+-
+-    if criterion.connection.is_none() {
+-        if let Baseline::Save = criterion.baseline {
+-            copy_new_dir_to_base(
+-                id.as_directory_name(),
+-                &criterion.baseline_directory,
++        let write = |directory: &Path| -> Result<()> {
++            fs::mkdirp(directory)?;
++            fs::save(
++                &measurement_data.avg_times.fences(),
++                &directory.join("tukey.json"),
++            )?;
++            fs::save(
++                &SavedSample {
++                    sampling_mode,
++                    iters: iters.to_vec(),
++                    times: times.to_vec(),
++                },
++                &directory.join("sample.json"),
++            )?;
++            fs::save(
++                &measurement_data.absolute_estimates,
++                &directory.join("estimates.json"),
++            )?;
++            #[cfg(feature = "csv_output")]
++            crate::csv_report::write_file(
++                &directory.join("raw.csv"),
++                id,
++                &measurement_data,
++                formatter,
++            )?;
++            fs::save(id, &directory.join("benchmark.json"))
++        };
++
++        if matches!(criterion.baseline, Baseline::Save) {
++            if let Err(error) = baseline::save(
+                 &criterion.output_directory,
+-            );
++                &criterion.baseline_directory,
++                id,
++                write,
++            ) {
++                if tracked {
++                    panic!(
++                        "Failed to stage baseline '{}': {error}",
++                        criterion.baseline_directory
++                    );
++                }
++                crate::error::log_error(&error);
++            }
++        } else {
++            let new_dir = criterion
++                .output_directory
++                .join(id.as_directory_name())
++                .join("new");
++            log_if_err!(write(&new_dir));
+         }
+     }
++
++    if tracked {
++        baseline::benchmark_completed(&criterion.output_directory, id);
++    }
+ }
+ 
+-fn base_dir_exists(id: &BenchmarkId, baseline: &str, output_directory: &Path) -> bool {
+-    let mut base_dir = output_directory.to_owned();
+-    base_dir.push(id.as_directory_name());
+-    base_dir.push(baseline);
+-    base_dir.exists()
++fn resolve_baseline<M: Measurement>(
++    criterion: &Criterion<M>,
++    name: &str,
++    id: &BenchmarkId,
++) -> Option<PathBuf> {
++    baseline::resolve(&criterion.output_directory, name, id)
++        .unwrap_or_else(|error| panic!("Failed to read baseline '{name}': {error}"))
+ }
+ 
+ // Performs a simple linear regression on the sample
+@@ -335,36 +336,3 @@ fn estimates(avg_times: &Sample<f64>, config: &BenchmarkConfig) -> (Distribution
+ 
+     (distributions, estimates)
+ }
+-
+-fn copy_new_dir_to_base(id: &str, baseline: &str, output_directory: &Path) {
+-    let root_dir = Path::new(output_directory).join(id);
+-    let base_dir = root_dir.join(baseline);
+-    let new_dir = root_dir.join("new");
+-
+-    if !new_dir.exists() {
+-        return;
+-    };
+-    if !base_dir.exists() {
+-        try_else_return!(fs::mkdirp(&base_dir));
+-    }
+-
+-    // TODO: consider using walkdir or similar to generically copy.
+-    try_else_return!(fs::cp(
+-        &new_dir.join("estimates.json"),
+-        &base_dir.join("estimates.json")
+-    ));
+-    try_else_return!(fs::cp(
+-        &new_dir.join("sample.json"),
+-        &base_dir.join("sample.json")
+-    ));
+-    try_else_return!(fs::cp(
+-        &new_dir.join("tukey.json"),
+-        &base_dir.join("tukey.json")
+-    ));
+-    try_else_return!(fs::cp(
+-        &new_dir.join("benchmark.json"),
+-        &base_dir.join("benchmark.json")
+-    ));
+-    #[cfg(feature = "csv_output")]
+-    try_else_return!(fs::cp(&new_dir.join("raw.csv"), &base_dir.join("raw.csv")));
+-}
+diff --git a/src/baseline.rs b/src/baseline.rs
+new file mode 100644
+--- /dev/null
++++ b/src/baseline.rs
+@@ -0,0 +1,348 @@
++use std::cell::RefCell;
++use std::collections::{hash_map::Entry, HashMap};
++use std::fs as std_fs;
++use std::io::ErrorKind;
++use std::path::{Path, PathBuf};
++
++use serde::{Deserialize, Serialize};
++use tempfile::TempDir;
++
++use crate::error::{Error, Result};
++use crate::fs;
++use crate::report::BenchmarkId;
++
++// Benchmark directory names cannot contain a caret after filename sanitization.
++pub(crate) const STORE_DIRECTORY: &str = ".criterion^baselines";
++const MANIFEST_FILE: &str = "manifest.json";
++const GENERATION_PREFIX: &str = "generation-";
++const RESULT_FILES: &[&str] = &[
++    "estimates.json",
++    "sample.json",
++    "tukey.json",
++    "benchmark.json",
++    #[cfg(feature = "csv_output")]
++    "raw.csv",
++];
++
++type Baseline = HashMap<String, Artifact>;
++type Manifest = HashMap<String, Baseline>;
++
++#[derive(Serialize, Deserialize)]
++struct Artifact {
++    generation: u64,
++    index: usize,
++}
++
++fn benchmark_key(id: &BenchmarkId) -> String {
++    // Keep the ID components distinct even when they contain slashes or sanitize to the same path.
++    serde_json::to_string(&(&id.group_id, &id.function_id, &id.value_str))
++        .expect("benchmark ID components are strings")
++}
++
++fn absolute_output(output: &Path) -> Result<PathBuf> {
++    let output = if output.as_os_str().is_empty() {
++        Path::new(".")
++    } else {
++        output
++    };
++    std::path::absolute(output).map_err(|inner| Error::AccessError {
++        path: output.to_owned(),
++        inner,
++    })
++}
++
++fn generation_path(store: &Path, generation: u64) -> PathBuf {
++    store.join(format!("{GENERATION_PREFIX}{generation}"))
++}
++
++fn current_manifest(store: &Path) -> Result<(u64, Manifest)> {
++    let access_error = |inner| Error::AccessError {
++        path: store.to_owned(),
++        inner,
++    };
++    let entries = match std_fs::read_dir(store) {
++        Ok(entries) => entries,
++        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((0, Manifest::new())),
++        Err(error) => return Err(access_error(error)),
++    };
++    let mut generation = 0;
++    for entry in entries {
++        let name = entry.map_err(access_error)?.file_name();
++        if let Some(number) = name
++            .to_str()
++            .and_then(|name| name.strip_prefix(GENERATION_PREFIX))
++            .and_then(|number| number.parse().ok())
++        {
++            generation = generation.max(number);
++        }
++    }
++    if generation == 0 {
++        return Ok((0, Manifest::new()));
++    }
++    let manifest = fs::load(&generation_path(store, generation).join(MANIFEST_FILE))?;
++    Ok((generation, manifest))
++}
++
++struct PendingSave {
++    directory: TempDir,
++    updates: HashMap<String, HashMap<String, usize>>,
++    next_index: usize,
++}
++
++impl PendingSave {
++    fn new(store: &Path) -> Result<Self> {
++        fs::mkdirp(store)?;
++        let directory =
++            TempDir::with_prefix_in(".staging-", store).map_err(|inner| Error::AccessError {
++                path: store.to_owned(),
++                inner,
++            })?;
++        Ok(Self {
++            directory,
++            updates: HashMap::new(),
++            next_index: 0,
++        })
++    }
++
++    fn stage(&mut self, name: &str, id: &BenchmarkId) -> PathBuf {
++        let index = self.next_index;
++        self.next_index += 1;
++        self.updates
++            .entry(name.to_owned())
++            .or_default()
++            .insert(benchmark_key(id), index);
++        self.directory.path().join(index.to_string())
++    }
++
++    fn publish(self, store: &Path) -> Result<()> {
++        loop {
++            // Merge into the current manifest, which may have changed since measurement started.
++            let (generation, mut manifest) = current_manifest(store)?;
++            let next = generation + 1;
++            for (name, updates) in &self.updates {
++                let baseline = manifest.entry(name.clone()).or_default();
++                baseline.extend(updates.iter().map(|(id, &index)| {
++                    (
++                        id.clone(),
++                        Artifact {
++                            generation: next,
++                            index,
++                        },
++                    )
++                }));
++            }
++            fs::save(&manifest, &self.directory.path().join(MANIFEST_FILE))?;
++
++            // A single rename publishes the manifest and its artifacts. The destination of a
++            // competing commit is non-empty, so the rename cannot replace it.
++            let destination = generation_path(store, next);
++            match std_fs::rename(self.directory.path(), &destination) {
++                Ok(()) => {
++                    let _ = self.directory.keep();
++                    return Ok(());
++                }
++                Err(_) if destination.is_dir() => continue,
++                Err(inner) => {
++                    return Err(Error::AccessError {
++                        path: destination,
++                        inner,
++                    })
++                }
++            }
++        }
++    }
++}
++
++#[derive(Default)]
++struct RunOutput {
++    pinned: HashMap<String, Option<Baseline>>,
++    save: Option<PendingSave>,
++    completed_benchmarks: Vec<BenchmarkId>,
++}
++
++#[derive(Default)]
++struct Run {
++    outputs: HashMap<PathBuf, RunOutput>,
++    unfinished_benchmarks: usize,
++}
++
++thread_local! {
++    // Each criterion_group! creates its own Criterion, but a harness invokes all its groups on
++    // the same thread. The scope also covers the final summary and works for custom group functions.
++    static RUN: RefCell<Option<Run>> = const { RefCell::new(None) };
++}
++
++struct RunScope(Option<Run>);
++
++impl Drop for RunScope {
++    fn drop(&mut self) {
++        RUN.replace(self.0.take());
++    }
++}
++
++#[doc(hidden)]
++pub fn run_with_baselines(run: impl FnOnce()) {
++    let _scope = RunScope(RUN.replace(Some(Run::default())));
++    run();
++
++    let run = RUN.with_borrow_mut(Option::take).unwrap();
++    if run.unfinished_benchmarks == 0 {
++        for (output, state) in run.outputs {
++            if let Some(save) = state.save {
++                save.publish(&output.join(STORE_DIRECTORY))
++                    .unwrap_or_else(|error| panic!("Failed to publish baselines: {error}"));
++            }
++        }
++    }
++}
++
++pub(crate) fn benchmark_started() -> bool {
++    RUN.with_borrow_mut(|run| {
++        if let Some(run) = run {
++            run.unfinished_benchmarks += 1;
++            true
++        } else {
++            false
++        }
++    })
++}
++
++pub(crate) fn benchmark_completed(output: &Path, id: &BenchmarkId) {
++    RUN.with_borrow_mut(|run| {
++        if let Some(run) = run {
++            run.unfinished_benchmarks -= 1;
++            if let Ok(output) = absolute_output(output) {
++                run.outputs
++                    .entry(output)
++                    .or_default()
++                    .completed_benchmarks
++                    .push(id.clone());
++            }
++        }
++    });
++}
++
++pub(crate) fn resolve(output: &Path, name: &str, id: &BenchmarkId) -> Result<Option<PathBuf>> {
++    let output = absolute_output(output)?;
++    let store = output.join(STORE_DIRECTORY);
++    let find_directory = |baseline: Option<&Baseline>| {
++        if let Some(artifact) = baseline.and_then(|baseline| baseline.get(&benchmark_key(id))) {
++            let directory =
++                generation_path(&store, artifact.generation).join(artifact.index.to_string());
++            return Some(directory);
++        }
++        if name == "new" && baseline.is_some() {
++            // Once "new" has been explicitly saved, its entries come from that named baseline.
++            // The old "new" directory is also used for ordinary reports.
++            return None;
++        }
++
++        // Managed saves leave legacy baseline files in place to fill in any benchmarks that
++        // have yet to be refreshed, including for readers pinned before the first commit.
++        let directory = output.join(id.as_directory_name()).join(name);
++        directory.join("sample.json").is_file().then_some(directory)
++    };
++
++    RUN.with_borrow_mut(|run| {
++        if let Some(run) = run {
++            let output = run.outputs.entry(output.clone()).or_default();
++            let baseline = match output.pinned.entry(name.to_owned()) {
++                Entry::Occupied(entry) => entry.into_mut(),
++                Entry::Vacant(entry) => {
++                    let (_, mut manifest) = current_manifest(&store)?;
++                    entry.insert(manifest.remove(name))
++                }
++            };
++            Ok(find_directory(baseline.as_ref()))
++        } else {
++            let (_, manifest) = current_manifest(&store)?;
++            Ok(find_directory(manifest.get(name)))
++        }
++    })
++}
++
++pub(crate) fn save(
++    output: &Path,
++    name: &str,
++    id: &BenchmarkId,
++    write: impl FnOnce(&Path) -> Result<()>,
++) -> Result<()> {
++    let output = absolute_output(output)?;
++    let store = output.join(STORE_DIRECTORY);
++    let staged = RUN.with_borrow_mut(|run| {
++        run.as_mut()
++            .map(|run| -> Result<_> {
++                let pending = &mut run.outputs.entry(output.clone()).or_default().save;
++                let save = match pending {
++                    Some(save) => save,
++                    None => pending.insert(PendingSave::new(&store)?),
++                };
++                Ok(save.stage(name, id))
++            })
++            .transpose()
++    })?;
++
++    let benchmark_dir = output.join(id.as_directory_name());
++    let new_dir = benchmark_dir.join("new");
++    if let Some(staged) = staged {
++        write(&staged)?;
++        // Keep the legacy replay alias readable until an explicit save of "new" commits.
++        if name != "new" {
++            log_if_err!(copy_results(&staged, &new_dir));
++        }
++        return Ok(());
++    }
++
++    // Criterion can also be driven directly, with each benchmark saving immediately.
++    // Use the versioned store in an output directory that already uses it.
++    if store.is_dir() {
++        let mut save = PendingSave::new(&store)?;
++        let staged = save.stage(name, id);
++        write(&staged)?;
++        if name != "new" {
++            log_if_err!(copy_results(&staged, &new_dir));
++        }
++        return save.publish(&store);
++    }
++
++    write(&new_dir)?;
++    let base_dir = benchmark_dir.join(name);
++    if base_dir != new_dir {
++        copy_results(&new_dir, &base_dir)?;
++    }
++    Ok(())
++}
++
++pub(crate) fn staged_directory(output: &Path, id: &BenchmarkId) -> Option<PathBuf> {
++    let output = absolute_output(output).ok()?;
++    RUN.with_borrow(|run| {
++        let save = run.as_ref()?.outputs.get(&output)?.save.as_ref()?;
++        let key = benchmark_key(id);
++        let index = save
++            .updates
++            .values()
++            .filter_map(|ids| ids.get(&key))
++            .max()?;
++        Some(save.directory.path().join(index.to_string()))
++    })
++}
++
++pub(crate) fn completed_benchmarks(output: &Path) -> Vec<BenchmarkId> {
++    let Ok(output) = absolute_output(output) else {
++        return Vec::new();
++    };
++    RUN.with_borrow(|run| {
++        run.as_ref()
++            .and_then(|run| run.outputs.get(&output))
++            .map(|state| state.completed_benchmarks.clone())
++            .unwrap_or_default()
++    })
++}
++
++fn copy_results(from: &Path, to: &Path) -> Result<()> {
++    fs::mkdirp(to)?;
++    for file in RESULT_FILES {
++        fs::cp(&from.join(file), &to.join(file))?;
++    }
++    Ok(())
++}
+diff --git a/src/benchmark_group.rs b/src/benchmark_group.rs
+index 7f9009b..8c48280 100644
+--- a/src/benchmark_group.rs
++++ b/src/benchmark_group.rs
+@@ -389,6 +389,7 @@ impl<'a, M: Measurement> Drop for BenchmarkGroup<'a, M> {
+                 &report_context,
+                 &self.all_ids,
+                 self.criterion.measurement.formatter(),
++                self.criterion.load_baseline.as_deref(),
+             );
+         }
+         if self.any_matched && !self.criterion.mode.is_terse() {
+diff --git a/src/csv_report.rs b/src/csv_report.rs
+index 2b5f0d1..745f09d 100644
+--- a/src/csv_report.rs
++++ b/src/csv_report.rs
+@@ -1,6 +1,6 @@
+ use crate::error::Result;
+ use crate::measurement::ValueFormatter;
+-use crate::report::{BenchmarkId, MeasurementData, Report, ReportContext};
++use crate::report::{BenchmarkId, MeasurementData};
+ use crate::Throughput;
+ use csv::Writer;
+ use serde::Serialize;
+@@ -60,34 +60,15 @@ impl<W: Write> CsvReportWriter<W> {
+     }
+ }
+ 
+-pub struct FileCsvReport;
+-impl FileCsvReport {
+-    fn write_file(
+-        &self,
+-        path: &Path,
+-        id: &BenchmarkId,
+-        measurements: &MeasurementData<'_>,
+-        formatter: &dyn ValueFormatter,
+-    ) -> Result<()> {
+-        let writer = Writer::from_path(path)?;
+-        let mut writer = CsvReportWriter { writer };
+-        writer.write_data(id, measurements, formatter)?;
+-        Ok(())
+-    }
+-}
+-
+-impl Report for FileCsvReport {
+-    fn measurement_complete(
+-        &self,
+-        id: &BenchmarkId,
+-        context: &ReportContext,
+-        measurements: &MeasurementData<'_>,
+-        formatter: &dyn ValueFormatter,
+-    ) {
+-        let mut path = context.output_directory.clone();
+-        path.push(id.as_directory_name());
+-        path.push("new");
+-        path.push("raw.csv");
+-        log_if_err!(self.write_file(&path, id, measurements, formatter));
+-    }
++pub(crate) fn write_file(
++    path: &Path,
++    id: &BenchmarkId,
++    measurements: &MeasurementData<'_>,
++    formatter: &dyn ValueFormatter,
++) -> Result<()> {
++    let writer = Writer::from_path(path)?;
++    let mut writer = CsvReportWriter { writer };
++    writer.write_data(id, measurements, formatter)?;
++    writer.writer.flush().map_err(csv::Error::from)?;
++    Ok(())
+ }
+diff --git a/src/fs.rs b/src/fs.rs
+index 98badbc..2206469 100644
+--- a/src/fs.rs
++++ b/src/fs.rs
+@@ -36,7 +36,7 @@ where
+ 
+ pub fn mkdirp<P>(path: &P) -> Result<()>
+ where
+-    P: AsRef<Path>,
++    P: AsRef<Path> + ?Sized,
+ {
+     fs::create_dir_all(path.as_ref()).map_err(|inner| Error::AccessError {
+         inner,
+@@ -94,8 +94,10 @@ where
+ 
+     let mut ids = vec![];
+ 
++    let store = directory.as_ref().join(crate::baseline::STORE_DIRECTORY);
+     for entry in WalkDir::new(directory)
+         .into_iter()
++        .filter_entry(|entry| entry.path() != store)
+         // Ignore errors.
+         .filter_map(::std::result::Result::ok)
+         .filter(is_benchmark)
+diff --git a/src/html/mod.rs b/src/html/mod.rs
+index 687cd23..a8df32e 100644
+--- a/src/html/mod.rs
++++ b/src/html/mod.rs
+@@ -1,6 +1,7 @@
+ use crate::report::{make_filename_safe, BenchmarkId, MeasurementData, Report, ReportContext};
+ use crate::stats::bivariate::regression::Slope;
+ 
++use crate::baseline;
+ use crate::estimate::Estimate;
+ use crate::format;
+ use crate::fs;
+@@ -405,6 +406,7 @@ impl Report for Html {
+         context: &ReportContext,
+         all_ids: &[BenchmarkId],
+         formatter: &dyn ValueFormatter,
++        load_baseline: Option<&str>,
+     ) {
+         let all_ids = all_ids
+             .iter()
+@@ -419,7 +421,10 @@ impl Report for Html {
+ 
+         let group_id = all_ids[0].group_id.clone();
+ 
+-        let data = self.load_summary_data(&context.output_directory, &all_ids);
++        let data = self.load_summary_data(&context.output_directory, &all_ids, load_baseline);
++        if data.is_empty() {
++            return;
++        }
+ 
+         let mut function_ids = BTreeSet::new();
+         let mut value_strs = Vec::with_capacity(all_ids.len());
+@@ -524,7 +529,14 @@ impl Report for Html {
+             return;
+         }
+ 
+-        let mut found_ids = try_else_return!(fs::list_existing_benchmarks(&output_directory));
++        let reported = try_else_return!(fs::list_existing_benchmarks(&output_directory));
++        let mut found_ids: Vec<_> = reported
++            .into_iter()
++            .chain(baseline::completed_benchmarks(output_directory))
++            .map(|id| (id.as_directory_name().to_owned(), id))
++            .collect::<HashMap<_, _>>()
++            .into_values()
++            .collect();
+         found_ids.sort_unstable_by_key(|id| id.id().to_owned());
+ 
+         // Group IDs by group id
+@@ -708,11 +720,18 @@ impl Html {
+         &self,
+         output_directory: &Path,
+         all_ids: &[&'a BenchmarkId],
++        load_baseline: Option<&str>,
+     ) -> Vec<(&'a BenchmarkId, Vec<f64>)> {
+         all_ids
+             .iter()
+             .filter_map(|id| {
+-                let entry = output_directory.join(id.as_directory_name()).join("new");
++                let entry = if let Some(name) = load_baseline {
++                    try_else_return!(baseline::resolve(output_directory, name, id), || None)?
++                } else {
++                    baseline::staged_directory(output_directory, id).unwrap_or_else(|| {
++                        output_directory.join(id.as_directory_name()).join("new")
++                    })
++                };
+ 
+                 let SavedSample { iters, times, .. } =
+                     try_else_return!(fs::load(&entry.join("sample.json")), || None);
+diff --git a/src/lib.rs b/src/lib.rs
+index c2e6af0..a44106e 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
+ mod macros_private;
+ #[macro_use]
+ mod analysis;
++mod baseline;
+ mod benchmark;
+ #[macro_use]
+ mod benchmark_group;
+@@ -80,6 +81,8 @@ use crate::plot::{Gnuplot, Plotter};
+ use crate::profiler::{ExternalProfiler, Profiler};
+ use crate::report::{BencherReport, CliReport, CliVerbosity, Report, ReportContext, Reports};
+ 
++#[doc(hidden)]
++pub use crate::baseline::run_with_baselines;
+ #[cfg(feature = "async")]
+ pub use crate::bencher::AsyncBencher;
+ pub use crate::bencher::Bencher;
+@@ -251,8 +254,7 @@ pub enum Baseline {
+     /// `CompareStrict` compares against a previous saved version of the baseline.
+     /// If a previous baseline does not exist, a panic occurs.
+     CompareStrict,
+-    /// `Save` writes the benchmark results to the baseline directory,
+-    /// overwriting any results that were previously there.
++    /// `Save` updates the baseline with the current benchmark results.
+     Save,
+     /// `Discard` benchmark results.
+     Discard,
+@@ -400,7 +402,6 @@ impl Default for Criterion {
+             bencher_enabled: false,
+             bencher: BencherReport,
+             html: default_plotting_backend().create_plotter().map(Html::new),
+-            csv_enabled: cfg!(feature = "csv_output"),
+         };
+ 
+         let mut criterion = Criterion {
+@@ -435,7 +436,6 @@ impl Default for Criterion {
+             // disable all reports when connected to cargo-criterion; it will do the reporting.
+             criterion.report.cli_enabled = false;
+             criterion.report.bencher_enabled = false;
+-            criterion.report.csv_enabled = false;
+             criterion.report.html = None;
+         }
+         criterion
+@@ -782,7 +782,7 @@ impl<M: Measurement> Criterion<M> {
+                 .short('s')
+                 .long("save-baseline")
+                 .default_value("base")
+-                .help("Save results under a named baseline."))
++                .help("Update a named baseline after the selected benchmarks complete."))
+             .arg(Arg::new("discard-baseline")
+                 .long("discard-baseline")
+                 .num_args(0)
+@@ -1038,7 +1038,6 @@ https://bheisler.github.io/criterion.rs/book/faq.html
+             // disable all reports when connected to cargo-criterion; it will do the reporting.
+             self.report.cli_enabled = false;
+             self.report.bencher_enabled = false;
+-            self.report.csv_enabled = false;
+             self.report.html = None;
+         } else {
+             match matches.get_one("output-format").map(String::as_str) {
+diff --git a/src/macros.rs b/src/macros.rs
+index 55cbdc0..0e018ba 100644
+--- a/src/macros.rs
++++ b/src/macros.rs
+@@ -115,13 +115,15 @@ macro_rules! criterion_group {
+ macro_rules! criterion_main {
+     ( $( $group:path ),+ $(,)* ) => {
+         fn main() {
+-            $(
+-                $group();
+-            )+
++            $crate::run_with_baselines(|| {
++                $(
++                    $group();
++                )+
+ 
+-            $crate::Criterion::default()
+-                .configure_from_args()
+-                .final_summary();
++                $crate::Criterion::default()
++                    .configure_from_args()
++                    .final_summary();
++            });
+         }
+     }
+ }
+diff --git a/src/report.rs b/src/report.rs
+index 56dc214..b7c4562 100644
+--- a/src/report.rs
++++ b/src/report.rs
+@@ -1,5 +1,3 @@
+-#[cfg(feature = "csv_output")]
+-use crate::csv_report::FileCsvReport;
+ use crate::stats::bivariate::regression::Slope;
+ use crate::stats::univariate::outliers::tukey::LabeledSample;
+ use crate::{html::Html, stats::bivariate::Data};
+@@ -302,6 +300,7 @@ pub(crate) trait Report {
+         _context: &ReportContext,
+         _all_ids: &[BenchmarkId],
+         _formatter: &dyn ValueFormatter,
++        _load_baseline: Option<&str>,
+     ) {
+     }
+     fn final_summary(&self, _context: &ReportContext) {}
+@@ -313,7 +312,6 @@ pub(crate) struct Reports {
+     pub(crate) cli: CliReport,
+     pub(crate) bencher_enabled: bool,
+     pub(crate) bencher: BencherReport,
+-    pub(crate) csv_enabled: bool,
+     pub(crate) html: Option<Html>,
+ }
+ macro_rules! reports_impl {
+@@ -325,10 +323,6 @@ macro_rules! reports_impl {
+             if self.bencher_enabled {
+                 self.bencher.$name($($argn),*);
+             }
+-            #[cfg(feature = "csv_output")]
+-            if self.csv_enabled {
+-                FileCsvReport.$name($($argn),*);
+-            }
+             if let Some(reporter) = &self.html {
+                 reporter.$name($($argn),*);
+             }
+@@ -365,7 +359,8 @@ impl Report for Reports {
+         &self,
+         context: &ReportContext,
+         all_ids: &[BenchmarkId],
+-        formatter: &dyn ValueFormatter
++        formatter: &dyn ValueFormatter,
++        load_baseline: Option<&str>
+     ));
+ 
+     reports_impl!(fn final_summary(&self, context: &ReportContext));

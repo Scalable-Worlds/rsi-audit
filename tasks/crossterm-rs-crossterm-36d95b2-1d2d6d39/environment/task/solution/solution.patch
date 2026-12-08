@@ -1,0 +1,1928 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 41c3797..bdc9238 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -28,7 +28,7 @@ default = ["bracketed-paste", "events", "windows", "derive-more"]
+ bracketed-paste = []
+ 
+ ## Enables reading input/events from the system using the [`event`] module.
+-events = ["dep:mio", "dep:signal-hook", "dep:signal-hook-mio"]
++events = ["dep:mio", "dep:signal-hook", "dep:signal-hook-mio", "rustix/event"]
+ 
+ ## Enables windows specific crates.
+ windows = ["dep:winapi", "dep:crossterm_winapi"]
+@@ -71,7 +71,7 @@ filedescriptor = { version = "0.8", optional = true }
+ # compatibility.
+ libc = { version = "0.2", default-features = false, optional = true }
+ mio = { version = "1.0", features = ["os-poll"], optional = true }
+-rustix = { version = "1", default-features = false, features = ["std", "stdio", "termios"] }
++rustix = { version = "1", default-features = false, features = ["fs", "std", "stdio", "termios"] }
+ signal-hook = { version = "0.3.17", optional = true }
+ signal-hook-mio = { version = "0.2.4", features = ["support-v1_0"], optional = true }
+ 
+@@ -84,6 +84,9 @@ serial_test = "3.0.0"
+ temp-env = "0.3.6"
+ tokio = { version = "1.44", features = ["full"] }
+ 
++[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
++rustix = { version = "1", default-features = false, features = ["event", "pty"] }
++
+ # Examples
+ [[example]]
+ name = "event-read"
+diff --git a/src/cursor/sys/unix.rs b/src/cursor/sys/unix.rs
+index 4734212..7f9e72a 100644
+--- a/src/cursor/sys/unix.rs
++++ b/src/cursor/sys/unix.rs
+@@ -8,6 +8,8 @@ use crate::{
+     terminal::{disable_raw_mode, enable_raw_mode, sys::is_raw_mode_enabled},
+ };
+ 
++pub(crate) const CURSOR_POSITION_QUERY: &[u8] = b"\x1B[6n";
++
+ /// Returns the cursor position (column, row).
+ ///
+ /// The top left cell is represented as `(0, 0)`.
+@@ -32,7 +34,7 @@ fn read_position() -> io::Result<(u16, u16)> {
+ fn read_position_raw() -> io::Result<(u16, u16)> {
+     // Use `ESC [ 6 n` to and retrieve the cursor position.
+     let mut stdout = io::stdout();
+-    stdout.write_all(b"\x1B[6n")?;
++    stdout.write_all(CURSOR_POSITION_QUERY)?;
+     stdout.flush()?;
+ 
+     loop {
+diff --git a/src/event/read.rs b/src/event/read.rs
+index 22f989b..2d046f4 100644
+--- a/src/event/read.rs
++++ b/src/event/read.rs
+@@ -1,5 +1,7 @@
+ use std::{collections::vec_deque::VecDeque, io, time::Duration};
+ 
++#[cfg(unix)]
++use crate::event::filter::EventFilter;
+ #[cfg(unix)]
+ use crate::event::source::unix::UnixInternalEventSource;
+ #[cfg(windows)]
+@@ -12,7 +14,6 @@ use crate::event::{filter::Filter, source::EventSource, timeout::PollTimeout, In
+ pub(crate) struct InternalEventReader {
+     events: VecDeque<InternalEvent>,
+     source: Option<Box<dyn EventSource>>,
+-    skipped_events: Vec<InternalEvent>,
+ }
+ 
+ impl Default for InternalEventReader {
+@@ -27,12 +28,19 @@ impl Default for InternalEventReader {
+         InternalEventReader {
+             source,
+             events: VecDeque::with_capacity(32),
+-            skipped_events: Vec::with_capacity(32),
+         }
+     }
+ }
+ 
+ impl InternalEventReader {
++    #[cfg(unix)]
++    pub(crate) fn from_source(source: impl EventSource + 'static) -> Self {
++        Self {
++            source: Some(Box::new(source)),
++            events: VecDeque::with_capacity(32),
++        }
++    }
++
+     /// Returns a `Waker` allowing to wake/force the `poll` method to return `Ok(false)`.
+     #[cfg(feature = "event-stream")]
+     pub(crate) fn waker(&self) -> Waker {
+@@ -60,16 +68,23 @@ impl InternalEventReader {
+         };
+ 
+         let poll_timeout = PollTimeout::new(timeout);
++        let mut enqueue = |event| {
++            let matched = filter.eval(&event);
++            self.events.push_back(event);
++            matched
++        };
+ 
+         loop {
+-            let maybe_event = match event_source.try_read(poll_timeout.leftover()) {
+-                Ok(None) => None,
++            match event_source.try_read(poll_timeout.leftover()) {
++                Ok(None) => {}
+                 Ok(Some(event)) => {
+-                    if filter.eval(&event) {
+-                        Some(event)
+-                    } else {
+-                        self.skipped_events.push(event);
+-                        None
++                    if enqueue(event) {
++                        return Ok(true);
++                    }
++                    // Check events from the same input batch even on a zero-duration poll.
++                    #[cfg(unix)]
++                    if std::iter::from_fn(|| event_source.next_buffered()).any(&mut enqueue) {
++                        return Ok(true);
+                     }
+                 }
+                 Err(e) => {
+@@ -79,16 +94,9 @@ impl InternalEventReader {
+ 
+                     return Err(e);
+                 }
+-            };
+-
+-            if poll_timeout.elapsed() || maybe_event.is_some() {
+-                self.events.extend(self.skipped_events.drain(..));
+-
+-                if let Some(event) = maybe_event {
+-                    self.events.push_front(event);
+-                    return Ok(true);
+-                }
++            }
+ 
++            if poll_timeout.elapsed() {
+                 return Ok(false);
+             }
+         }
+@@ -98,31 +106,55 @@ impl InternalEventReader {
+     where
+         F: Filter,
+     {
+-        let mut skipped_events = VecDeque::new();
+-
+         loop {
+-            while let Some(event) = self.events.pop_front() {
+-                if filter.eval(&event) {
+-                    while let Some(event) = skipped_events.pop_front() {
+-                        self.events.push_back(event);
+-                    }
++            if self.poll(None, filter)? {
++                return Ok(self.take(filter).expect("polled event is queued"));
++            }
++        }
++    }
+ 
+-                    return Ok(event);
+-                } else {
+-                    // We can not directly write events back to `self.events`.
+-                    // If we did, we would put our self's into an endless loop
+-                    // that would enqueue -> dequeue -> enqueue etc.
+-                    // This happens because `poll` in this function will always return true if there are events in it's.
+-                    // And because we just put the non-fulfilling event there this is going to be the case.
+-                    // Instead we can store them into the temporary buffer,
+-                    // and then when the filter is fulfilled write all events back in order.
+-                    skipped_events.push_back(event);
+-                }
++    #[cfg(unix)]
++    pub(crate) fn poll_until(
++        &mut self,
++        timeout: &PollTimeout,
++        filter: &impl Filter,
++    ) -> io::Result<bool> {
++        loop {
++            let ready = self.poll(timeout.leftover(), filter)?;
++            if ready || timeout.elapsed() {
++                return Ok(ready);
+             }
++        }
++    }
+ 
+-            let _ = self.poll(None, filter)?;
++    #[cfg(unix)]
++    pub(crate) fn read_until(
++        &mut self,
++        timeout: &PollTimeout,
++        filter: &impl Filter,
++    ) -> io::Result<Option<InternalEvent>> {
++        if self.poll_until(timeout, filter)? {
++            Ok(self.take(filter))
++        } else {
++            Ok(None)
+         }
+     }
++
++    #[cfg(unix)]
++    pub(crate) fn discard_replies(&mut self) {
++        self.events.retain(|event| EventFilter.eval(event));
++        if let Some(source) = &mut self.source {
++            self.events.extend(
++                std::iter::from_fn(|| source.next_buffered())
++                    .filter(|event| EventFilter.eval(event)),
++            );
++        }
++    }
++
++    fn take(&mut self, filter: &impl Filter) -> Option<InternalEvent> {
++        let index = self.events.iter().position(|event| filter.eval(event))?;
++        self.events.remove(index)
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -148,7 +180,6 @@ mod tests {
+         let mut reader = InternalEventReader {
+             events: VecDeque::new(),
+             source: None,
+-            skipped_events: Vec::with_capacity(32),
+         };
+ 
+         assert!(reader.poll(None, &InternalEventFilter).is_err());
+@@ -165,7 +196,6 @@ mod tests {
+         let mut reader = InternalEventReader {
+             events: vec![InternalEvent::Event(Event::Resize(10, 10))].into(),
+             source: None,
+-            skipped_events: Vec::with_capacity(32),
+         };
+ 
+         assert!(reader.poll(None, &InternalEventFilter).unwrap());
+@@ -181,7 +211,6 @@ mod tests {
+             ]
+             .into(),
+             source: None,
+-            skipped_events: Vec::with_capacity(32),
+         };
+ 
+         assert!(reader.poll(None, &CursorPositionFilter).unwrap());
+@@ -194,7 +223,6 @@ mod tests {
+         let mut reader = InternalEventReader {
+             events: vec![EVENT].into(),
+             source: None,
+-            skipped_events: Vec::with_capacity(32),
+         };
+ 
+         assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
+@@ -208,7 +236,6 @@ mod tests {
+         let mut reader = InternalEventReader {
+             events: vec![InternalEvent::Event(Event::Resize(10, 10)), CURSOR_EVENT].into(),
+             source: None,
+-            skipped_events: Vec::with_capacity(32),
+         };
+ 
+         assert_eq!(reader.read(&CursorPositionFilter).unwrap(), CURSOR_EVENT);
+@@ -223,7 +250,6 @@ mod tests {
+         let mut reader = InternalEventReader {
+             events: vec![SKIPPED_EVENT, CURSOR_EVENT].into(),
+             source: None,
+-            skipped_events: Vec::with_capacity(32),
+         };
+ 
+         assert_eq!(reader.read(&CursorPositionFilter).unwrap(), CURSOR_EVENT);
+@@ -237,7 +263,6 @@ mod tests {
+         let mut reader = InternalEventReader {
+             events: VecDeque::new(),
+             source: Some(Box::new(source)),
+-            skipped_events: Vec::with_capacity(32),
+         };
+ 
+         assert!(!reader
+@@ -252,7 +277,6 @@ mod tests {
+         let mut reader = InternalEventReader {
+             events: VecDeque::new(),
+             source: Some(Box::new(source)),
+-            skipped_events: Vec::with_capacity(32),
+         };
+ 
+         assert!(reader.poll(None, &InternalEventFilter).unwrap());
+@@ -270,7 +294,6 @@ mod tests {
+         let mut reader = InternalEventReader {
+             events: VecDeque::new(),
+             source: Some(Box::new(source)),
+-            skipped_events: Vec::with_capacity(32),
+         };
+ 
+         assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
+@@ -285,7 +308,6 @@ mod tests {
+         let mut reader = InternalEventReader {
+             events: VecDeque::new(),
+             source: Some(Box::new(source)),
+-            skipped_events: Vec::with_capacity(32),
+         };
+ 
+         assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
+@@ -302,7 +324,6 @@ mod tests {
+         let mut reader = InternalEventReader {
+             events: VecDeque::new(),
+             source: Some(Box::new(source)),
+-            skipped_events: Vec::with_capacity(32),
+         };
+ 
+         assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
+@@ -318,7 +339,6 @@ mod tests {
+         let mut reader = InternalEventReader {
+             events: VecDeque::new(),
+             source: Some(Box::new(FakeSource::new(&[]))),
+-            skipped_events: Vec::with_capacity(32),
+         };
+ 
+         assert_eq!(
+@@ -335,7 +355,6 @@ mod tests {
+         let mut reader = InternalEventReader {
+             events: VecDeque::new(),
+             source: Some(Box::new(FakeSource::new(&[]))),
+-            skipped_events: Vec::with_capacity(32),
+         };
+ 
+         assert_eq!(
+@@ -356,7 +375,6 @@ mod tests {
+         let mut reader = InternalEventReader {
+             events: VecDeque::new(),
+             source: Some(Box::new(source)),
+-            skipped_events: Vec::with_capacity(32),
+         };
+ 
+         assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
+@@ -375,7 +393,6 @@ mod tests {
+         let mut reader = InternalEventReader {
+             events: VecDeque::new(),
+             source: Some(Box::new(source)),
+-            skipped_events: Vec::with_capacity(32),
+         };
+ 
+         assert_eq!(reader.read(&InternalEventFilter).unwrap(), EVENT);
+diff --git a/src/event/source.rs b/src/event/source.rs
+index e53bd31..00ac1ab 100644
+--- a/src/event/source.rs
++++ b/src/event/source.rs
+@@ -21,6 +21,12 @@ pub(crate) trait EventSource: Sync + Send {
+     /// Returns `Ok(None)` if there's no event available and timeout expires.
+     fn try_read(&mut self, timeout: Option<Duration>) -> io::Result<Option<InternalEvent>>;
+ 
++    /// Takes an event already decoded by the source without waiting for more input.
++    #[cfg(unix)]
++    fn next_buffered(&mut self) -> Option<InternalEvent> {
++        None
++    }
++
+     /// Returns a `Waker` allowing to wake/force the `try_read` method to return `Ok(None)`.
+     #[cfg(feature = "event-stream")]
+     fn waker(&self) -> Waker;
+diff --git a/src/event/source/unix.rs b/src/event/source/unix.rs
+index 810bad3..13d468e 100644
+--- a/src/event/source/unix.rs
++++ b/src/event/source/unix.rs
+@@ -1,3 +1,9 @@
++use std::collections::VecDeque;
++
++use crate::event::{sys::unix::parse::parse_event, Event, InternalEvent, KeyCode};
++
++pub(crate) mod session;
++
+ #[cfg(feature = "use-dev-tty")]
+ pub(crate) mod tty;
+ 
+@@ -9,3 +15,49 @@ pub(crate) use self::tty::UnixInternalEventSource;
+ 
+ #[cfg(not(feature = "use-dev-tty"))]
+ pub(crate) use self::mio::UnixInternalEventSource;
++
++const TTY_BUFFER_SIZE: usize = 1024;
++
++struct Parser {
++    buffer: Vec<u8>,
++    events: VecDeque<InternalEvent>,
++}
++
++impl Default for Parser {
++    fn default() -> Self {
++        Self {
++            buffer: Vec::with_capacity(256),
++            events: VecDeque::with_capacity(128),
++        }
++    }
++}
++
++impl Parser {
++    fn advance(&mut self, bytes: &[u8], more: bool, is_raw: impl Fn() -> bool) {
++        for (index, byte) in bytes.iter().enumerate() {
++            self.buffer.push(*byte);
++            match parse_event(&self.buffer, index + 1 < bytes.len() || more, &is_raw) {
++                Ok(Some(event)) => {
++                    self.events.push_back(event);
++                    self.buffer.clear();
++                }
++                Ok(None) => {}
++                Err(_) => self.buffer.clear(),
++            }
++        }
++    }
++
++    fn next(&mut self) -> Option<InternalEvent> {
++        self.events.pop_front()
++    }
++
++    fn pending_escape(&self) -> bool {
++        self.buffer == b"\x1b"
++    }
++
++    fn finish_escape(&mut self) -> InternalEvent {
++        debug_assert!(self.pending_escape());
++        self.buffer.clear();
++        InternalEvent::Event(Event::Key(KeyCode::Esc.into()))
++    }
++}
+diff --git a/src/event/source/unix/mio.rs b/src/event/source/unix/mio.rs
+index 6d19e0c..1ca0acf 100644
+--- a/src/event/source/unix/mio.rs
++++ b/src/event/source/unix/mio.rs
+@@ -1,26 +1,21 @@
+-use std::{collections::VecDeque, io, time::Duration};
++use std::{io, time::Duration};
+ 
+ use mio::{unix::SourceFd, Events, Interest, Poll, Token};
+ use signal_hook_mio::v1_0::Signals;
+ 
+ #[cfg(feature = "event-stream")]
+ use crate::event::sys::Waker;
+-use crate::event::{
+-    source::EventSource, sys::unix::parse::parse_event, timeout::PollTimeout, Event, InternalEvent,
+-};
++use crate::event::{source::EventSource, timeout::PollTimeout, Event, InternalEvent};
+ use crate::terminal::sys::file_descriptor::{tty_fd, FileDesc};
+ 
++use super::{Parser, TTY_BUFFER_SIZE};
++
+ // Tokens to identify file descriptor
+ const TTY_TOKEN: Token = Token(0);
+ const SIGNAL_TOKEN: Token = Token(1);
+ #[cfg(feature = "event-stream")]
+ const WAKE_TOKEN: Token = Token(2);
+ 
+-// I (@zrzka) wasn't able to read more than 1_022 bytes when testing
+-// reading on macOS/Linux -> we don't need bigger buffer and 1k of bytes
+-// is enough.
+-const TTY_BUFFER_SIZE: usize = 1_024;
+-
+ pub(crate) struct UnixInternalEventSource {
+     poll: Poll,
+     events: Events,
+@@ -99,6 +94,7 @@ impl EventSource for UnixInternalEventSource {
+                                         self.parser.advance(
+                                             &self.tty_buffer[..read_count],
+                                             read_count == TTY_BUFFER_SIZE,
++                                            crate::terminal::sys::is_raw_mode_enabled,
+                                         );
+                                     }
+                                 }
+@@ -157,73 +153,3 @@ impl EventSource for UnixInternalEventSource {
+         self.waker.clone()
+     }
+ }
+-
+-//
+-// Following `Parser` structure exists for two reasons:
+-//
+-//  * mimic anes Parser interface
+-//  * move the advancing, parsing, ... stuff out of the `try_read` method
+-//
+-#[derive(Debug)]
+-struct Parser {
+-    buffer: Vec<u8>,
+-    internal_events: VecDeque<InternalEvent>,
+-}
+-
+-impl Default for Parser {
+-    fn default() -> Self {
+-        Parser {
+-            // This buffer is used for -> 1 <- ANSI escape sequence. Are we
+-            // aware of any ANSI escape sequence that is bigger? Can we make
+-            // it smaller?
+-            //
+-            // Probably not worth spending more time on this as "there's a plan"
+-            // to use the anes crate parser.
+-            buffer: Vec::with_capacity(256),
+-            // TTY_BUFFER_SIZE is 1_024 bytes. How many ANSI escape sequences can
+-            // fit? What is an average sequence length? Let's guess here
+-            // and say that the average ANSI escape sequence length is 8 bytes. Thus
+-            // the buffer size should be 1024/8=128 to avoid additional allocations
+-            // when processing large amounts of data.
+-            //
+-            // There's no need to make it bigger, because when you look at the `try_read`
+-            // method implementation, all events are consumed before the next TTY_BUFFER
+-            // is processed -> events pushed.
+-            internal_events: VecDeque::with_capacity(128),
+-        }
+-    }
+-}
+-
+-impl Parser {
+-    fn advance(&mut self, buffer: &[u8], more: bool) {
+-        for (idx, byte) in buffer.iter().enumerate() {
+-            let more = idx + 1 < buffer.len() || more;
+-
+-            self.buffer.push(*byte);
+-
+-            match parse_event(&self.buffer, more) {
+-                Ok(Some(ie)) => {
+-                    self.internal_events.push_back(ie);
+-                    self.buffer.clear();
+-                }
+-                Ok(None) => {
+-                    // Event can't be parsed, because we don't have enough bytes for
+-                    // the current sequence. Keep the buffer and process next bytes.
+-                }
+-                Err(_) => {
+-                    // Event can't be parsed (not enough parameters, parameter is not a number, ...).
+-                    // Clear the buffer and continue with another sequence.
+-                    self.buffer.clear();
+-                }
+-            }
+-        }
+-    }
+-}
+-
+-impl Iterator for Parser {
+-    type Item = InternalEvent;
+-
+-    fn next(&mut self) -> Option<Self::Item> {
+-        self.internal_events.pop_front()
+-    }
+-}
+diff --git a/src/event/source/unix/session.rs b/src/event/source/unix/session.rs
+new file mode 100644
+index 0000000..396ed95
+--- /dev/null
++++ b/src/event/source/unix/session.rs
+@@ -0,0 +1,206 @@
++use std::{
++    fs::File,
++    io::{self, Read},
++    os::unix::io::{AsFd, BorrowedFd},
++    sync::Arc,
++    time::{Duration, Instant},
++};
++
++use rustix::event::Timespec;
++
++#[cfg(feature = "event-stream")]
++use {crate::event::sys::Waker, std::os::unix::net::UnixStream};
++
++use super::{Parser, TTY_BUFFER_SIZE};
++use crate::{
++    event::{source::EventSource, timeout::PollTimeout, Event, InternalEvent},
++    terminal::{
++        sys::{maps_cr_to_lf, window_size_of},
++        WindowSize,
++    },
++};
++
++// A non-controlling terminal can be resized without sending this process SIGWINCH.
++const RESIZE_CHECK_INTERVAL: Duration = Duration::from_millis(50);
++const ESCAPE_TIMEOUT: Duration = Duration::from_millis(25);
++
++pub(crate) struct SessionEventSource {
++    tty: Arc<File>,
++    window_size: Option<WindowSize>,
++    parser: Parser,
++    escape_since: Option<Instant>,
++    buffer: [u8; TTY_BUFFER_SIZE],
++    #[cfg(feature = "event-stream")]
++    wake_receiver: UnixStream,
++    #[cfg(feature = "event-stream")]
++    waker: Waker,
++}
++
++impl SessionEventSource {
++    pub(crate) fn new(tty: Arc<File>) -> io::Result<Self> {
++        #[cfg(feature = "event-stream")]
++        let (wake_receiver, waker) = Waker::socket_pair()?;
++
++        Ok(Self {
++            window_size: window_size_of(&*tty).ok(),
++            tty,
++            parser: Parser::default(),
++            escape_since: None,
++            buffer: [0; TTY_BUFFER_SIZE],
++            #[cfg(feature = "event-stream")]
++            wake_receiver,
++            #[cfg(feature = "event-stream")]
++            waker,
++        })
++    }
++
++    fn resize_event(&mut self) -> Option<InternalEvent> {
++        let size = window_size_of(&*self.tty).ok()?;
++        let changed = self
++            .window_size
++            .as_ref()
++            .map_or(false, |previous| *previous != size);
++        let resized =
++            changed.then_some(InternalEvent::Event(Event::Resize(size.columns, size.rows)));
++        self.window_size = Some(size);
++        resized
++    }
++
++    fn read_input(&mut self) -> io::Result<Option<InternalEvent>> {
++        // Read at most the available bytes so a caller's VMIN/VTIME settings
++        // don't make us wait for more input after readiness has been reported.
++        let length = rustix::io::ioctl_fionread(&self.tty).map_or(TTY_BUFFER_SIZE, |available| {
++            available.clamp(1, TTY_BUFFER_SIZE as u64) as usize
++        });
++        match (&*self.tty).read(&mut self.buffer[..length]) {
++            Ok(0) => Err(io::Error::new(
++                io::ErrorKind::UnexpectedEof,
++                "End of terminal input",
++            )),
++            Ok(count) => {
++                let bytes = &self.buffer[..count];
++                let is_raw = bytes.contains(&b'\n') && !maps_cr_to_lf(&self.tty).unwrap_or(true);
++                // Give a standalone escape byte time to become a key or terminal reply.
++                self.parser.advance(bytes, true, || is_raw);
++                self.escape_since = self.parser.pending_escape().then(Instant::now);
++                Ok(self.parser.next())
++            }
++            Err(error) => match error.kind() {
++                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => Ok(None),
++                _ => Err(error),
++            },
++        }
++    }
++
++    #[cfg(feature = "event-stream")]
++    fn drain_wake_receiver(&self) -> io::Result<()> {
++        let mut receiver = &self.wake_receiver;
++        loop {
++            match receiver.read(&mut [0; 64]) {
++                Ok(0) => return Ok(()),
++                Ok(_) => {}
++                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
++                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
++                Err(error) => return Err(error),
++            }
++        }
++    }
++}
++
++impl EventSource for SessionEventSource {
++    fn try_read(&mut self, timeout: Option<Duration>) -> io::Result<Option<InternalEvent>> {
++        if let Some(event) = self.parser.next() {
++            return Ok(Some(event));
++        }
++
++        let timeout = PollTimeout::new(timeout);
++        loop {
++            if let Some(event) = self.resize_event() {
++                return Ok(Some(event));
++            }
++
++            let wait = timeout.leftover().map_or(RESIZE_CHECK_INTERVAL, |left| {
++                left.min(RESIZE_CHECK_INTERVAL)
++            });
++            let wait = self.escape_since.map_or(wait, |since| {
++                wait.min(ESCAPE_TIMEOUT.saturating_sub(since.elapsed()))
++            });
++            let fds = [
++                self.tty.as_fd(),
++                #[cfg(feature = "event-stream")]
++                self.wake_receiver.as_fd(),
++            ];
++            match wait_for_input(fds, wait) {
++                Ok(ready) => {
++                    if ready[0] {
++                        if let Some(event) = self.read_input()? {
++                            return Ok(Some(event));
++                        }
++                    }
++
++                    #[cfg(feature = "event-stream")]
++                    if ready[1] {
++                        self.drain_wake_receiver()?;
++                        return Err(io::ErrorKind::Interrupted.into());
++                    }
++                }
++                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
++                Err(error) => return Err(error),
++            }
++
++            if let Some(since) = self.escape_since {
++                if since.elapsed() >= ESCAPE_TIMEOUT {
++                    self.escape_since = None;
++                    return Ok(Some(self.parser.finish_escape()));
++                }
++            }
++
++            if timeout.elapsed() {
++                return Ok(self.resize_event());
++            }
++        }
++    }
++
++    fn next_buffered(&mut self) -> Option<InternalEvent> {
++        self.parser.next()
++    }
++
++    #[cfg(feature = "event-stream")]
++    fn waker(&self) -> Waker {
++        self.waker.clone()
++    }
++}
++
++#[cfg(not(target_vendor = "apple"))]
++fn wait_for_input<const N: usize>(
++    fds: [BorrowedFd<'_>; N],
++    timeout: Duration,
++) -> io::Result<[bool; N]> {
++    use rustix::event::{poll, PollFd, PollFlags};
++
++    let timeout = Timespec::try_from(timeout).expect("poll interval fits in a timespec");
++    let mut poll_fds = fds.map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN));
++    poll(&mut poll_fds, Some(&timeout))?;
++    Ok(poll_fds.map(|fd| !fd.revents().is_empty()))
++}
++
++#[cfg(target_vendor = "apple")]
++fn wait_for_input<const N: usize>(
++    fds: [BorrowedFd<'_>; N],
++    timeout: Duration,
++) -> io::Result<[bool; N]> {
++    use rustix::event::{fd_set_insert, fd_set_num_elements, select, FdSetElement, FdSetIter};
++    use std::os::unix::io::AsRawFd;
++
++    // On macOS, select supports /dev/tty descriptors that poll does not.
++    let fds = fds.map(|fd| fd.as_raw_fd());
++    let limit = fds.iter().max().copied().unwrap_or(0) + 1;
++    let mut read_fds = vec![FdSetElement::default(); fd_set_num_elements(N, limit)];
++    for fd in fds {
++        fd_set_insert(&mut read_fds, fd);
++    }
++    let timeout = Timespec::try_from(timeout).expect("poll interval fits in a timespec");
++    // The caller borrows each descriptor for the duration of this call.
++    unsafe { select(limit, Some(&mut read_fds), None, None, Some(&timeout))? };
++    Ok(fds.map(|fd| FdSetIter::new(&read_fds).any(|ready| ready == fd)))
++}
+diff --git a/src/event/source/unix/tty.rs b/src/event/source/unix/tty.rs
+index a30063d..c68c2e1 100644
+--- a/src/event/source/unix/tty.rs
++++ b/src/event/source/unix/tty.rs
+@@ -1,6 +1,6 @@
+ #[cfg(feature = "libc")]
+ use std::os::unix::prelude::AsRawFd;
+-use std::{collections::VecDeque, io, os::unix::net::UnixStream, time::Duration};
++use std::{io, os::unix::net::UnixStream, time::Duration};
+ 
+ #[cfg(not(feature = "libc"))]
+ use rustix::fd::{AsFd, AsRawFd};
+@@ -13,9 +13,11 @@ use filedescriptor::{poll, pollfd, POLLIN};
+ 
+ #[cfg(feature = "event-stream")]
+ use crate::event::sys::Waker;
+-use crate::event::{source::EventSource, sys::unix::parse::parse_event, InternalEvent};
++use crate::event::{source::EventSource, InternalEvent};
+ use crate::terminal::sys::file_descriptor::{tty_fd, FileDesc};
+ 
++use super::{Parser, TTY_BUFFER_SIZE};
++
+ /// Holds a prototypical Waker and a receiver we can wait on when doing select().
+ #[cfg(feature = "event-stream")]
+ struct WakePipe {
+@@ -26,19 +28,11 @@ struct WakePipe {
+ #[cfg(feature = "event-stream")]
+ impl WakePipe {
+     fn new() -> io::Result<Self> {
+-        let (receiver, sender) = nonblocking_unix_pair()?;
+-        Ok(WakePipe {
+-            receiver,
+-            waker: Waker::new(sender),
+-        })
++        let (receiver, waker) = Waker::socket_pair()?;
++        Ok(Self { receiver, waker })
+     }
+ }
+ 
+-// I (@zrzka) wasn't able to read more than 1_022 bytes when testing
+-// reading on macOS/Linux -> we don't need bigger buffer and 1k of bytes
+-// is enough.
+-const TTY_BUFFER_SIZE: usize = 1_024;
+-
+ pub(crate) struct UnixInternalEventSource {
+     parser: Parser,
+     tty_buffer: [u8; TTY_BUFFER_SIZE],
+@@ -151,6 +145,7 @@ impl EventSource for UnixInternalEventSource {
+                         self.parser.advance(
+                             &self.tty_buffer[..read_count],
+                             read_count == TTY_BUFFER_SIZE,
++                            crate::terminal::sys::is_raw_mode_enabled,
+                         );
+                     }
+ 
+@@ -206,73 +201,3 @@ impl EventSource for UnixInternalEventSource {
+         self.wake_pipe.waker.clone()
+     }
+ }
+-
+-//
+-// Following `Parser` structure exists for two reasons:
+-//
+-//  * mimic anes Parser interface
+-//  * move the advancing, parsing, ... stuff out of the `try_read` method
+-//
+-#[derive(Debug)]
+-struct Parser {
+-    buffer: Vec<u8>,
+-    internal_events: VecDeque<InternalEvent>,
+-}
+-
+-impl Default for Parser {
+-    fn default() -> Self {
+-        Parser {
+-            // This buffer is used for -> 1 <- ANSI escape sequence. Are we
+-            // aware of any ANSI escape sequence that is bigger? Can we make
+-            // it smaller?
+-            //
+-            // Probably not worth spending more time on this as "there's a plan"
+-            // to use the anes crate parser.
+-            buffer: Vec::with_capacity(256),
+-            // TTY_BUFFER_SIZE is 1_024 bytes. How many ANSI escape sequences can
+-            // fit? What is an average sequence length? Let's guess here
+-            // and say that the average ANSI escape sequence length is 8 bytes. Thus
+-            // the buffer size should be 1024/8=128 to avoid additional allocations
+-            // when processing large amounts of data.
+-            //
+-            // There's no need to make it bigger, because when you look at the `try_read`
+-            // method implementation, all events are consumed before the next TTY_BUFFER
+-            // is processed -> events pushed.
+-            internal_events: VecDeque::with_capacity(128),
+-        }
+-    }
+-}
+-
+-impl Parser {
+-    fn advance(&mut self, buffer: &[u8], more: bool) {
+-        for (idx, byte) in buffer.iter().enumerate() {
+-            let more = idx + 1 < buffer.len() || more;
+-
+-            self.buffer.push(*byte);
+-
+-            match parse_event(&self.buffer, more) {
+-                Ok(Some(ie)) => {
+-                    self.internal_events.push_back(ie);
+-                    self.buffer.clear();
+-                }
+-                Ok(None) => {
+-                    // Event can't be parsed, because we don't have enough bytes for
+-                    // the current sequence. Keep the buffer and process next bytes.
+-                }
+-                Err(_) => {
+-                    // Event can't be parsed (not enough parameters, parameter is not a number, ...).
+-                    // Clear the buffer and continue with another sequence.
+-                    self.buffer.clear();
+-                }
+-            }
+-        }
+-    }
+-}
+-
+-impl Iterator for Parser {
+-    type Item = InternalEvent;
+-
+-    fn next(&mut self) -> Option<Self::Item> {
+-        self.internal_events.pop_front()
+-    }
+-}
+diff --git a/src/event/stream.rs b/src/event/stream.rs
+index e74dcea..7b5f985 100644
+--- a/src/event/stream.rs
++++ b/src/event/stream.rs
+@@ -1,21 +1,23 @@
+ use std::{
+-    io,
++    fmt, io,
+     pin::Pin,
+     sync::{
+-        atomic::{AtomicBool, Ordering},
+         mpsc::{self, SyncSender},
+         Arc,
+     },
+-    task::{Context, Poll},
++    task::{self, Context, Poll},
+     thread,
+     time::Duration,
+ };
+ 
+ use futures_core::stream::Stream;
++#[cfg(unix)]
++use parking_lot::MutexGuard;
++use parking_lot::{MappedMutexGuard, Mutex};
+ 
+ use crate::event::{
+-    filter::EventFilter, lock_internal_event_reader, poll_internal, read_internal, sys::Waker,
+-    Event, InternalEvent,
++    filter::EventFilter, lock_internal_event_reader, read::InternalEventReader, sys::Waker,
++    try_lock_internal_event_reader_for, Event, InternalEvent,
+ };
+ 
+ /// A stream of `Result<Event>`.
+@@ -29,118 +31,150 @@ use crate::event::{
+ ///
+ /// Check the [examples](https://github.com/crossterm-rs/crossterm/tree/master/examples) folder to see how to use
+ /// it (`event-stream-*`).
+-#[derive(Debug)]
+ pub struct EventStream {
+-    poll_internal_waker: Waker,
+-    stream_wake_task_executed: Arc<AtomicBool>,
+-    stream_wake_task_should_shutdown: Arc<AtomicBool>,
+-    task_sender: SyncSender<Task>,
++    reader: Reader,
++    poll_waker: Waker,
++    task: Arc<Mutex<Task>>,
++    task_sender: SyncSender<()>,
++}
++
++#[derive(Clone)]
++enum Reader {
++    Default,
++    #[cfg(unix)]
++    Session(Arc<Mutex<InternalEventReader>>),
++}
++
++impl Reader {
++    fn lock(&self) -> MappedMutexGuard<'_, InternalEventReader> {
++        match self {
++            Self::Default => lock_internal_event_reader(),
++            #[cfg(unix)]
++            Self::Session(reader) => MutexGuard::map(reader.lock(), |reader| reader),
++        }
++    }
++
++    fn try_lock(&self) -> Option<MappedMutexGuard<'_, InternalEventReader>> {
++        match self {
++            Self::Default => try_lock_internal_event_reader_for(Duration::ZERO),
++            #[cfg(unix)]
++            Self::Session(reader) => Some(MutexGuard::map(reader.try_lock()?, |reader| reader)),
++        }
++    }
++}
++
++#[derive(Default)]
++struct Task {
++    waker: Option<task::Waker>,
++    error: Option<io::Error>,
++    shutdown: bool,
+ }
+ 
+ impl Default for EventStream {
+     fn default() -> Self {
+-        let (task_sender, receiver) = mpsc::sync_channel::<Task>(1);
++        Self::with_reader(Reader::Default)
++    }
++}
++
++impl EventStream {
++    /// Constructs a new instance of `EventStream` for the default terminal.
++    pub fn new() -> EventStream {
++        EventStream::default()
++    }
++
++    #[cfg(unix)]
++    pub(crate) fn from_session(reader: Arc<Mutex<InternalEventReader>>) -> Self {
++        Self::with_reader(Reader::Session(reader))
++    }
+ 
++    fn with_reader(reader: Reader) -> Self {
++        let poll_waker = reader.lock().waker();
++        let (task_sender, receiver) = mpsc::sync_channel(1);
++        let task = Arc::new(Mutex::new(Task::default()));
++
++        // The waiting thread handles readiness without blocking the async executor.
++        let waiting_reader = reader.clone();
++        let waiting_task = task.clone();
+         thread::spawn(move || {
+-            while let Ok(task) = receiver.recv() {
+-                loop {
+-                    if let Ok(true) = poll_internal(None, &EventFilter) {
++            while receiver.recv().is_ok() {
++                if waiting_task.lock().shutdown {
++                    break;
++                }
++                let result = {
++                    let mut reader = waiting_reader.lock();
++                    if waiting_task.lock().shutdown {
+                         break;
+                     }
+-
+-                    if task.stream_wake_task_should_shutdown.load(Ordering::SeqCst) {
++                    reader.poll(None, &EventFilter)
++                };
++                let waker = {
++                    let mut task = waiting_task.lock();
++                    if task.shutdown {
+                         break;
+                     }
++                    task.error = result.err();
++                    task.waker.take()
++                };
++                if let Some(waker) = waker {
++                    waker.wake();
+                 }
+-                task.stream_wake_task_executed
+-                    .store(false, Ordering::SeqCst);
+-                task.stream_waker.wake();
+             }
+         });
+ 
+-        EventStream {
+-            poll_internal_waker: lock_internal_event_reader().waker(),
+-            stream_wake_task_executed: Arc::new(AtomicBool::new(false)),
+-            stream_wake_task_should_shutdown: Arc::new(AtomicBool::new(false)),
++        Self {
++            reader,
++            poll_waker,
++            task,
+             task_sender,
+         }
+     }
+ }
+ 
+-impl EventStream {
+-    /// Constructs a new instance of `EventStream`.
+-    pub fn new() -> EventStream {
+-        EventStream::default()
+-    }
+-}
+-
+-struct Task {
+-    stream_waker: std::task::Waker,
+-    stream_wake_task_executed: Arc<AtomicBool>,
+-    stream_wake_task_should_shutdown: Arc<AtomicBool>,
+-}
+-
+-// Note to future me
+-//
+-// We need two wakers in order to implement EventStream correctly.
+-//
+-// 1. futures::Stream waker
+-//
+-// Stream::poll_next can return Poll::Pending which means that there's no
+-// event available. We are going to spawn a thread with the
+-// poll_internal(None, &EventFilter) call. This call blocks until an
+-// event is available and then we have to wake up the executor with notification
+-// that the task can be resumed.
+-//
+-// 2. poll_internal waker
+-//
+-// There's no event available, Poll::Pending was returned, stream waker thread
+-// is up and sitting in the poll_internal. User wants to drop the EventStream.
+-// We have to wake up the poll_internal (force it to return Ok(false)) and quit
+-// the thread before we drop.
+ impl Stream for EventStream {
+     type Item = io::Result<Event>;
+ 
+     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+-        let result = match poll_internal(Some(Duration::from_secs(0)), &EventFilter) {
+-            Ok(true) => match read_internal(&EventFilter) {
+-                Ok(InternalEvent::Event(event)) => Poll::Ready(Some(Ok(event))),
+-                Err(e) => Poll::Ready(Some(Err(e))),
+-                #[cfg(unix)]
+-                _ => unreachable!(),
+-            },
+-            Ok(false) => {
+-                if !self
+-                    .stream_wake_task_executed
+-                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+-                    // https://github.com/rust-lang/rust/issues/80486#issuecomment-752244166
+-                    .unwrap_or_else(|x| x)
+-                {
+-                    let stream_waker = cx.waker().clone();
+-                    let stream_wake_task_executed = self.stream_wake_task_executed.clone();
+-                    let stream_wake_task_should_shutdown =
+-                        self.stream_wake_task_should_shutdown.clone();
+-
+-                    stream_wake_task_should_shutdown.store(false, Ordering::SeqCst);
+-
+-                    let _ = self.task_sender.send(Task {
+-                        stream_waker,
+-                        stream_wake_task_executed,
+-                        stream_wake_task_should_shutdown,
++        let mut task = self.task.lock();
++        if let Some(error) = task.error.take() {
++            return Poll::Ready(Some(Err(error)));
++        }
++
++        if let Some(mut reader) = self.reader.try_lock() {
++            match reader.poll(Some(Duration::ZERO), &EventFilter) {
++                Ok(true) => {
++                    let event = reader.read(&EventFilter).map(|event| match event {
++                        InternalEvent::Event(event) => event,
++                        #[cfg(unix)]
++                        _ => unreachable!(),
+                     });
++                    return Poll::Ready(Some(event));
+                 }
+-                Poll::Pending
++                Ok(false) => {}
++                Err(error) => return Poll::Ready(Some(Err(error))),
+             }
+-            Err(e) => Poll::Ready(Some(Err(e))),
+-        };
+-        result
++        }
++
++        if task.waker.replace(cx.waker().clone()).is_none() {
++            let _ = self.task_sender.send(());
++        }
++        Poll::Pending
+     }
+ }
+ 
+ impl Drop for EventStream {
+     fn drop(&mut self) {
+-        self.stream_wake_task_should_shutdown
+-            .store(true, Ordering::SeqCst);
+-        let _ = self.poll_internal_waker.wake();
++        let mut task = self.task.lock();
++        task.shutdown = true;
++        if task.waker.is_some() {
++            let _ = self.poll_waker.wake();
++        }
++    }
++}
++
++impl fmt::Debug for EventStream {
++    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++        formatter
++            .debug_struct("EventStream")
++            .finish_non_exhaustive()
+     }
+ }
+diff --git a/src/event/sys/unix/parse.rs b/src/event/sys/unix/parse.rs
+index 2937743..49b9c93 100644
+--- a/src/event/sys/unix/parse.rs
++++ b/src/event/sys/unix/parse.rs
+@@ -26,6 +26,7 @@ fn could_not_parse_event_error() -> io::Error {
+ pub(crate) fn parse_event(
+     buffer: &[u8],
+     input_available: bool,
++    is_raw: &impl Fn() -> bool,
+ ) -> io::Result<Option<InternalEvent>> {
+     if buffer.is_empty() {
+         return Ok(None);
+@@ -75,7 +76,7 @@ pub(crate) fn parse_event(
+                     }
+                     b'[' => parse_csi(buffer),
+                     b'\x1B' => Ok(Some(InternalEvent::Event(Event::Key(KeyCode::Esc.into())))),
+-                    _ => parse_event(&buffer[1..], input_available).map(|event_option| {
++                    _ => parse_event(&buffer[1..], input_available, is_raw).map(|event_option| {
+                         event_option.map(|event| {
+                             if let InternalEvent::Event(Event::Key(key_event)) = event {
+                                 let mut alt_key_event = key_event;
+@@ -96,9 +97,9 @@ pub(crate) fn parse_event(
+         // newlines as input is because the terminal converts \r into \n for us. When we
+         // enter raw mode, we disable that, so \n no longer has any meaning - it's better to
+         // use Ctrl+J. Waiting to handle it here means it gets picked up later
+-        b'\n' if !crate::terminal::sys::is_raw_mode_enabled() => Ok(Some(InternalEvent::Event(
+-            Event::Key(KeyCode::Enter.into()),
+-        ))),
++        b'\n' if !is_raw() => Ok(Some(InternalEvent::Event(Event::Key(
++            KeyCode::Enter.into(),
++        )))),
+         b'\t' => Ok(Some(InternalEvent::Event(Event::Key(KeyCode::Tab.into())))),
+         b'\x7F' => Ok(Some(InternalEvent::Event(Event::Key(
+             KeyCode::Backspace.into(),
+@@ -250,8 +251,12 @@ pub(crate) fn parse_csi_cursor_position(buffer: &[u8]) -> io::Result<Option<Inte
+ 
+     let mut split = s.split(';');
+ 
+-    let y = next_parsed::<u16>(&mut split)? - 1;
+-    let x = next_parsed::<u16>(&mut split)? - 1;
++    let y = next_parsed::<u16>(&mut split)?
++        .checked_sub(1)
++        .ok_or_else(could_not_parse_event_error)?;
++    let x = next_parsed::<u16>(&mut split)?
++        .checked_sub(1)
++        .ok_or_else(could_not_parse_event_error)?;
+ 
+     Ok(Some(InternalEvent::CursorPosition(x, y)))
+ }
+@@ -867,6 +872,10 @@ mod tests {
+ 
+     use super::*;
+ 
++    fn parse_event(buffer: &[u8], input_available: bool) -> io::Result<Option<InternalEvent>> {
++        super::parse_event(buffer, input_available, &|| false)
++    }
++
+     #[test]
+     fn test_esc_key() {
+         assert_eq!(
+diff --git a/src/event/sys/unix/waker.rs b/src/event/sys/unix/waker.rs
+index 1c55f3b..1280af4 100644
+--- a/src/event/sys/unix/waker.rs
++++ b/src/event/sys/unix/waker.rs
+@@ -1,11 +1,39 @@
+-#[cfg(feature = "use-dev-tty")]
+-pub(crate) mod tty;
++use std::{
++    io::{self, Write},
++    os::unix::net::UnixStream,
++    sync::Arc,
++};
+ 
+-#[cfg(not(feature = "use-dev-tty"))]
+-pub(crate) mod mio;
++/// Interrupts the event source's readiness wait.
++#[derive(Clone, Debug)]
++pub(crate) enum Waker {
++    #[cfg(not(feature = "use-dev-tty"))]
++    Mio(Arc<mio::Waker>),
++    Socket(Arc<UnixStream>),
++}
+ 
+-#[cfg(feature = "use-dev-tty")]
+-pub(crate) use self::tty::Waker;
++impl Waker {
++    #[cfg(not(feature = "use-dev-tty"))]
++    pub(crate) fn new(registry: &mio::Registry, token: mio::Token) -> io::Result<Self> {
++        Ok(Self::Mio(Arc::new(mio::Waker::new(registry, token)?)))
++    }
+ 
+-#[cfg(not(feature = "use-dev-tty"))]
+-pub(crate) use self::mio::Waker;
++    pub(crate) fn socket_pair() -> io::Result<(UnixStream, Self)> {
++        let (receiver, sender) = UnixStream::pair()?;
++        receiver.set_nonblocking(true)?;
++        sender.set_nonblocking(true)?;
++        Ok((receiver, Self::Socket(Arc::new(sender))))
++    }
++
++    pub(crate) fn wake(&self) -> io::Result<()> {
++        match self {
++            #[cfg(not(feature = "use-dev-tty"))]
++            Self::Mio(waker) => waker.wake(),
++            Self::Socket(sender) => match (&**sender).write_all(&[0]) {
++                // A full socket already has a wakeup waiting to be consumed.
++                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
++                result => result,
++            },
++        }
++    }
++}
+diff --git a/src/event/sys/unix/waker/mio.rs b/src/event/sys/unix/waker/mio.rs
+deleted file mode 100644
+index 025db73..0000000
+--- a/src/event/sys/unix/waker/mio.rs
++++ /dev/null
+@@ -1,34 +0,0 @@
+-use std::sync::{Arc, Mutex};
+-
+-use ::mio::{Registry, Token};
+-
+-/// Allows to wake up the `mio::Poll::poll()` method.
+-/// This type wraps `mio::Waker`, for more information see its documentation.
+-#[derive(Clone, Debug)]
+-pub(crate) struct Waker {
+-    inner: Arc<Mutex<::mio::Waker>>,
+-}
+-
+-impl Waker {
+-    /// Create a new `Waker`.
+-    pub(crate) fn new(registry: &Registry, waker_token: Token) -> std::io::Result<Self> {
+-        Ok(Self {
+-            inner: Arc::new(Mutex::new(mio::Waker::new(registry, waker_token)?)),
+-        })
+-    }
+-
+-    /// Wake up the [`Poll`] associated with this `Waker`.
+-    ///
+-    /// Readiness is set to `Ready::readable()`.
+-    pub(crate) fn wake(&self) -> std::io::Result<()> {
+-        self.inner.lock().unwrap().wake()
+-    }
+-
+-    /// Resets the state so the same waker can be reused.
+-    ///
+-    /// This function is not impl
+-    #[allow(dead_code, clippy::clippy::unnecessary_wraps)]
+-    pub(crate) fn reset(&self) -> std::io::Result<()> {
+-        Ok(())
+-    }
+-}
+diff --git a/src/event/sys/unix/waker/tty.rs b/src/event/sys/unix/waker/tty.rs
+deleted file mode 100644
+index 8fda30b..0000000
+--- a/src/event/sys/unix/waker/tty.rs
++++ /dev/null
+@@ -1,28 +0,0 @@
+-use std::{
+-    io::{self, Write},
+-    os::unix::net::UnixStream,
+-    sync::{Arc, Mutex},
+-};
+-
+-/// Allows to wake up the EventSource::try_read() method.
+-#[derive(Clone, Debug)]
+-pub(crate) struct Waker {
+-    inner: Arc<Mutex<UnixStream>>,
+-}
+-
+-impl Waker {
+-    /// Create a new `Waker`.
+-    pub(crate) fn new(writer: UnixStream) -> Self {
+-        Self {
+-            inner: Arc::new(Mutex::new(writer)),
+-        }
+-    }
+-
+-    /// Wake up the [`Poll`] associated with this `Waker`.
+-    ///
+-    /// Readiness is set to `Ready::readable()`.
+-    pub(crate) fn wake(&self) -> io::Result<()> {
+-        self.inner.lock().unwrap().write_all(&[0])?;
+-        Ok(())
+-    }
+-}
+diff --git a/src/terminal.rs b/src/terminal.rs
+index 3aebc1f..90e7bfd 100644
+--- a/src/terminal.rs
++++ b/src/terminal.rs
+@@ -10,6 +10,8 @@
+ //! Most terminal actions can be performed with commands.
+ //! Please have a look at [command documentation](../index.html#command-api) for a more detailed documentation.
+ //!
++//! On Unix, `TerminalSession` provides terminal operations on a caller-supplied TTY.
++//!
+ //! ## Screen Buffer
+ //!
+ //! A screen buffer is a two-dimensional array of character
+@@ -98,6 +100,11 @@ use crate::{csi, impl_display};
+ 
+ pub(crate) mod sys;
+ 
++#[cfg(unix)]
++mod session;
++#[cfg(unix)]
++pub use session::TerminalSession;
++
+ #[cfg(feature = "events")]
+ pub use sys::supports_keyboard_enhancement;
+ 
+@@ -137,7 +144,7 @@ pub fn size() -> io::Result<(u16, u16)> {
+     sys::size()
+ }
+ 
+-#[derive(Debug)]
++#[derive(Debug, PartialEq, Eq)]
+ pub struct WindowSize {
+     pub rows: u16,
+     pub columns: u16,
+diff --git a/src/terminal/session.rs b/src/terminal/session.rs
+new file mode 100644
+index 0000000..6df65c9
+--- /dev/null
++++ b/src/terminal/session.rs
+@@ -0,0 +1,230 @@
++use std::{
++    fmt,
++    fs::File,
++    io::{self, Write},
++    sync::Arc,
++};
++
++use parking_lot::Mutex;
++
++use super::{
++    sys::{validate_tty, window_size_of, RawMode},
++    WindowSize,
++};
++
++#[cfg(feature = "events")]
++use {
++    super::sys::KEYBOARD_ENHANCEMENT_QUERY,
++    crate::{
++        cursor::sys::unix::CURSOR_POSITION_QUERY,
++        event::{
++            filter::{
++                CursorPositionFilter, EventFilter, KeyboardEnhancementFlagsFilter,
++                PrimaryDeviceAttributesFilter,
++            },
++            read::InternalEventReader,
++            source::unix::session::SessionEventSource,
++            timeout::PollTimeout,
++            Event, InternalEvent,
++        },
++    },
++    std::time::Duration,
++};
++
++#[cfg(feature = "event-stream")]
++use crate::event::EventStream;
++
++/// An owned Unix terminal for commands, terminal settings, and input.
++///
++/// A session uses its attached TTY for all operations. It implements [`Write`] so it can be
++/// used with [`execute!`](crate::execute) and [`queue!`](crate::queue).
++///
++/// Use a single session for each TTY. Each session reads input and tracks resize events
++/// independently. When a session is dropped, it restores any terminal settings it saved
++/// when enabling raw mode.
++pub struct TerminalSession {
++    tty: Arc<File>,
++    raw_mode: Mutex<RawMode>,
++    #[cfg(feature = "events")]
++    reader: Arc<Mutex<InternalEventReader>>,
++}
++
++impl TerminalSession {
++    /// Takes ownership of an open read/write TTY.
++    ///
++    /// The file must refer to a TTY and have read and write access.
++    pub fn new(tty: File) -> io::Result<Self> {
++        validate_tty(&tty)?;
++        let tty = Arc::new(tty);
++        #[cfg(feature = "events")]
++        let reader = InternalEventReader::from_source(SessionEventSource::new(tty.clone())?);
++        Ok(Self {
++            tty,
++            raw_mode: Mutex::new(RawMode::new()),
++            #[cfg(feature = "events")]
++            reader: Arc::new(Mutex::new(reader)),
++        })
++    }
++
++    /// Returns whether this session has enabled raw mode.
++    pub fn is_raw_mode_enabled(&self) -> io::Result<bool> {
++        Ok(self.raw_mode.lock().is_enabled())
++    }
++
++    /// Enables [raw mode](crate::terminal#raw-mode) on the attached TTY, saving its previous settings.
++    pub fn enable_raw_mode(&self) -> io::Result<()> {
++        self.raw_mode.lock().enable(self.tty.as_ref())
++    }
++
++    /// Restores the TTY settings saved by [`enable_raw_mode`](Self::enable_raw_mode).
++    pub fn disable_raw_mode(&self) -> io::Result<()> {
++        self.raw_mode.lock().disable(self.tty.as_ref())
++    }
++
++    /// Returns the size of the attached TTY in columns and rows.
++    pub fn size(&self) -> io::Result<(u16, u16)> {
++        let size = self.window_size()?;
++        Ok((size.columns, size.rows))
++    }
++
++    /// Returns the dimensions of the attached TTY, including pixel dimensions when available.
++    pub fn window_size(&self) -> io::Result<WindowSize> {
++        window_size_of(self.tty.as_ref())
++    }
++}
++
++#[cfg(feature = "events")]
++impl TerminalSession {
++    /// Checks whether an event is available, waiting up to `timeout`.
++    ///
++    /// If this returns `Ok(true)`, the next call to [`read`](Self::read) can read that event
++    /// immediately.
++    pub fn poll(&self, timeout: Duration) -> io::Result<bool> {
++        let deadline = PollTimeout::new(Some(timeout));
++        match self.reader.try_lock_for(timeout) {
++            Some(mut reader) => reader.poll_until(&deadline, &EventFilter),
++            None => Ok(false),
++        }
++    }
++
++    /// Reads one event, blocking until an event is available.
++    ///
++    /// Enable raw mode for immediate delivery of keyboard input.
++    pub fn read(&self) -> io::Result<Event> {
++        match self.reader.lock().read(&EventFilter)? {
++            InternalEvent::Event(event) => Ok(event),
++            _ => unreachable!(),
++        }
++    }
++
++    /// Queries the cursor position on the attached TTY as a zero-based `(column, row)`.
++    ///
++    /// The query waits up to two seconds for a reply. Ordinary input remains available to
++    /// [`read`](Self::read) in arrival order.
++    pub fn cursor_position(&self) -> io::Result<(u16, u16)> {
++        self.query(CURSOR_POSITION_QUERY, |reader, deadline| {
++            match reader.read_until(deadline, &CursorPositionFilter)? {
++                Some(InternalEvent::CursorPosition(column, row)) => Ok((column, row)),
++                None => Err(query_timeout()),
++                _ => unreachable!(),
++            }
++        })
++    }
++
++    /// Queries the cursor position, like [`cursor_position`](Self::cursor_position).
++    pub fn position(&self) -> io::Result<(u16, u16)> {
++        self.cursor_position()
++    }
++
++    /// Queries whether the attached TTY supports progressive keyboard enhancement.
++    ///
++    /// The query waits up to two seconds for replies. Ordinary input remains available to
++    /// [`read`](Self::read) in arrival order.
++    pub fn supports_keyboard_enhancement(&self) -> io::Result<bool> {
++        self.query(KEYBOARD_ENHANCEMENT_QUERY, |reader, deadline| {
++            match reader.read_until(deadline, &KeyboardEnhancementFlagsFilter)? {
++                Some(InternalEvent::KeyboardEnhancementFlags(_)) => {
++                    // Consume the trailing device attributes if they arrive within the query deadline.
++                    let _ = reader.read_until(deadline, &PrimaryDeviceAttributesFilter);
++                    Ok(true)
++                }
++                Some(InternalEvent::PrimaryDeviceAttributes) => Ok(false),
++                None => Err(query_timeout()),
++                _ => unreachable!(),
++            }
++        })
++    }
++
++    fn query<T>(
++        &self,
++        request: &[u8],
++        read_reply: impl FnOnce(&mut InternalEventReader, &PollTimeout) -> io::Result<T>,
++    ) -> io::Result<T> {
++        let timeout = Duration::from_secs(2);
++        let deadline = PollTimeout::new(Some(timeout));
++        let mut reader = self
++            .reader
++            .try_lock_for(timeout)
++            .ok_or_else(query_timeout)?;
++        let mut raw_mode = self.raw_mode.lock();
++        let restore = !raw_mode.is_enabled();
++        raw_mode.enable(self.tty.as_ref())?;
++
++        reader.discard_replies();
++        let mut tty = self.tty.as_ref();
++        let response = tty
++            .write_all(request)
++            .and_then(|()| tty.flush())
++            .and_then(|()| read_reply(&mut reader, &deadline));
++
++        if restore {
++            raw_mode.disable(self.tty.as_ref())?;
++        }
++        response
++    }
++}
++
++#[cfg(feature = "events")]
++fn query_timeout() -> io::Error {
++    io::Error::new(
++        io::ErrorKind::TimedOut,
++        "Timed out waiting for the terminal reply",
++    )
++}
++
++#[cfg(feature = "event-stream")]
++impl TerminalSession {
++    /// Creates an asynchronous stream of events from the attached TTY.
++    ///
++    /// The stream shares the session's input queue and keeps the TTY open while it lives.
++    /// Use one input consumer at a time per session. You can write commands to the session
++    /// while the stream is active.
++    pub fn event_stream(&self) -> EventStream {
++        EventStream::from_session(self.reader.clone())
++    }
++}
++
++impl Write for TerminalSession {
++    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++        self.tty.as_ref().write(bytes)
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        self.tty.as_ref().flush()
++    }
++}
++
++impl Drop for TerminalSession {
++    fn drop(&mut self) {
++        let _ = self.raw_mode.get_mut().disable(self.tty.as_ref());
++    }
++}
++
++impl fmt::Debug for TerminalSession {
++    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++        formatter
++            .debug_struct("TerminalSession")
++            .field("tty", &self.tty)
++            .finish_non_exhaustive()
++    }
++}
+diff --git a/src/terminal/sys.rs b/src/terminal/sys.rs
+index 9dde47d..1b83270 100644
+--- a/src/terminal/sys.rs
++++ b/src/terminal/sys.rs
+@@ -5,8 +5,11 @@
+ pub use self::unix::supports_keyboard_enhancement;
+ #[cfg(unix)]
+ pub(crate) use self::unix::{
+-    disable_raw_mode, enable_raw_mode, is_raw_mode_enabled, size, window_size,
++    disable_raw_mode, enable_raw_mode, is_raw_mode_enabled, size, validate_tty, window_size,
++    window_size_of, RawMode,
+ };
++#[cfg(all(unix, feature = "events"))]
++pub(crate) use self::unix::{maps_cr_to_lf, KEYBOARD_ENHANCEMENT_QUERY};
+ #[cfg(windows)]
+ #[cfg(feature = "events")]
+ pub use self::windows::supports_keyboard_enhancement;
+diff --git a/src/terminal/sys/unix.rs b/src/terminal/sys/unix.rs
+index f4ada15..8d2822f 100644
+--- a/src/terminal/sys/unix.rs
++++ b/src/terminal/sys/unix.rs
+@@ -2,35 +2,28 @@
+ 
+ #[cfg(feature = "events")]
+ use crate::event::KeyboardEnhancementFlags;
+-use crate::terminal::{
+-    sys::file_descriptor::{tty_fd, FileDesc},
+-    WindowSize,
+-};
++use crate::terminal::{sys::file_descriptor::tty_fd, WindowSize};
+ #[cfg(feature = "libc")]
+ use libc::{
+-    cfmakeraw, ioctl, tcgetattr, tcsetattr, termios as Termios, winsize, STDOUT_FILENO, TCSANOW,
+-    TIOCGWINSZ,
++    cfmakeraw, ioctl, tcgetattr, tcsetattr, termios as Termios, winsize, TCSANOW, TIOCGWINSZ,
+ };
+ use parking_lot::Mutex;
+ #[cfg(not(feature = "libc"))]
+-use rustix::{
+-    fd::AsFd,
+-    termios::{Termios, Winsize},
+-};
++use rustix::termios::{Termios, Winsize};
+ 
++#[cfg(not(feature = "libc"))]
++use std::os::unix::io::AsFd as TtyFd;
+ use std::{fs::File, io, process};
+ #[cfg(feature = "libc")]
+-use std::{
+-    mem,
+-    os::unix::io::{IntoRawFd, RawFd},
+-};
++use std::{mem, os::unix::io::AsRawFd as TtyFd};
+ 
+-// Some(Termios) -> we're in the raw mode and this is the previous mode
+-// None -> we're not in the raw mode
+-static TERMINAL_MODE_PRIOR_RAW_MODE: Mutex<Option<Termios>> = parking_lot::const_mutex(None);
++static RAW_MODE: Mutex<RawMode> = parking_lot::const_mutex(RawMode::new());
++
++#[cfg(feature = "events")]
++pub(crate) const KEYBOARD_ENHANCEMENT_QUERY: &[u8] = b"\x1B[?u\x1B[c";
+ 
+ pub(crate) fn is_raw_mode_enabled() -> bool {
+-    TERMINAL_MODE_PRIOR_RAW_MODE.lock().is_some()
++    RAW_MODE.lock().is_enabled()
+ }
+ 
+ #[cfg(feature = "libc")]
+@@ -58,8 +51,7 @@ impl From<Winsize> for WindowSize {
+ 
+ #[allow(clippy::useless_conversion)]
+ #[cfg(feature = "libc")]
+-pub(crate) fn window_size() -> io::Result<WindowSize> {
+-    // http://rosettacode.org/wiki/Terminal_control/Dimensions#Library:_BSD_libc
++pub(crate) fn window_size_of(tty: &impl TtyFd) -> io::Result<WindowSize> {
+     let mut size = winsize {
+         ws_row: 0,
+         ws_col: 0,
+@@ -67,32 +59,20 @@ pub(crate) fn window_size() -> io::Result<WindowSize> {
+         ws_ypixel: 0,
+     };
+ 
+-    let file = File::open("/dev/tty").map(|file| (FileDesc::new(file.into_raw_fd(), true)));
+-    let fd = if let Ok(file) = &file {
+-        file.raw_fd()
+-    } else {
+-        // Fallback to libc::STDOUT_FILENO if /dev/tty is missing
+-        STDOUT_FILENO
+-    };
+-
+-    if wrap_with_result(unsafe { ioctl(fd, TIOCGWINSZ.into(), &mut size) }).is_ok() {
+-        return Ok(size.into());
+-    }
+-
+-    Err(std::io::Error::last_os_error().into())
++    wrap_with_result(unsafe { ioctl(tty.as_raw_fd(), TIOCGWINSZ.into(), &mut size) })?;
++    Ok(size.into())
+ }
+ 
+ #[cfg(not(feature = "libc"))]
++pub(crate) fn window_size_of(tty: &impl TtyFd) -> io::Result<WindowSize> {
++    Ok(rustix::termios::tcgetwinsize(tty)?.into())
++}
++
+ pub(crate) fn window_size() -> io::Result<WindowSize> {
+-    let file = File::open("/dev/tty").map(|file| (FileDesc::Owned(file.into())));
+-    let fd = if let Ok(file) = &file {
+-        file.as_fd()
+-    } else {
+-        // Fallback to libc::STDOUT_FILENO if /dev/tty is missing
+-        rustix::stdio::stdout()
+-    };
+-    let size = rustix::termios::tcgetwinsize(fd)?;
+-    Ok(size.into())
++    match File::open("/dev/tty") {
++        Ok(tty) => window_size_of(&tty),
++        Err(_) => window_size_of(&io::stdout()),
++    }
+ }
+ 
+ #[allow(clippy::useless_conversion)]
+@@ -104,39 +84,12 @@ pub(crate) fn size() -> io::Result<(u16, u16)> {
+     tput_size().ok_or_else(|| std::io::Error::last_os_error().into())
+ }
+ 
+-#[cfg(feature = "libc")]
+-pub(crate) fn enable_raw_mode() -> io::Result<()> {
+-    let mut original_mode = TERMINAL_MODE_PRIOR_RAW_MODE.lock();
+-    if original_mode.is_some() {
+-        return Ok(());
+-    }
+-
+-    let tty = tty_fd()?;
+-    let fd = tty.raw_fd();
+-    let mut ios = get_terminal_attr(fd)?;
+-    let original_mode_ios = ios;
+-    raw_terminal_attr(&mut ios);
+-    set_terminal_attr(fd, &ios)?;
+-    // Keep it last - set the original mode only if we were able to switch to the raw mode
+-    *original_mode = Some(original_mode_ios);
+-    Ok(())
+-}
+-
+-#[cfg(not(feature = "libc"))]
+ pub(crate) fn enable_raw_mode() -> io::Result<()> {
+-    let mut original_mode = TERMINAL_MODE_PRIOR_RAW_MODE.lock();
+-    if original_mode.is_some() {
++    let mut mode = RAW_MODE.lock();
++    if mode.is_enabled() {
+         return Ok(());
+     }
+-
+-    let tty = tty_fd()?;
+-    let mut ios = get_terminal_attr(&tty)?;
+-    let original_mode_ios = ios.clone();
+-    ios.make_raw();
+-    set_terminal_attr(&tty, &ios)?;
+-    // Keep it last - set the original mode only if we were able to switch to the raw mode
+-    *original_mode = Some(original_mode_ios);
+-    Ok(())
++    mode.enable(&tty_fd()?)
+ }
+ 
+ /// Reset the raw mode.
+@@ -144,39 +97,93 @@ pub(crate) fn enable_raw_mode() -> io::Result<()> {
+ /// More precisely, reset the whole termios mode to what it was before the first call
+ /// to [enable_raw_mode]. If you don't mess with termios outside of crossterm, it's
+ /// effectively disabling the raw mode and doing nothing else.
+-#[cfg(feature = "libc")]
+ pub(crate) fn disable_raw_mode() -> io::Result<()> {
+-    let mut original_mode = TERMINAL_MODE_PRIOR_RAW_MODE.lock();
+-    if let Some(original_mode_ios) = original_mode.as_ref() {
+-        let tty = tty_fd()?;
+-        set_terminal_attr(tty.raw_fd(), original_mode_ios)?;
+-        // Keep it last - remove the original mode only if we were able to switch back
+-        *original_mode = None;
++    let mut mode = RAW_MODE.lock();
++    if !mode.is_enabled() {
++        return Ok(());
+     }
+-    Ok(())
++    mode.disable(&tty_fd()?)
+ }
+ 
+-#[cfg(not(feature = "libc"))]
+-pub(crate) fn disable_raw_mode() -> io::Result<()> {
+-    let mut original_mode = TERMINAL_MODE_PRIOR_RAW_MODE.lock();
+-    if let Some(original_mode_ios) = original_mode.as_ref() {
+-        let tty = tty_fd()?;
+-        set_terminal_attr(&tty, original_mode_ios)?;
+-        // Keep it last - remove the original mode only if we were able to switch back
+-        *original_mode = None;
++/// The termios settings saved when entering raw mode.
++pub(crate) struct RawMode(Option<Termios>);
++
++impl RawMode {
++    pub(crate) const fn new() -> Self {
++        Self(None)
++    }
++
++    pub(crate) fn is_enabled(&self) -> bool {
++        self.0.is_some()
++    }
++
++    pub(crate) fn enable(&mut self, tty: &impl TtyFd) -> io::Result<()> {
++        if self.is_enabled() {
++            return Ok(());
++        }
++
++        let mut mode = get_terminal_attr(tty)?;
++        #[cfg(feature = "libc")]
++        let previous = mode;
++        #[cfg(not(feature = "libc"))]
++        let previous = mode.clone();
++
++        #[cfg(feature = "libc")]
++        unsafe {
++            cfmakeraw(&mut mode);
++        }
++        #[cfg(not(feature = "libc"))]
++        mode.make_raw();
++
++        set_terminal_attr(tty, &mode)?;
++        self.0 = Some(previous);
++        Ok(())
++    }
++
++    pub(crate) fn disable(&mut self, tty: &impl TtyFd) -> io::Result<()> {
++        if let Some(previous) = &self.0 {
++            set_terminal_attr(tty, previous)?;
++            self.0 = None;
++        }
++        Ok(())
++    }
++}
++
++pub(crate) fn validate_tty(tty: &File) -> io::Result<()> {
++    use rustix::fs::{fcntl_getfl, OFlags};
++
++    if fcntl_getfl(tty)? & OFlags::RWMODE != OFlags::RDWR {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "The terminal must be open for both reading and writing",
++        ));
+     }
++    get_terminal_attr(tty)?;
+     Ok(())
+ }
+ 
++#[cfg(feature = "events")]
++pub(crate) fn maps_cr_to_lf(tty: &File) -> io::Result<bool> {
++    let mode = get_terminal_attr(tty)?;
++    #[cfg(feature = "libc")]
++    return Ok(mode.c_iflag & libc::ICRNL != 0);
++    #[cfg(not(feature = "libc"))]
++    return Ok(mode
++        .input_modes
++        .contains(rustix::termios::InputModes::ICRNL));
++}
++
+ #[cfg(not(feature = "libc"))]
+-fn get_terminal_attr(fd: impl AsFd) -> io::Result<Termios> {
++fn get_terminal_attr(fd: &impl TtyFd) -> io::Result<Termios> {
+     let result = rustix::termios::tcgetattr(fd)?;
+     Ok(result)
+ }
+ 
+ #[cfg(not(feature = "libc"))]
+-fn set_terminal_attr(fd: impl AsFd, termios: &Termios) -> io::Result<()> {
+-    rustix::termios::tcsetattr(fd, rustix::termios::OptionalActions::Now, termios)?;
++fn set_terminal_attr(fd: &impl TtyFd, termios: &Termios) -> io::Result<()> {
++    rustix::io::retry_on_intr(|| {
++        rustix::termios::tcsetattr(fd, rustix::termios::OptionalActions::Now, termios)
++    })?;
+     Ok(())
+ }
+ 
+@@ -228,15 +235,13 @@ fn query_keyboard_enhancement_flags_raw() -> io::Result<Option<KeyboardEnhanceme
+ 
+     // ESC [ ? u        Query progressive keyboard enhancement flags (kitty protocol).
+     // ESC [ c          Query primary device attributes.
+-    const QUERY: &[u8] = b"\x1B[?u\x1B[c";
+-
+     let result = File::open("/dev/tty").and_then(|mut file| {
+-        file.write_all(QUERY)?;
++        file.write_all(KEYBOARD_ENHANCEMENT_QUERY)?;
+         file.flush()
+     });
+     if result.is_err() {
+         let mut stdout = io::stdout();
+-        stdout.write_all(QUERY)?;
++        stdout.write_all(KEYBOARD_ENHANCEMENT_QUERY)?;
+         stdout.flush()?;
+     }
+ 
+@@ -297,23 +302,22 @@ fn tput_size() -> Option<(u16, u16)> {
+ }
+ 
+ #[cfg(feature = "libc")]
+-// Transform the given mode into an raw mode (non-canonical) mode.
+-fn raw_terminal_attr(termios: &mut Termios) {
+-    unsafe { cfmakeraw(termios) }
+-}
+-
+-#[cfg(feature = "libc")]
+-fn get_terminal_attr(fd: RawFd) -> io::Result<Termios> {
++fn get_terminal_attr(fd: &impl TtyFd) -> io::Result<Termios> {
+     unsafe {
+         let mut termios = mem::zeroed();
+-        wrap_with_result(tcgetattr(fd, &mut termios))?;
++        wrap_with_result(tcgetattr(fd.as_raw_fd(), &mut termios))?;
+         Ok(termios)
+     }
+ }
+ 
+ #[cfg(feature = "libc")]
+-fn set_terminal_attr(fd: RawFd, termios: &Termios) -> io::Result<()> {
+-    wrap_with_result(unsafe { tcsetattr(fd, TCSANOW, termios) })
++fn set_terminal_attr(fd: &impl TtyFd, termios: &Termios) -> io::Result<()> {
++    loop {
++        match wrap_with_result(unsafe { tcsetattr(fd.as_raw_fd(), TCSANOW, termios) }) {
++            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
++            result => return result,
++        }
++    }
+ }
+ 
+ #[cfg(feature = "libc")]

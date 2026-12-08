@@ -1,0 +1,1154 @@
+diff --git a/README.md b/README.md
+index 74fdd89..f3c4cb8 100644
+--- a/README.md
++++ b/README.md
+@@ -40,6 +40,11 @@ bundle.RegisterUnmarshalFunc("toml", toml.Unmarshal)
+ bundle.LoadMessageFileFS(LocaleFS, "locale.es.toml")
+ ```
+ 
++Bundle loaders also support UTF-8 gettext `.po` and revision-0 `.mo` catalogs.
++The `Language` header supplies the locale when present and nonempty.
++Use the singular `msgid` as the message ID, prefixed with `msgctxt + "\x04"` for contextual messages.
++Plural entries use the catalog's `Plural-Forms` rule with `PluralCount`.
++
+ Create a Localizer to use for a set of language preferences.
+ 
+ ```go
+diff --git a/i18n/bundle.go b/i18n/bundle.go
+index dfe4d7a..bc5465c 100644
+--- a/i18n/bundle.go
++++ b/i18n/bundle.go
+@@ -20,12 +20,17 @@ type UnmarshalFunc func(data []byte, v interface{}) error
+ type Bundle struct {
+ 	defaultLanguage  language.Tag
+ 	unmarshalFuncs   map[string]UnmarshalFunc
+-	messageTemplates map[language.Tag]map[string]*MessageTemplate
++	messageTemplates map[language.Tag]map[string]bundleMessage
+ 	pluralRules      plural.Rules
+ 	tags             []language.Tag
+ 	matcher          language.Matcher
+ }
+ 
++type bundleMessage struct {
++	cldr    *MessageTemplate
++	gettext *gettextTemplate
++}
++
+ // artTag is the language tag used for artificial languages
+ // https://en.wikipedia.org/wiki/Codes_for_constructed_languages
+ var artTag = language.MustParse("art")
+@@ -72,7 +77,19 @@ func (b *Bundle) MustLoadMessageFile(path string) {
+ // The format of the file is everything after the last ".".
+ //
+ // The language tag of the file is everything after the second to last "." or after the last path separator, but before the format.
++// UTF-8 gettext files (.po and revision-0 .mo) use their Language header when it is nonempty.
+ func (b *Bundle) ParseMessageFileBytes(buf []byte, path string) (*MessageFile, error) {
++	if lang, format := parsePath(path); (format == "po" || format == "mo") && b.unmarshalFuncs[format] == nil {
++		messageFile, templates, err := parseGettextCatalog(buf, path, lang, format)
++		if err != nil {
++			return nil, fmt.Errorf("parse %s: %w", path, err)
++		}
++		dst := b.templatesForTag(messageFile.Tag)
++		for id, template := range templates {
++			dst[id] = template
++		}
++		return messageFile, nil
++	}
+ 	messageFile, err := ParseMessageFileBytes(buf, path, b.unmarshalFuncs)
+ 	if err != nil {
+ 		return nil, err
+@@ -94,21 +111,25 @@ func (b *Bundle) MustParseMessageFileBytes(buf []byte, path string) {
+ // AddMessages adds messages for a language.
+ // It is useful if your messages are in a format not supported by ParseMessageFileBytes.
+ func (b *Bundle) AddMessages(tag language.Tag, messages ...*Message) error {
+-	pluralRule := b.pluralRules.Rule(tag)
+-	if pluralRule == nil {
++	if b.pluralRules.Rule(tag) == nil {
+ 		return fmt.Errorf("no plural rule registered for %s", tag)
+ 	}
++	templates := b.templatesForTag(tag)
++	for _, m := range messages {
++		templates[m.ID] = bundleMessage{cldr: NewMessageTemplate(m)}
++	}
++	return nil
++}
++
++func (b *Bundle) templatesForTag(tag language.Tag) map[string]bundleMessage {
+ 	if b.messageTemplates == nil {
+-		b.messageTemplates = map[language.Tag]map[string]*MessageTemplate{}
++		b.messageTemplates = make(map[language.Tag]map[string]bundleMessage)
+ 	}
+ 	if b.messageTemplates[tag] == nil {
+-		b.messageTemplates[tag] = map[string]*MessageTemplate{}
++		b.messageTemplates[tag] = make(map[string]bundleMessage)
+ 		b.addTag(tag)
+ 	}
+-	for _, m := range messages {
+-		b.messageTemplates[tag][m.ID] = NewMessageTemplate(m)
+-	}
+-	return nil
++	return b.messageTemplates[tag]
+ }
+ 
+ // MustAddMessages is similar to AddMessages except it panics if an error happens.
+@@ -134,11 +155,3 @@ func (b *Bundle) addTag(tag language.Tag) {
+ func (b *Bundle) LanguageTags() []language.Tag {
+ 	return b.tags
+ }
+-
+-func (b *Bundle) getMessageTemplate(tag language.Tag, id string) *MessageTemplate {
+-	templates := b.messageTemplates[tag]
+-	if templates == nil {
+-		return nil
+-	}
+-	return templates[id]
+-}
+diff --git a/i18n/gettext.go b/i18n/gettext.go
+new file mode 100644
+index 0000000..cac6a41
+--- /dev/null
++++ b/i18n/gettext.go
+@@ -0,0 +1,158 @@
++package i18n
++
++import (
++	"fmt"
++	"mime"
++	"strings"
++
++	"github.com/nicksnyder/go-i18n/v2/internal"
++	"golang.org/x/text/language"
++)
++
++type gettextEntry struct {
++	id           string
++	translations []string
++	plural       bool
++	fuzzy        bool
++}
++
++type gettextTemplate struct {
++	rule  *gettextPluralRule // nil for a singular message
++	slots []*internal.Template
++}
++
++func parseGettextCatalog(buf []byte, path, filenameLanguage, format string) (*MessageFile, map[string]bundleMessage, error) {
++	var entries []gettextEntry
++	var err error
++	if format == "po" {
++		entries, err = parsePO(buf)
++	} else {
++		entries, err = parseMO(buf)
++	}
++	if err != nil {
++		return nil, nil, err
++	}
++
++	var header string
++	seen := make(map[string]bool, len(entries))
++	for _, entry := range entries {
++		if seen[entry.id] {
++			return nil, nil, fmt.Errorf("duplicate gettext message %q", entry.id)
++		}
++		seen[entry.id] = true
++		if entry.id == "" {
++			if entry.plural {
++				return nil, nil, fmt.Errorf("gettext header has plural translations")
++			}
++			header = entry.translations[0]
++		}
++	}
++
++	headers, err := gettextHeaders(header)
++	if err != nil {
++		return nil, nil, err
++	}
++	locale := headers["language"]
++	if locale == "" {
++		locale = filenameLanguage
++	}
++	tag, err := gettextLanguageTag(locale)
++	if err != nil {
++		return nil, nil, fmt.Errorf("invalid gettext language %q: %w", locale, err)
++	}
++
++	rule := defaultGettextPluralRule
++	if forms, ok := headers["plural-forms"]; ok {
++		rule, err = parseGettextPluralRule(forms)
++		if err != nil {
++			return nil, nil, fmt.Errorf("invalid Plural-Forms: %w", err)
++		}
++	}
++
++	file := &MessageFile{Path: path, Tag: tag, Format: format}
++	templates := make(map[string]bundleMessage, len(entries))
++	for _, entry := range entries {
++		if entry.id == "" || entry.fuzzy {
++			continue
++		}
++
++		var entryRule *gettextPluralRule
++		if entry.plural {
++			if uint64(len(entry.translations)) > rule.nplurals {
++				return nil, nil, fmt.Errorf("message %q has %d plural translations, expected at most %d", entry.id, len(entry.translations), rule.nplurals)
++			}
++			entryRule = rule
++		}
++		file.Messages = append(file.Messages, &Message{ID: entry.id, Other: entry.translations[0]})
++
++		var slots []*internal.Template
++		for i, translation := range entry.translations {
++			if translation != "" {
++				if slots == nil {
++					slots = make([]*internal.Template, len(entry.translations))
++				}
++				slots[i] = &internal.Template{Src: translation}
++			}
++		}
++		if slots != nil {
++			templates[entry.id] = bundleMessage{gettext: &gettextTemplate{rule: entryRule, slots: slots}}
++		}
++	}
++	return file, templates, nil
++}
++
++func gettextLanguageTag(locale string) (language.Tag, error) {
++	base, modifier, ok := strings.Cut(locale, "@")
++	if !ok {
++		return language.Parse(locale)
++	}
++	// GNU locale modifiers can indicate a script or a variant.
++	var script string
++	switch modifier {
++	case "latin":
++		script = "Latn"
++	case "cyrillic":
++		script = "Cyrl"
++	default:
++		return language.Parse(base + "-" + modifier)
++	}
++	tag, err := language.Parse(base)
++	if err != nil {
++		return language.Und, err
++	}
++	return language.Compose(tag, language.MustParseScript(script))
++}
++
++func gettextHeaders(header string) (map[string]string, error) {
++	headers := make(map[string]string)
++	var previous string
++	for line := range strings.SplitSeq(header, "\n") {
++		if previous != "" && (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")) {
++			headers[previous] = strings.TrimSpace(headers[previous] + " " + strings.TrimSpace(line))
++			continue
++		}
++		previous = ""
++		name, value, ok := strings.Cut(line, ":")
++		if !ok {
++			continue
++		}
++		switch name := strings.ToLower(strings.TrimSpace(name)); name {
++		case "language", "content-type", "plural-forms":
++			if _, duplicate := headers[name]; duplicate {
++				return nil, fmt.Errorf("duplicate gettext header %q", name)
++			}
++			headers[name] = strings.TrimSpace(value)
++			previous = name
++		}
++	}
++	if contentType, ok := headers["content-type"]; ok {
++		_, params, err := mime.ParseMediaType(contentType)
++		if err != nil {
++			return nil, fmt.Errorf("invalid gettext Content-Type: %w", err)
++		}
++		if charset, ok := params["charset"]; ok && !strings.EqualFold(charset, "UTF-8") && !strings.EqualFold(charset, "UTF8") {
++			return nil, fmt.Errorf("unsupported gettext charset %q, expected UTF-8", charset)
++		}
++	}
++	return headers, nil
++}
+diff --git a/i18n/gettext_mo.go b/i18n/gettext_mo.go
+new file mode 100644
+index 0000000..c4761d8
+--- /dev/null
++++ b/i18n/gettext_mo.go
+@@ -0,0 +1,87 @@
++package i18n
++
++import (
++	"encoding/binary"
++	"fmt"
++	"strings"
++	"unicode/utf8"
++)
++
++const moHeaderSize = 28
++
++func parseMO(buf []byte) ([]gettextEntry, error) {
++	if len(buf) < moHeaderSize {
++		return nil, fmt.Errorf("truncated MO header")
++	}
++	var order binary.ByteOrder
++	switch binary.LittleEndian.Uint32(buf) {
++	case 0x950412de:
++		order = binary.LittleEndian
++	case 0xde120495:
++		order = binary.BigEndian
++	default:
++		return nil, fmt.Errorf("invalid MO magic number")
++	}
++	if revision := order.Uint32(buf[4:]); revision != 0 {
++		return nil, fmt.Errorf("unsupported MO revision %d", revision)
++	}
++
++	count := uint64(order.Uint32(buf[8:]))
++	originals := uint64(order.Uint32(buf[12:]))
++	translations := uint64(order.Uint32(buf[16:]))
++	hashSize := uint64(order.Uint32(buf[20:]))
++	hashOffset := uint64(order.Uint32(buf[24:]))
++	if !moTableFits(buf, originals, count*8) || !moTableFits(buf, translations, count*8) {
++		return nil, fmt.Errorf("invalid MO string table")
++	}
++	if hashSize != 0 && !moTableFits(buf, hashOffset, hashSize*4) {
++		return nil, fmt.Errorf("invalid MO hash table")
++	}
++	for i := uint64(0); i < hashSize; i++ {
++		if uint64(order.Uint32(buf[hashOffset+4*i:])) > count {
++			return nil, fmt.Errorf("invalid MO hash table index")
++		}
++	}
++
++	// Descriptors can share string storage. Keep one immutable copy of it.
++	data := string(buf)
++	var entries []gettextEntry
++	for i := uint64(0); i < count; i++ {
++		original, err := moString(buf, data, order, originals+8*i)
++		if err != nil {
++			return nil, fmt.Errorf("MO original %d: %w", i, err)
++		}
++		translated, err := moString(buf, data, order, translations+8*i)
++		if err != nil {
++			return nil, fmt.Errorf("MO translation %d: %w", i, err)
++		}
++		id, pluralID, isPlural := strings.Cut(original, "\x00")
++		if strings.Count(id, "\x04") > 1 || strings.ContainsAny(pluralID, "\x00\x04") {
++			return nil, fmt.Errorf("invalid MO original %d", i)
++		}
++		slots := strings.Split(translated, "\x00")
++		if !isPlural && len(slots) != 1 {
++			return nil, fmt.Errorf("MO singular message %q has multiple translations", id)
++		}
++		entries = append(entries, gettextEntry{id: id, translations: slots, plural: isPlural})
++	}
++	return entries, nil
++}
++
++func moTableFits(buf []byte, offset, size uint64) bool {
++	return (size == 0 || offset >= moHeaderSize) && offset+size <= uint64(len(buf))
++}
++
++func moString(buf []byte, data string, order binary.ByteOrder, descriptor uint64) (string, error) {
++	size := uint64(order.Uint32(buf[descriptor:]))
++	offset := uint64(order.Uint32(buf[descriptor+4:]))
++	end := offset + size
++	if offset < moHeaderSize || end >= uint64(len(buf)) || buf[end] != 0 {
++		return "", fmt.Errorf("invalid string offset, length or terminator")
++	}
++	s := data[offset:end]
++	if !utf8.ValidString(s) {
++		return "", fmt.Errorf("string must be UTF-8")
++	}
++	return s, nil
++}
+diff --git a/i18n/gettext_plural.go b/i18n/gettext_plural.go
+new file mode 100644
+index 0000000..866eab8
+--- /dev/null
++++ b/i18n/gettext_plural.go
+@@ -0,0 +1,285 @@
++package i18n
++
++import (
++	"fmt"
++	"reflect"
++	"strconv"
++	"strings"
++)
++
++type gettextPluralRule struct {
++	nplurals uint64
++	expr     *gettextExpr
++}
++
++var defaultGettextPluralRule = &gettextPluralRule{
++	nplurals: 2,
++	expr: &gettextExpr{
++		op:    "!=",
++		left:  &gettextExpr{op: "n"},
++		right: &gettextExpr{op: "number", number: 1},
++	},
++}
++
++func parseGettextPluralRule(header string) (*gettextPluralRule, error) {
++	var nplurals uint64
++	var expression string
++	for field := range strings.SplitSeq(strings.TrimSuffix(strings.TrimSpace(header), ";"), ";") {
++		name, value, ok := strings.Cut(field, "=")
++		if !ok {
++			return nil, fmt.Errorf("expected nplurals and plural assignments")
++		}
++		value = strings.TrimSpace(value)
++		switch strings.TrimSpace(name) {
++		case "nplurals":
++			n, err := strconv.ParseUint(value, 10, 64)
++			if err != nil || n == 0 || nplurals != 0 {
++				return nil, fmt.Errorf("invalid nplurals assignment %q", field)
++			}
++			nplurals = n
++		case "plural":
++			if value == "" || expression != "" {
++				return nil, fmt.Errorf("invalid plural assignment %q", field)
++			}
++			expression = value
++		default:
++			return nil, fmt.Errorf("unknown plural field %q", name)
++		}
++	}
++	if nplurals == 0 || expression == "" {
++		return nil, fmt.Errorf("expected nplurals and plural assignments")
++	}
++	// Bound the parser and evaluator stack usage for deeply nested expressions.
++	if len(expression) > 1000 {
++		return nil, fmt.Errorf("plural expression is too long")
++	}
++	p := gettextExprParser{rest: expression}
++	p.next()
++	expr, err := p.parse(1)
++	if err != nil {
++		return nil, err
++	}
++	if p.token != "" {
++		return nil, fmt.Errorf("unexpected token %q in plural expression", p.token)
++	}
++	rule := &gettextPluralRule{nplurals: nplurals, expr: expr}
++	// Check small counts at load time. index also checks each result at lookup.
++	for n := uint64(0); n <= 1000; n++ {
++		if _, err := rule.index(n); err != nil {
++			return nil, err
++		}
++	}
++	return rule, nil
++}
++
++func (r *gettextPluralRule) index(n uint64) (uint64, error) {
++	index, ok := r.expr.eval(n)
++	if !ok {
++		return 0, fmt.Errorf("plural expression divides by zero at n=%d", n)
++	}
++	if index >= r.nplurals {
++		return 0, fmt.Errorf("plural expression returned %d at n=%d, expected a slot below %d", index, n, r.nplurals)
++	}
++	return index, nil
++}
++
++func nonnegativeInteger(count interface{}) (uint64, error) {
++	v := reflect.ValueOf(count)
++	switch v.Kind() {
++	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
++		if n := v.Int(); n >= 0 {
++			return uint64(n), nil
++		}
++	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
++		return v.Uint(), nil
++	case reflect.String:
++		if n, err := strconv.ParseUint(strings.TrimPrefix(v.String(), "+"), 10, 64); err == nil {
++			return n, nil
++		}
++	}
++	return 0, fmt.Errorf("expected a nonnegative integer")
++}
++
++type gettextExpr struct {
++	op          string
++	number      uint64
++	left, right *gettextExpr
++	otherwise   *gettextExpr
++}
++
++func (e *gettextExpr) eval(n uint64) (uint64, bool) {
++	switch e.op {
++	case "number":
++		return e.number, true
++	case "n":
++		return n, true
++	}
++	left, ok := e.left.eval(n)
++	if !ok {
++		return 0, false
++	}
++	switch e.op {
++	case "!":
++		return pluralBool(left == 0), true
++	case "?":
++		if left != 0 {
++			return e.right.eval(n)
++		}
++		return e.otherwise.eval(n)
++	case "&&":
++		if left == 0 {
++			return 0, true
++		}
++	case "||":
++		if left != 0 {
++			return 1, true
++		}
++	}
++
++	right, ok := e.right.eval(n)
++	if !ok {
++		return 0, false
++	}
++	switch e.op {
++	case "&&", "||":
++		return pluralBool(right != 0), true
++	case "==":
++		return pluralBool(left == right), true
++	case "!=":
++		return pluralBool(left != right), true
++	case "<":
++		return pluralBool(left < right), true
++	case "<=":
++		return pluralBool(left <= right), true
++	case ">":
++		return pluralBool(left > right), true
++	case ">=":
++		return pluralBool(left >= right), true
++	case "+":
++		return left + right, true
++	case "-":
++		return left - right, true
++	case "*":
++		return left * right, true
++	case "/":
++		if right != 0 {
++			return left / right, true
++		}
++	case "%":
++		if right != 0 {
++			return left % right, true
++		}
++	}
++	return 0, false
++}
++
++func pluralBool(b bool) uint64 {
++	if b {
++		return 1
++	}
++	return 0
++}
++
++type gettextExprParser struct {
++	rest  string
++	token string
++}
++
++func (p *gettextExprParser) next() {
++	p.rest = strings.TrimSpace(p.rest)
++	length := 0
++	if p.rest != "" {
++		length = 1
++		if c := p.rest[0]; '0' <= c && c <= '9' {
++			for length < len(p.rest) && '0' <= p.rest[length] && p.rest[length] <= '9' {
++				length++
++			}
++		} else if len(p.rest) >= 2 {
++			switch p.rest[:2] {
++			case "||", "&&", "==", "!=", "<=", ">=":
++				length = 2
++			}
++		}
++	}
++	p.token, p.rest = p.rest[:length], p.rest[length:]
++}
++
++func gettextPrecedence(op string) int {
++	switch op {
++	case "||":
++		return 1
++	case "&&":
++		return 2
++	case "==", "!=":
++		return 3
++	case "<", "<=", ">", ">=":
++		return 4
++	case "+", "-":
++		return 5
++	case "*", "/", "%":
++		return 6
++	}
++	return 0
++}
++
++func (p *gettextExprParser) parse(minPrecedence int) (*gettextExpr, error) {
++	left, err := p.primary()
++	if err != nil {
++		return nil, err
++	}
++	for precedence := gettextPrecedence(p.token); precedence >= minPrecedence; precedence = gettextPrecedence(p.token) {
++		op := p.token
++		p.next()
++		right, err := p.parse(precedence + 1)
++		if err != nil {
++			return nil, err
++		}
++		left = &gettextExpr{op: op, left: left, right: right}
++	}
++	if minPrecedence != 1 || p.token != "?" {
++		return left, nil
++	}
++
++	p.next()
++	right, err := p.parse(1)
++	if err != nil {
++		return nil, err
++	}
++	if p.token != ":" {
++		return nil, fmt.Errorf("expected ':' in plural expression")
++	}
++	p.next()
++	otherwise, err := p.parse(1)
++	if err != nil {
++		return nil, err
++	}
++	return &gettextExpr{op: "?", left: left, right: right, otherwise: otherwise}, nil
++}
++
++func (p *gettextExprParser) primary() (*gettextExpr, error) {
++	token := p.token
++	p.next()
++	switch token {
++	case "n":
++		return &gettextExpr{op: token}, nil
++	case "!":
++		operand, err := p.primary()
++		return &gettextExpr{op: token, left: operand}, err
++	case "(":
++		inner, err := p.parse(1)
++		if err != nil {
++			return nil, err
++		}
++		if p.token != ")" {
++			return nil, fmt.Errorf("expected ')' in plural expression")
++		}
++		p.next()
++		return inner, nil
++	default:
++		number, err := strconv.ParseUint(token, 10, 64)
++		if err != nil {
++			return nil, fmt.Errorf("expected a number, n, ! or '(' in plural expression, got %q", token)
++		}
++		return &gettextExpr{op: "number", number: number}, nil
++	}
++}
+diff --git a/i18n/gettext_po.go b/i18n/gettext_po.go
+new file mode 100644
+index 0000000..ff9c314
+--- /dev/null
++++ b/i18n/gettext_po.go
+@@ -0,0 +1,283 @@
++package i18n
++
++import (
++	"bytes"
++	"fmt"
++	"strconv"
++	"strings"
++	"unicode/utf8"
++)
++
++func parsePO(buf []byte) ([]gettextEntry, error) {
++	if !utf8.Valid(buf) || bytes.IndexByte(buf, 0) >= 0 {
++		return nil, fmt.Errorf("PO catalog must be UTF-8 without NUL bytes")
++	}
++	p := poParser{text: strings.TrimPrefix(string(buf), "\uFEFF"), line: 1}
++	return p.readEntries(false)
++}
++
++type poParser struct {
++	text string
++	line int
++}
++
++func (p *poParser) readEntries(obsolete bool) ([]gettextEntry, error) {
++	var entries []gettextEntry
++	var fuzzy bool
++	for p.skipSpace(); p.text != ""; p.skipSpace() {
++		if !obsolete && strings.HasPrefix(p.text, "#~") {
++			if err := p.readObsolete(); err != nil {
++				return nil, err
++			}
++			fuzzy = false
++			continue
++		}
++		if p.text[0] == '#' {
++			comment := p.readLine()
++			if strings.HasPrefix(comment, "#,") {
++				for flag := range strings.SplitSeq(comment[2:], ",") {
++					fuzzy = fuzzy || strings.TrimSpace(flag) == "fuzzy"
++				}
++			}
++			continue
++		}
++		if p.keyword("domain") {
++			if _, err := p.readString(); err != nil {
++				return nil, fmt.Errorf("PO domain on line %d: %w", p.line, err)
++			}
++			fuzzy = false
++			continue
++		}
++		entry, err := p.readEntry()
++		if err != nil {
++			return nil, fmt.Errorf("PO line %d: %w", p.line, err)
++		}
++		if !obsolete {
++			entry.fuzzy = fuzzy
++			entries = append(entries, entry)
++		}
++		fuzzy = false
++	}
++	return entries, nil
++}
++
++func (p *poParser) readLine() string {
++	line, rest, more := strings.Cut(p.text, "\n")
++	p.text = rest
++	if more {
++		p.line++
++	}
++	return line
++}
++
++func (p *poParser) readObsolete() error {
++	var text strings.Builder
++	start := p.line
++	for strings.HasPrefix(p.text, "#~") {
++		lineNumber := p.line
++		line := p.readLine()
++		if !strings.HasPrefix(line, "#~|") {
++			text.WriteString(line[2:])
++		}
++		p.skipSpace()
++		for ; lineNumber < p.line; lineNumber++ {
++			text.WriteByte('\n')
++		}
++	}
++	obsolete := poParser{text: text.String(), line: start}
++	_, err := obsolete.readEntries(true)
++	return err
++}
++
++func (p *poParser) skipSpace() {
++	for p.text != "" {
++		switch p.text[0] {
++		case '\n':
++			p.line++
++		case ' ', '\t', '\r', '\v', '\f':
++		default:
++			return
++		}
++		p.text = p.text[1:]
++	}
++}
++
++func (p *poParser) keyword(word string) bool {
++	rest, ok := strings.CutPrefix(p.text, word)
++	if !ok {
++		return false
++	}
++	if rest != "" {
++		c := rest[0]
++		if c == '_' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' {
++			return false
++		}
++	}
++	p.text = rest
++	p.skipSpace()
++	return true
++}
++
++func (p *poParser) readEntry() (gettextEntry, error) {
++	var entry gettextEntry
++	var context string
++	hasContext := p.keyword("msgctxt")
++	if hasContext {
++		var err error
++		context, err = p.readID()
++		if err != nil {
++			return entry, err
++		}
++	}
++	if !p.keyword("msgid") {
++		return entry, fmt.Errorf("expected msgid")
++	}
++	id, err := p.readID()
++	if err != nil {
++		return entry, err
++	}
++	entry.id = id
++	if hasContext {
++		entry.id = context + "\x04" + id
++	}
++	entry.plural = p.keyword("msgid_plural")
++	if !entry.plural {
++		if !p.keyword("msgstr") {
++			return entry, fmt.Errorf("expected msgstr for %q", entry.id)
++		}
++		translation, err := p.readString()
++		entry.translations = []string{translation}
++		return entry, err
++	}
++
++	if _, err := p.readID(); err != nil {
++		return entry, err
++	}
++	for p.keyword("msgstr") {
++		if err := p.readIndex(len(entry.translations)); err != nil {
++			return entry, err
++		}
++		translation, err := p.readString()
++		if err != nil {
++			return entry, err
++		}
++		entry.translations = append(entry.translations, translation)
++	}
++	if len(entry.translations) == 0 {
++		return entry, fmt.Errorf("expected indexed msgstr for %q", entry.id)
++	}
++	return entry, nil
++}
++
++func (p *poParser) readIndex(expected int) error {
++	if !strings.HasPrefix(p.text, "[") {
++		return fmt.Errorf("expected indexed msgstr")
++	}
++	p.text = p.text[1:]
++	p.skipSpace()
++	i := 0
++	for i < len(p.text) && '0' <= p.text[i] && p.text[i] <= '9' {
++		i++
++	}
++	index, err := strconv.ParseUint(p.text[:i], 10, 64)
++	p.text = p.text[i:]
++	p.skipSpace()
++	if err != nil || index != uint64(expected) || !strings.HasPrefix(p.text, "]") {
++		return fmt.Errorf("expected msgstr[%d]", expected)
++	}
++	p.text = p.text[1:]
++	p.skipSpace()
++	return nil
++}
++
++func (p *poParser) readID() (string, error) {
++	id, err := p.readString()
++	if err == nil && strings.IndexByte(id, '\x04') >= 0 {
++		return "", fmt.Errorf("unexpected context separator in %q", id)
++	}
++	return id, err
++}
++
++func (p *poParser) readString() (string, error) {
++	if !strings.HasPrefix(p.text, "\"") {
++		return "", fmt.Errorf("expected quoted string")
++	}
++	var value strings.Builder
++	for strings.HasPrefix(p.text, "\"") {
++		p.text = p.text[1:]
++		if err := p.readQuoted(&value); err != nil {
++			return "", err
++		}
++		p.skipSpace()
++	}
++	s := value.String()
++	if !utf8.ValidString(s) || strings.IndexByte(s, 0) >= 0 {
++		return "", fmt.Errorf("PO string must be UTF-8 without NUL bytes")
++	}
++	return s, nil
++}
++
++func (p *poParser) readQuoted(value *strings.Builder) error {
++	for {
++		i := strings.IndexAny(p.text, "\"\\\n\r")
++		if i < 0 || p.text[i] == '\n' || p.text[i] == '\r' {
++			return fmt.Errorf("unterminated quoted string")
++		}
++		value.WriteString(p.text[:i])
++		c := p.text[i]
++		p.text = p.text[i+1:]
++		if c == '"' {
++			return nil
++		}
++
++		switch {
++		case strings.HasPrefix(p.text, "\n"):
++			p.text = p.text[1:]
++			p.line++
++		case strings.HasPrefix(p.text, "\r\n"):
++			p.text = p.text[2:]
++			p.line++
++		default:
++			b, length, err := poEscape(p.text)
++			if err != nil {
++				return err
++			}
++			value.WriteByte(b)
++			p.text = p.text[length:]
++		}
++	}
++}
++
++var poEscapes = map[byte]byte{
++	'a': '\a', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r',
++	't': '\t', 'v': '\v', '\\': '\\', '"': '"',
++}
++
++func poEscape(text string) (byte, int, error) {
++	if text == "" {
++		return 0, 0, fmt.Errorf("incomplete escape sequence")
++	}
++	if b, ok := poEscapes[text[0]]; ok {
++		return b, 1, nil
++	}
++	i, base, end := 0, 8, min(3, len(text))
++	if text[0] == 'x' {
++		i, base, end = 1, 16, len(text)
++	}
++	start := i
++	for ; i < end; i++ {
++		c := text[i]
++		if base == 8 && (c < '0' || '7' < c) ||
++			base == 16 && !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
++			break
++		}
++	}
++	if i == start {
++		return 0, 0, fmt.Errorf("invalid escape sequence starting with \\%c", text[0])
++	}
++	n, err := strconv.ParseUint(text[start:i], base, 8)
++	if err != nil {
++		return 0, 0, fmt.Errorf("invalid byte escape: %w", err)
++	}
++	return byte(n), i, nil
++}
+diff --git a/i18n/localizer.go b/i18n/localizer.go
+index 6d0a3a4..311c503 100644
+--- a/i18n/localizer.go
++++ b/i18n/localizer.go
+@@ -2,9 +2,11 @@ package i18n
+ 
+ import (
+ 	"fmt"
++	"math"
+ 	texttemplate "text/template"
+ 
+ 	"github.com/nicksnyder/go-i18n/v2/i18n/template"
++	"github.com/nicksnyder/go-i18n/v2/internal"
+ 	"github.com/nicksnyder/go-i18n/v2/internal/plural"
+ 	"golang.org/x/text/language"
+ )
+@@ -62,6 +64,8 @@ type LocalizeConfig struct {
+ 	TemplateData interface{}
+ 
+ 	// PluralCount determines which plural form of the message is used.
++	// Gettext plural entries accept nonnegative integers or integer strings.
++	// A nil count selects slot zero for these entries.
+ 	PluralCount interface{}
+ 
+ 	// DefaultMessage is used if the message is not found in any message files.
+@@ -150,29 +154,49 @@ func (l *Localizer) LocalizeWithTag(lc *LocalizeConfig) (string, language.Tag, e
+ 		messageID = lc.DefaultMessage.ID
+ 	}
+ 
+-	var operands *plural.Operands
++	tag, selected, err := l.getMessageTemplate(messageID, lc.DefaultMessage, lc.PluralCount)
++	if err != nil {
++		if _, missing := err.(*MessageNotFoundErr); !missing {
++			return "", language.Und, err
++		}
++	}
++
+ 	templateData := lc.TemplateData
+-	if lc.PluralCount != nil {
+-		var err error
+-		operands, err = plural.NewOperands(lc.PluralCount)
+-		if err != nil {
+-			return "", language.Und, &invalidPluralCountErr{messageID: messageID, pluralCount: lc.PluralCount, err: err}
++	if lc.PluralCount != nil && templateData == nil {
++		templateData = map[string]interface{}{
++			"PluralCount": lc.PluralCount,
+ 		}
+-		if templateData == nil {
+-			templateData = map[string]interface{}{
+-				"PluralCount": lc.PluralCount,
+-			}
++	}
++
++	if selected.gettext != nil {
++		msg, execErr := selected.gettext.Execute(lc.getTemplateParser(), templateData)
++		if err == nil {
++			err = execErr
+ 		}
++		return msg, tag, err
+ 	}
+ 
+-	tag, template, err := l.getMessageTemplate(messageID, lc.DefaultMessage)
+-	if template == nil {
++	var operands *plural.Operands
++	if lc.PluralCount != nil {
++		var countErr error
++		operands, countErr = plural.NewOperands(lc.PluralCount)
++		if countErr != nil {
++			// A gettext lookup can fall back to a CLDR message with an unsigned count.
++			if n, integerErr := nonnegativeInteger(lc.PluralCount); integerErr == nil && n <= math.MaxInt64 {
++				operands, countErr = plural.NewOperands(int64(n))
++			}
++		}
++		if countErr != nil {
++			return "", language.Und, &invalidPluralCountErr{messageID: messageID, pluralCount: lc.PluralCount, err: countErr}
++		}
++	}
++	if selected.cldr == nil {
+ 		return "", language.Und, err
+ 	}
+ 
+ 	pluralForm := l.pluralForm(tag, operands)
+ 	templateParser := lc.getTemplateParser()
+-	msg, err2 := template.execute(pluralForm, templateData, templateParser)
++	msg, err2 := selected.cldr.execute(pluralForm, templateData, templateParser)
+ 	if err2 != nil {
+ 		if err == nil {
+ 			err = err2
+@@ -180,7 +204,7 @@ func (l *Localizer) LocalizeWithTag(lc *LocalizeConfig) (string, language.Tag, e
+ 
+ 		// Attempt to fallback to "Other" pluralization in case translations are incomplete.
+ 		if pluralForm != plural.Other {
+-			msg2, err3 := template.execute(plural.Other, templateData, templateParser)
++			msg2, err3 := selected.cldr.execute(plural.Other, templateData, templateParser)
+ 			if err3 == nil {
+ 				msg = msg2
+ 			}
+@@ -189,43 +213,72 @@ func (l *Localizer) LocalizeWithTag(lc *LocalizeConfig) (string, language.Tag, e
+ 	return msg, tag, err
+ }
+ 
+-func (l *Localizer) getMessageTemplate(id string, defaultMessage *Message) (language.Tag, *MessageTemplate, error) {
++type selectedMessage struct {
++	cldr    *MessageTemplate
++	gettext *internal.Template
++}
++
++func (m bundleMessage) selectTemplate(id string, count interface{}) (selectedMessage, error) {
++	if m.gettext == nil {
++		return selectedMessage{cldr: m.cldr}, nil
++	}
++	index := uint64(0)
++	if m.gettext.rule != nil && count != nil {
++		n, err := nonnegativeInteger(count)
++		if err != nil {
++			return selectedMessage{}, &invalidPluralCountErr{messageID: id, pluralCount: count, err: err}
++		}
++		index, err = m.gettext.rule.index(n)
++		if err != nil {
++			return selectedMessage{}, fmt.Errorf("message %q: %w", id, err)
++		}
++	}
++	if index >= uint64(len(m.gettext.slots)) {
++		return selectedMessage{}, nil
++	}
++	return selectedMessage{gettext: m.gettext.slots[index]}, nil
++}
++
++func (l *Localizer) getMessageTemplate(id string, defaultMessage *Message, count interface{}) (language.Tag, selectedMessage, error) {
+ 	_, i, _ := l.bundle.matcher.Match(l.tags...)
+ 	tag := l.bundle.tags[i]
+-	mt := l.bundle.getMessageTemplate(tag, id)
+-	if mt != nil {
+-		return tag, mt, nil
++	mt, err := l.bundle.messageTemplates[tag][id].selectTemplate(id, count)
++	if err != nil || mt.cldr != nil || mt.gettext != nil {
++		return tag, mt, err
+ 	}
+ 
+-	if tag == l.bundle.defaultLanguage {
+-		if defaultMessage == nil {
+-			return language.Und, nil, &MessageNotFoundErr{Tag: tag, MessageID: id}
++	notFound := &MessageNotFoundErr{Tag: tag, MessageID: id}
++	defaultTag := l.bundle.defaultLanguage
++	if tag != defaultTag {
++		// Fallback to default language in bundle.
++		mt, err := l.bundle.messageTemplates[defaultTag][id].selectTemplate(id, count)
++		if err != nil {
++			return language.Und, selectedMessage{}, err
+ 		}
+-		mt := NewMessageTemplate(defaultMessage)
+-		if mt == nil {
+-			return language.Und, nil, &MessageNotFoundErr{Tag: tag, MessageID: id}
++		if mt.cldr != nil || mt.gettext != nil {
++			return defaultTag, mt, notFound
+ 		}
+-		return tag, mt, nil
+-	}
+-
+-	// Fallback to default language in bundle.
+-	mt = l.bundle.getMessageTemplate(l.bundle.defaultLanguage, id)
+-	if mt != nil {
+-		return l.bundle.defaultLanguage, mt, &MessageNotFoundErr{Tag: tag, MessageID: id}
+ 	}
+ 
+ 	// Fallback to default message.
+-	if defaultMessage == nil {
+-		return language.Und, nil, &MessageNotFoundErr{Tag: tag, MessageID: id}
++	if defaultMessage != nil {
++		if mt := NewMessageTemplate(defaultMessage); mt != nil {
++			if tag == defaultTag {
++				return defaultTag, selectedMessage{cldr: mt}, nil
++			}
++			return defaultTag, selectedMessage{cldr: mt}, notFound
++		}
+ 	}
+-	return l.bundle.defaultLanguage, NewMessageTemplate(defaultMessage), &MessageNotFoundErr{Tag: tag, MessageID: id}
++	return language.Und, selectedMessage{}, notFound
+ }
+ 
+ func (l *Localizer) pluralForm(tag language.Tag, operands *plural.Operands) plural.Form {
+-	if operands == nil {
+-		return plural.Other
++	if operands != nil {
++		if rule := l.bundle.pluralRules.Rule(tag); rule != nil {
++			return rule.PluralFormFunc(operands)
++		}
+ 	}
+-	return l.bundle.pluralRules.Rule(tag).PluralFormFunc(operands)
++	return plural.Other
+ }
+ 
+ // MustLocalize is similar to Localize, except it panics if an error happens.
+diff --git a/i18n/parse.go b/i18n/parse.go
+index fc7f707..a373fa1 100644
+--- a/i18n/parse.go
++++ b/i18n/parse.go
+@@ -11,9 +11,11 @@ import (
+ 
+ // MessageFile represents a parsed message file.
+ type MessageFile struct {
+-	Path     string
+-	Tag      language.Tag
+-	Format   string
++	Path   string
++	Tag    language.Tag
++	Format string
++
++	// For gettext files loaded by a Bundle, Other contains the singular translation or plural slot zero.
+ 	Messages []*Message
+ }
+ 

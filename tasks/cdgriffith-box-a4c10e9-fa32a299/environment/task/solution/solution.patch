@@ -1,0 +1,865 @@
+diff --git a/CHANGES.rst b/CHANGES.rst
+index c4a347d..65de8b3 100644
+--- a/CHANGES.rst
++++ b/CHANGES.rst
+@@ -1,6 +1,11 @@
+ Changelog
+ =========
+ 
++Unreleased
++----------
++
++* Add ``box_preserve_refs`` for aliases and cycles in mutable Box and BoxList objects and YAML round trips.
++
+ Version 7.4.1
+ -------------
+ 
+diff --git a/README.rst b/README.rst
+index 9fc9f31..08731b1 100644
+--- a/README.rst
++++ b/README.rst
+@@ -125,6 +125,29 @@ allowing for recursive dot notation access.
+ `Box` also includes helper functions to transform it back into a `dict`,
+ as well as into `JSON`, `YAML`, `TOML`, or `msgpack` strings or files.
+ 
++Shared references
++-----------------
++
++Use ``box_preserve_refs=True`` on a mutable ``Box`` or ``BoxList`` to preserve
++aliases and cycles among the dictionaries and lists it converts. Each
++construction or mutation builds fresh containers using the settings inherited
++from the first path that reaches each input container.
++
++.. code:: python
++
++      from box import Box
++
++      config = Box.from_yaml("primary: &primary {count: 1}\nreplicas: [*primary]", box_preserve_refs=True)
++      config.replicas[0].count = 2
++      assert config.primary.count == 2
++      assert config.primary is config.replicas[0]
++
++``to_dict()``, ``to_list()``, ``copy.deepcopy()``, and pickle preserve these
++references in a separate graph. YAML output uses anchors and aliases. Pass
++``box_preserve_refs=True`` again when loading the YAML with ``from_yaml()``,
++``box_from_file()``, or ``box_from_string()``. In this mode, the default ruamel
++loader uses ``ruamel_typ="safe"`` to handle recursive aliases.
++
+ 
+ Thanks
+ ======
+diff --git a/box/_references.py b/box/_references.py
+new file mode 100644
+index 0000000..02caf56
+--- /dev/null
++++ b/box/_references.py
+@@ -0,0 +1,114 @@
++"""Identity tracking for converting and copying Box containers."""
++
++from __future__ import annotations
++
++import copy
++from contextlib import contextmanager
++from contextvars import ContextVar
++
++
++class _ReferenceMemo:
++    def __init__(self):
++        self._converted = {}
++        self.merging = set()
++
++    def remember(self, source, result):
++        # Keeping the source alive prevents id reuse for lazily supplied values.
++        self._converted[id(source)] = (source, result)
++
++    def convert(self, source, constructor, options):
++        entry = self._converted.get(id(source))
++        if entry is not None:
++            return entry[1]
++        with _using_reference_memo(source, self):
++            result = constructor(source, **options)
++        self.remember(source, result)
++        return result
++
++    def convert_value(self, source, box_class, list_class, options):
++        entry = self._converted.get(id(source))
++        if entry is not None:
++            return entry[1]
++        intact_types = options.get("box_intact_types")
++        if intact_types and isinstance(source, tuple(intact_types)):
++            return source
++        if isinstance(source, dict):
++            return self.convert(source, box_class, options)
++        if isinstance(source, list):
++            return self.convert(source, list_class, options)
++        if options.get("modify_tuples_box") and isinstance(source, tuple):
++            result = tuple(self.convert_value(item, box_class, list_class, options) for item in source)
++            # Recursing through a mutable child may already have built this tuple.
++            return self._converted.setdefault(id(source), (source, result))[1]
++        return source
++
++
++_active_reference_memo: ContextVar[tuple[object, _ReferenceMemo] | None] = ContextVar(
++    "_active_reference_memo", default=None
++)
++
++
++def _reference_memo(target, enabled):
++    active = _active_reference_memo.get()
++    if active is not None and active[0] is target:
++        return active[1]
++    return _ReferenceMemo() if enabled else None
++
++
++@contextmanager
++def _using_reference_memo(target, memo):
++    # Share a memo with a specific constructor or mutator without changing subclass signatures.
++    if memo is None:
++        yield
++        return
++    token = _active_reference_memo.set((target, memo))
++    try:
++        yield
++    finally:
++        _active_reference_memo.reset(token)
++
++
++def _to_plain(value, memo):
++    identity = id(value)
++    if identity in memo:
++        return memo[identity]
++    if isinstance(value, dict):
++        result = {}
++        memo[identity] = result
++        for key, item in value.items():
++            result[key] = _to_plain(item, memo)
++        return result
++    if isinstance(value, list):
++        result = []
++        memo[identity] = result
++        result.extend(_to_plain(item, memo) for item in value)
++        return result
++    if type(value) is tuple:
++        result = tuple(_to_plain(item, memo) for item in value)
++        return memo.setdefault(identity, result)
++    return value
++
++
++def _restore_references(target, state):
++    contents, attributes = state
++    target.__dict__.update(attributes)
++    if isinstance(target, dict):
++        dict.update(target, contents)
++    else:
++        list.extend(target, contents)
++
++
++def _reduce_references(source, base):
++    # Pickle must memoize the empty shell before loading either items or settings.
++    state = (base.copy(source), source.__dict__)
++    return base.__new__, (type(source),), state, None, None, _restore_references
++
++
++def _deepcopy_references(source, base, memo):
++    if memo is None:
++        memo = {}
++    target = base.__new__(type(source))
++    memo[id(source)] = target
++    state = copy.deepcopy((base.copy(source), source.__dict__), memo)
++    _restore_references(target, state)
++    return target
+diff --git a/box/box.py b/box/box.py
+index 8252643..e1acd17 100644
+--- a/box/box.py
++++ b/box/box.py
+@@ -18,6 +18,13 @@ from typing import Any, Literal
+ 
+ 
+ import box
++from box._references import (
++    _deepcopy_references,
++    _reduce_references,
++    _reference_memo,
++    _to_plain,
++    _using_reference_memo,
++)
+ from box.converters import (
+     BOX_PARAMETERS,
+     _from_json,
+@@ -175,6 +182,7 @@ class Box(dict):
+     :param box_dots_exclude: optional regular expression for dotted keys to exclude
+     :param box_class: change what type of class sub-boxes will be created as
+     :param box_namespace: the namespace this (possibly nested) Box lives within
++    :param box_preserve_refs: Preserve shared dict and list references within each operation on a mutable Box
+     """
+ 
+     _box_config: dict[str, Any]
+@@ -209,6 +217,7 @@ class Box(dict):
+         box_dots_exclude: str | None = None,
+         box_class: dict | type[Box] | None = None,
+         box_namespace: tuple[str, ...] | Literal[False] = (),
++        box_preserve_refs: bool = False,
+         **kwargs: Any,
+     ):
+         """
+@@ -237,6 +246,8 @@ class Box(dict):
+                 "box_namespace": box_namespace,
+             }
+         )
++        if box_preserve_refs:
++            obj._box_config["box_preserve_refs"] = True
+         return obj
+ 
+     def __init__(
+@@ -258,6 +269,7 @@ class Box(dict):
+         box_dots_exclude: str | None = None,
+         box_class: dict | type[Box] | None = None,
+         box_namespace: tuple[str, ...] | Literal[False] = (),
++        box_preserve_refs: bool = False,
+         **kwargs: Any,
+     ):
+         super().__init__()
+@@ -284,12 +296,26 @@ class Box(dict):
+         )
+         if not self._box_config["conversion_box"] and self._box_config["box_duplicates"] != "ignore":
+             raise BoxError("box_duplicates are only for conversion_boxes")
++        if frozen_box and box_preserve_refs:
++            raise BoxError("box_preserve_refs requires a mutable Box")
++        if box_preserve_refs:
++            self._box_config["box_preserve_refs"] = True
++
++        source = args[0] if len(args) == 1 else None
++        memo = _reference_memo(source, box_preserve_refs)
++        if memo is not None and isinstance(source, (Mapping, list)):
++            memo.remember(source, self)
++        with _using_reference_memo(self, memo):
++            self.__load(args, kwargs, memo is not None)
++        self._box_config["__created"] = True
++
++    def __load(self, args, kwargs, preserve_refs):
+         if len(args) == 1:
+             if isinstance(args[0], str):
+                 raise BoxValueError("Cannot extrapolate Box from string")
+             if isinstance(args[0], Mapping):
+                 for k, v in args[0].items():
+-                    if v is args[0]:
++                    if not preserve_refs and v is args[0]:
+                         v = self
+                     if v is None and self._box_config["default_box"] and self._box_config["default_box_none_transform"]:
+                         continue
+@@ -303,12 +329,10 @@ class Box(dict):
+             raise BoxTypeError(f"Box expected at most 1 argument, got {len(args)}")
+ 
+         for k, v in kwargs.items():
+-            if args and isinstance(args[0], Mapping) and v is args[0]:
++            if not preserve_refs and args and isinstance(args[0], Mapping) and v is args[0]:
+                 v = self
+             self.__setitem__(k, v)
+ 
+-        self._box_config["__created"] = True
+-
+     def __add__(self, other: Mapping[Any, Any]):
+         if not isinstance(other, dict):
+             raise BoxTypeError("Box can only merge two boxes or a box and a dictionary.")
+@@ -471,12 +495,16 @@ class Box(dict):
+     def copy(self) -> Box:
+         config = self.__box_config()
+         config.pop("box_namespace")  # Detach namespace; it will be reassigned if we nest again
++        if config.get("box_preserve_refs"):
++            return Box(self, **config)
+         return Box(super().copy(), **config)
+ 
+     def __copy__(self) -> Box:
+         return self.copy()
+ 
+     def __deepcopy__(self, memodict=None) -> Box:
++        if self._box_config.get("box_preserve_refs"):
++            return _deepcopy_references(self, dict, memodict)
+         frozen = self._box_config["frozen_box"]
+         config = self.__box_config()
+         config["frozen_box"] = False
+@@ -488,6 +516,11 @@ class Box(dict):
+         out._box_config["frozen_box"] = frozen
+         return out
+ 
++    def __reduce_ex__(self, protocol):
++        if self._box_config.get("box_preserve_refs"):
++            return _reduce_references(self, dict)
++        return super().__reduce_ex__(protocol)
++
+     def __setstate__(self, state):
+         self._box_config = state["_box_config"]
+         self.__dict__.update(state)
+@@ -560,29 +593,38 @@ class Box(dict):
+             out["box_namespace"] = (*out["box_namespace"], extra_namespace)
+         return out
+ 
+-    def __recast(self, item, value):
++    def __recast(self, item, value, memo):
+         if self._box_config["box_recast"] and item in self._box_config["box_recast"]:
+             recast = self._box_config["box_recast"][item]
+             try:
+                 if isinstance(recast, type) and issubclass(recast, (Box, box.BoxList)):
+-                    return recast(value, **self.__box_config())
+-                else:
+-                    return recast(value)
++                    if memo is not None and isinstance(value, (dict, list)):
++                        namespace = item
++                        if self._box_config["camel_killer_box"] and isinstance(item, str) and item not in self.keys():
++                            namespace = _camel_killer(item)
++                        return memo.convert(value, recast, self.__box_config(extra_namespace=namespace)), True
++                    return recast(value, **self.__box_config()), False
++                return recast(value), False
+             except ValueError as err:
+                 raise BoxValueError(f"Cannot convert {value} to {recast}") from _exception_cause(err)
+-        return value
++        return value, False
+ 
+-    def __convert_and_store(self, item, value):
++    def __convert_and_store(self, item, value, memo=None, *, converted=False):
+         if self._box_config["conversion_box"]:
+             safe_key = self._safe_attr(item)
+             self._box_config["__safe_keys"][safe_key] = item
+-        if isinstance(value, (int, float, str, bytes, bytearray, bool, complex, set, frozenset)):
++        if converted or isinstance(value, (int, float, str, bytes, bytearray, bool, complex, set, frozenset)):
+             return super().__setitem__(item, value)
+         # If the value has already been converted or should not be converted, return it as-is
+-        if self._box_config["box_intact_types"] and isinstance(value, self._box_config["box_intact_types"]):
++        if memo is not None:
++            list_class = type(value) if isinstance(value, box.BoxList) else box.BoxList
++            value = memo.convert_value(
++                value, self._box_config["box_class"], list_class, self.__box_config(extra_namespace=item)
++            )
++        elif self._box_config["box_intact_types"] and isinstance(value, self._box_config["box_intact_types"]):
+             return super().__setitem__(item, value)
+         # This is the magic sauce that makes sub dictionaries into new box objects
+-        if isinstance(value, dict):
++        elif isinstance(value, dict):
+             # We always re-create even if it was already a Box object to pass down configurations correctly
+             value = self._box_config["box_class"](value, **self.__box_config(extra_namespace=item))
+         elif isinstance(value, list) and not isinstance(value, box.BoxList):
+@@ -621,8 +663,13 @@ class Box(dict):
+                         return self.__get_default(item)
+                     raise BoxKeyError(str(item)) from _exception_cause(err)
+                 if first_item in self.keys():
+-                    if hasattr(self[first_item], "__getitem__"):
+-                        return self[first_item][children]
++                    child = self[first_item]
++                    if _ignore_default and self._box_config.get("box_preserve_refs") and isinstance(
++                        child, (Box, box.BoxList)
++                    ):
++                        return child.__getitem__(children, _ignore_default=True)
++                    if hasattr(child, "__getitem__"):
++                        return child[children]
+             if self._box_config["camel_killer_box"] and isinstance(item, str):
+                 converted = _camel_killer(item)
+                 if converted in self.keys():
+@@ -663,11 +710,14 @@ class Box(dict):
+     def __setitem__(self, key, value):
+         if key != "_box_config" and self._box_config["frozen_box"] and self._box_config["__created"]:
+             raise BoxError("Box is frozen")
++        memo = _reference_memo(self, self._box_config.get("box_preserve_refs"))
+         if self.__process_dotted_key(key):
+             first_item, children = _parse_box_dots(self, key, setting=True)
+             if first_item in self.keys():
+-                if hasattr(self[first_item], "__setitem__"):
+-                    return self[first_item].__setitem__(children, value)
++                child = self[first_item]
++                if hasattr(child, "__setitem__"):
++                    with _using_reference_memo(child, memo):
++                        return child.__setitem__(children, value)
+             elif self._box_config["default_box"]:
+                 if children[0] == "[":
+                     super().__setitem__(first_item, box.BoxList(**self.__box_config(extra_namespace=first_item)))
+@@ -675,16 +725,18 @@ class Box(dict):
+                     super().__setitem__(
+                         first_item, self._box_config["box_class"](**self.__box_config(extra_namespace=first_item))
+                     )
+-                return self[first_item].__setitem__(children, value)
++                child = self[first_item]
++                with _using_reference_memo(child, memo):
++                    return child.__setitem__(children, value)
+             else:
+                 raise BoxKeyError(f"'{self.__class__}' object has no attribute {first_item}")
+-        value = self.__recast(key, value)
++        value, converted = self.__recast(key, value, memo)
+         if key not in self.keys() and self._box_config["camel_killer_box"]:
+             if self._box_config["camel_killer_box"] and isinstance(key, str):
+                 key = _camel_killer(key)
+         if self._box_config["conversion_box"] and self._box_config["box_duplicates"] != "ignore":
+             self._conversion_checks(key)
+-        self.__convert_and_store(key, value)
++        self.__convert_and_store(key, value, memo, converted=converted)
+ 
+     def __setattr__(self, key, value):
+         if key == "_box_config":
+@@ -807,6 +859,8 @@ class Box(dict):
+ 
+         :return: python dictionary of this Box
+         """
++        if self._box_config.get("box_preserve_refs"):
++            return _to_plain(self, {})
+         out_dict = dict(self)
+         for k, v in out_dict.items():
+             if v is self:
+@@ -822,22 +876,34 @@ class Box(dict):
+             raise BoxError("Box is frozen")
+         if (len(args) + int(bool(kwargs))) > 1:
+             raise BoxTypeError(f"update expected at most 1 argument, got {len(args) + int(bool(kwargs))}")
++        memo = _reference_memo(self, self._box_config.get("box_preserve_refs"))
+         single_arg = next(iter(args), None)
+         if single_arg:
+             if hasattr(single_arg, "keys"):
+                 for k in single_arg:
+-                    self.__convert_and_store(k, single_arg[k])
++                    self.__convert_and_store(k, single_arg[k], memo)
+             else:
+                 for k, v in single_arg:
+-                    self.__convert_and_store(k, v)
++                    self.__convert_and_store(k, v, memo)
+         for k in kwargs:
+-            self.__convert_and_store(k, kwargs[k])
++            self.__convert_and_store(k, kwargs[k], memo)
+ 
+     def merge_update(self, *args, **kwargs):
+         merge_type = None
+         if "box_merge_lists" in kwargs:
+             merge_type = kwargs.pop("box_merge_lists")
+         force_unfrozen = kwargs.pop("_force_unfrozen", False)
++        if (len(args) + int(bool(kwargs))) > 1:
++            raise BoxTypeError(f"merge_update expected at most 1 argument, got {len(args) + int(bool(kwargs))}")
++        single_arg = next(iter(args), None)
++
++        memo = _reference_memo(self, self._box_config.get("box_preserve_refs"))
++        merge_pair = None
++        if memo is not None and isinstance(single_arg, dict):
++            merge_pair = (id(self), id(single_arg))
++            if merge_pair in memo.merging:
++                return
++            memo.merging.add(merge_pair)
+ 
+         was_frozen = self._box_config["frozen_box"]
+         if force_unfrozen:
+@@ -850,43 +916,59 @@ class Box(dict):
+                     v, self._box_config["box_intact_types"]
+                 )
+                 if isinstance(v, dict) and not intact_type:
+-                    # Box objects must be created in case they are already
+-                    # in the `converted` box_config set
+-                    v = self._box_config["box_class"](v, **self.__box_config(extra_namespace=k))
++                    if memo is None:
++                        v = self._box_config["box_class"](v, **self.__box_config(extra_namespace=k))
+                     if k in self and isinstance(self[k], dict):
+-                        self[k].merge_update(v, box_merge_lists=merge_type, _force_unfrozen=force_unfrozen)
+-                        return
++                        target = self[k]
++                        if memo is None or hasattr(target, "merge_update"):
++                            with _using_reference_memo(target, memo):
++                                target.merge_update(v, box_merge_lists=merge_type, _force_unfrozen=force_unfrozen)
++                            return
+                 if isinstance(v, list) and not intact_type:
+-                    v = box.BoxList(v, **self.__box_config(extra_namespace=k))
+-                    if merge_type == "extend" and k in self and isinstance(self[k], list):
+-                        self[k].extend(v)
+-                        return
+-                    if merge_type == "unique" and k in self and isinstance(self[k], list):
+-                        for item in v:
+-                            if item not in self[k]:
+-                                self[k].append(item)
++                    if memo is None:
++                        v = box.BoxList(v, **self.__box_config(extra_namespace=k))
++                    if merge_type in ("extend", "unique") and k in self and isinstance(self[k], list):
++                        target = self[k]
++                        if memo is not None and not isinstance(target, box.BoxList):
++                            v = memo.convert(v, box.BoxList, self.__box_config(extra_namespace=k))
++                        with _using_reference_memo(target, memo):
++                            if merge_type == "extend":
++                                target.extend(v)
++                            else:
++                                for item in v:
++                                    candidate = target._convert(item) if memo is not None and isinstance(
++                                        target, box.BoxList
++                                    ) else item
++                                    if candidate not in target:
++                                        target.append(item)
+                         return
+                 self.__setitem__(k, v)
+ 
+-            if (len(args) + int(bool(kwargs))) > 1:
+-                raise BoxTypeError(f"merge_update expected at most 1 argument, got {len(args) + int(bool(kwargs))}")
+-            single_arg = next(iter(args), None)
+-            if single_arg:
+-                if hasattr(single_arg, "keys"):
+-                    for k in single_arg:
+-                        convert_and_set(k, single_arg[k])
+-                else:
+-                    for k, v in single_arg:
+-                        convert_and_set(k, v)
++            with _using_reference_memo(self, memo):
++                if single_arg:
++                    if hasattr(single_arg, "keys"):
++                        for k in single_arg:
++                            convert_and_set(k, single_arg[k])
++                    else:
++                        for k, v in single_arg:
++                            convert_and_set(k, v)
+ 
+-            for key in kwargs:
+-                convert_and_set(key, kwargs[key])
++                for key in kwargs:
++                    convert_and_set(key, kwargs[key])
+ 
+         finally:
++            if merge_pair is not None:
++                memo.merging.remove(merge_pair)
+             if force_unfrozen:
+                 self._box_config["frozen_box"] = was_frozen
+ 
+     def setdefault(self, item, default=None):
++        if self._box_config.get("box_preserve_refs"):
++            try:
++                return self.__getitem__(item, _ignore_default=True)
++            except (KeyError, IndexError):
++                self[item] = default
++                return self[item]
+         if item in self:
+             return self[item]
+ 
+@@ -1069,8 +1151,11 @@ class Box(dict):
+                 if arg in BOX_PARAMETERS:
+                     box_args[arg] = kwargs.pop(arg)
+ 
++            if box_args.get("box_preserve_refs"):
++                # ruamel's round-trip loader can replace recursive aliases with None.
++                kwargs.setdefault("ruamel_typ", "safe")
+             data = _from_yaml(yaml_string=yaml_string, filename=filename, encoding=encoding, errors=errors, **kwargs)
+-            if not data:
++            if data is None or (not box_args.get("box_preserve_refs") and not data):
+                 return cls(**box_args)
+             if not isinstance(data, dict):
+                 raise BoxError(f"yaml data not returned as a dictionary but rather a {type(data).__name__}")
+diff --git a/box/box.pyi b/box/box.pyi
+index 05f0906..d04ed94 100644
+--- a/box/box.pyi
++++ b/box/box.pyi
+@@ -23,6 +23,7 @@ class Box(dict):
+         box_dots_exclude: str | None = ...,
+         box_class: dict | type[Box] | None = ...,
+         box_namespace: tuple[str, ...] | Literal[False] = ...,
++        box_preserve_refs: bool = ...,
+         **kwargs: Any,
+     ): ...
+     def __init__(
+@@ -44,6 +45,7 @@ class Box(dict):
+         box_dots_exclude: str | None = ...,
+         box_class: dict | type[Box] | None = ...,
+         box_namespace: tuple[str, ...] | Literal[False] = ...,
++        box_preserve_refs: bool = ...,
+         **kwargs: Any,
+     ) -> None: ...
+     def __add__(self, other: Mapping[Any, Any]): ...
+diff --git a/box/box_list.py b/box/box_list.py
+index 72609ff..6891037 100644
+--- a/box/box_list.py
++++ b/box/box_list.py
+@@ -11,6 +11,13 @@ from os import PathLike
+ from typing import Any
+ 
+ import box
++from box._references import (
++    _deepcopy_references,
++    _reduce_references,
++    _reference_memo,
++    _to_plain,
++    _using_reference_memo,
++)
+ from box.converters import (
+     BOX_PARAMETERS,
+     _from_csv,
+@@ -39,6 +46,8 @@ class BoxList(list):
+     """
+     Drop in replacement of list, that converts added objects to Box or BoxList
+     objects as necessary.
++
++    :param box_preserve_refs: Preserve shared dict and list references within each operation on a mutable BoxList
+     """
+ 
+     def __new__(cls, *args, **kwargs):
+@@ -49,14 +58,31 @@ class BoxList(list):
+         obj.box_org_ref = None
+         return obj
+ 
+-    def __init__(self, iterable: Iterable | None = None, box_class: type[box.Box] = box.Box, **box_options):
++    def __init__(
++        self,
++        iterable: Iterable | None = None,
++        box_class: type[box.Box] = box.Box,
++        *,
++        box_preserve_refs: bool = False,
++        **box_options,
++    ):
++        if box_options.get("frozen_box") and box_preserve_refs:
++            raise BoxError("box_preserve_refs requires a mutable BoxList")
+         self.box_options = box_options
+         self.box_options["box_class"] = box_class
++        if box_preserve_refs:
++            self.box_options["box_preserve_refs"] = True
++        memo = _reference_memo(iterable, box_preserve_refs)
++        if memo is not None and isinstance(iterable, (dict, list)):
++            memo.remember(iterable, self)
+         self.box_org_ref = iterable
+-        if iterable:
+-            for x in iterable:
+-                self.append(x)
+-        self.box_org_ref = None
++        try:
++            with _using_reference_memo(self, memo):
++                if iterable:
++                    for x in iterable:
++                        self.append(x)
++        finally:
++            self.box_org_ref = None
+         if box_options.get("frozen_box"):
+ 
+             def frozen(*args, **kwargs):
+@@ -65,13 +91,16 @@ class BoxList(list):
+             for method in ["append", "extend", "insert", "pop", "remove", "reverse", "sort"]:
+                 self.__setattr__(method, frozen)
+ 
+-    def __getitem__(self, item):
++    def __getitem__(self, item, _ignore_default=False):
+         if self.box_options.get("box_dots") and isinstance(item, str) and item.startswith("["):
+             list_pos = _list_pos_re.search(item)
+             value = super().__getitem__(int(list_pos.groups()[0]))
+             if len(list_pos.group()) == len(item):
+                 return value
+-            return value.__getitem__(item[len(list_pos.group()) :].lstrip("."))
++            children = item[len(list_pos.group()) :].lstrip(".")
++            if _ignore_default and isinstance(value, (box.Box, BoxList)):
++                return value.__getitem__(children, _ignore_default=True)
++            return value.__getitem__(children)
+         if isinstance(item, tuple):
+             result = self
+             for idx in item:
+@@ -97,20 +126,28 @@ class BoxList(list):
+     def __setitem__(self, key, value):
+         if self.box_options.get("frozen_box"):
+             raise BoxError("BoxList is frozen")
++        memo = _reference_memo(self, self.box_options.get("box_preserve_refs"))
+         if self.box_options.get("box_dots") and isinstance(key, str) and key.startswith("["):
+             list_pos = _list_pos_re.search(key)
+             pos = int(list_pos.groups()[0])
+             if pos >= len(self) and self.box_options.get("default_box"):
+                 self.extend([None] * (pos - len(self) + 1))
+-            if len(list_pos.group()) == len(key):
+-                return super().__setitem__(pos, value)
+-            children = key[len(list_pos.group()) :].lstrip(".")
+-            if self.box_options.get("default_box"):
+-                if children[0] == "[":
+-                    super().__setitem__(pos, box.BoxList(**self.box_options))
+-                else:
+-                    super().__setitem__(pos, self.box_options.get("box_class")(**self.box_options))
+-            return super().__getitem__(pos).__setitem__(children, value)
++            if len(list_pos.group()) != len(key):
++                children = key[len(list_pos.group()) :].lstrip(".")
++                if self.box_options.get("default_box") and (
++                    memo is None or not hasattr(super().__getitem__(pos), "__setitem__")
++                ):
++                    if children[0] == "[":
++                        super().__setitem__(pos, box.BoxList(**self.box_options))
++                    else:
++                        super().__setitem__(pos, self.box_options.get("box_class")(**self.box_options))
++                child = super().__getitem__(pos)
++                with _using_reference_memo(child, memo):
++                    return child.__setitem__(children, value)
++            key = pos
++        if memo is not None:
++            with _using_reference_memo(self, memo):
++                value = [self._convert(item) for item in value] if isinstance(key, slice) else self._convert(value)
+         super().__setitem__(key, value)
+ 
+     def _is_intact_type(self, obj):
+@@ -119,6 +156,11 @@ class BoxList(list):
+         return False
+ 
+     def _convert(self, p_object):
++        memo = _reference_memo(self, self.box_options.get("box_preserve_refs"))
++        if memo is not None:
++            if p_object is self:
++                return self
++            return memo.convert_value(p_object, self.box_options["box_class"], type(self), self.box_options)
+         if isinstance(p_object, dict) and not self._is_intact_type(p_object):
+             p_object = self.box_options["box_class"](p_object, **self.box_options)
+         elif isinstance(p_object, box.Box):
+@@ -137,8 +179,18 @@ class BoxList(list):
+         super().append(self._convert(p_object))
+ 
+     def extend(self, iterable):
+-        for item in iterable:
+-            self.append(item)
++        memo = _reference_memo(self, self.box_options.get("box_preserve_refs"))
++        if memo is not None and iterable is self:
++            iterable = list(self)
++        with _using_reference_memo(self, memo):
++            for item in iterable:
++                self.append(item)
++
++    def __iadd__(self, iterable):
++        if self.box_options.get("box_preserve_refs"):
++            self.extend(iterable)
++            return self
++        return super().__iadd__(iterable)
+ 
+     def insert(self, index, p_object):
+         super().insert(index, self._convert(p_object))
+@@ -166,9 +218,13 @@ class BoxList(list):
+         return str(self.to_list())
+ 
+     def __copy__(self):
++        if self.box_options.get("box_preserve_refs"):
++            return self.__class__(self, **self.box_options)
+         return self.__class__((x for x in self), **self.box_options)
+ 
+     def __deepcopy__(self, memo=None):
++        if self.box_options.get("box_preserve_refs"):
++            return _deepcopy_references(self, list, memo)
+         out = self.__class__()
+         memo = memo or {}
+         memo[id(self)] = out
+@@ -176,6 +232,11 @@ class BoxList(list):
+             out.append(copy.deepcopy(k, memo=memo))
+         return out
+ 
++    def __reduce_ex__(self, protocol):
++        if self.box_options.get("box_preserve_refs"):
++            return _reduce_references(self, list)
++        return super().__reduce_ex__(protocol)
++
+     def __hash__(self) -> int:  # type: ignore[override]
+         if self.box_options.get("frozen_box"):
+             hashing = 98765
+@@ -184,6 +245,8 @@ class BoxList(list):
+         raise BoxTypeError("unhashable type: 'BoxList'")
+ 
+     def to_list(self) -> list:
++        if self.box_options.get("box_preserve_refs"):
++            return _to_plain(self, {})
+         new_list: list[Any] = []
+         for x in self:
+             if x is self:
+@@ -312,8 +375,11 @@ class BoxList(list):
+                 if arg in BOX_PARAMETERS:
+                     box_args[arg] = kwargs.pop(arg)
+ 
++            if box_args.get("box_preserve_refs"):
++                # ruamel's round-trip loader can replace recursive aliases with None.
++                kwargs.setdefault("ruamel_typ", "safe")
+             data = _from_yaml(yaml_string=yaml_string, filename=filename, encoding=encoding, errors=errors, **kwargs)
+-            if not data:
++            if data is None or (not box_args.get("box_preserve_refs") and not data):
+                 return cls(**box_args)
+             if not isinstance(data, list):
+                 raise BoxError(f"yaml data not returned as a list but rather a {type(data).__name__}")
+diff --git a/box/box_list.pyi b/box/box_list.pyi
+index a9e769e..70ba4c5 100644
+--- a/box/box_list.pyi
++++ b/box/box_list.pyi
+@@ -14,8 +14,15 @@ class BoxList(list):
+     def __new__(cls, *args: Any, **kwargs: Any): ...
+     box_options: Any
+     box_org_ref: Any
+-    def __init__(self, iterable: Iterable = ..., box_class: type[box.Box] = ..., **box_options: Any) -> None: ...
+-    def __getitem__(self, item: Any): ...
++    def __init__(
++        self,
++        iterable: Iterable | None = ...,
++        box_class: type[box.Box] = ...,
++        *,
++        box_preserve_refs: bool = ...,
++        **box_options: Any,
++    ) -> None: ...
++    def __getitem__(self, item: Any, _ignore_default: bool = ...): ...
+     def __delitem__(self, key: Any): ...
+     def __setitem__(self, key: Any, value: Any): ...
+     def append(self, p_object: Any) -> None: ...
+diff --git a/box/converters.py b/box/converters.py
+index bb91ba6..aee003d 100644
+--- a/box/converters.py
++++ b/box/converters.py
+@@ -134,6 +134,7 @@ BOX_PARAMETERS = (
+     "box_recast",
+     "box_class",
+     "box_namespace",
++    "box_preserve_refs",
+ )
+ 
+ 
+diff --git a/box/from_file.py b/box/from_file.py
+index 3fb7a6e..1682322 100644
+--- a/box/from_file.py
++++ b/box/from_file.py
+@@ -134,44 +134,45 @@ def box_from_file(
+     raise BoxError(f'"{file_type}" is an unknown type. Please use either csv, toon, toml, msgpack, yaml or json')
+ 
+ 
+-def box_from_string(content: str, string_type: str = "json") -> Box | BoxList:
++def box_from_string(content: str, string_type: str = "json", **kwargs) -> Box | BoxList:
+     """
+     Parse the provided string into a Box or BoxList object as appropriate.
+ 
+     :param content: String to parse
+     :param string_type: manually specify file type: json, toml or yaml
++    :param kwargs: Options for the Box, BoxList, or parser
+     :return: Box or BoxList
+     """
+ 
+     if string_type == "json":
+         try:
+-            return Box.from_json(json_string=content)
++            return Box.from_json(json_string=content, **kwargs)
+         except JSONDecodeError:
+             raise BoxError("File is not JSON as expected")
+         except BoxError:
+-            return BoxList.from_json(json_string=content)
++            return BoxList.from_json(json_string=content, **kwargs)
+     elif string_type == "toml":
+         try:
+-            return Box.from_toml(toml_string=content)
++            return Box.from_toml(toml_string=content, **kwargs)
+         except toml_decode_error:  # type: ignore
+             raise BoxError("File is not TOML as expected")
+         except BoxError:
+-            return BoxList.from_toml(toml_string=content)
++            return BoxList.from_toml(toml_string=content, **kwargs)
+     elif string_type == "yaml":
+         try:
+-            return Box.from_yaml(yaml_string=content)
++            return Box.from_yaml(yaml_string=content, **kwargs)
+         except YAMLError:
+             raise BoxError("File is not YAML as expected")
+         except BoxError:
+-            return BoxList.from_yaml(yaml_string=content)
++            return BoxList.from_yaml(yaml_string=content, **kwargs)
+     elif string_type == "toon":
+         if not toon_available:
+             raise BoxError('toon is unavailable on this system, please install the "toon_format" package')
+         try:
+-            return Box.from_toon(toon_string=content)
++            return Box.from_toon(toon_string=content, **kwargs)
+         except (ToonDecodeError, ValueError):
+             raise BoxError("String is not TOON as expected")
+         except BoxError:
+-            return BoxList.from_toon(toon_string=content)
++            return BoxList.from_toon(toon_string=content, **kwargs)
+     else:
+         raise BoxError(f"Unsupported string_string of {string_type}")
+diff --git a/box/from_file.pyi b/box/from_file.pyi
+index bae0c57..93eac36 100644
+--- a/box/from_file.pyi
++++ b/box/from_file.pyi
+@@ -13,4 +13,5 @@ def box_from_file(
+ def box_from_string(
+     content: str,
+     string_type: str = ...,
++    **kwargs: Any,
+ ) -> Box | BoxList: ...

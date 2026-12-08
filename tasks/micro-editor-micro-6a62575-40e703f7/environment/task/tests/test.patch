@@ -1,0 +1,838 @@
+diff --git a/cmd/micro/grapheme_test/editor_test.go b/cmd/micro/grapheme_test/editor_test.go
+new file mode 100644
+index 0000000..d2ecb60
+--- /dev/null
++++ b/cmd/micro/grapheme_test/editor_test.go
+@@ -0,0 +1,832 @@
++package grapheme_test
++
++import (
++	"fmt"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"testing"
++
++	shellquote "github.com/kballard/go-shellquote"
++	"github.com/micro-editor/tcell/v2"
++	lua "github.com/yuin/gopher-lua"
++	"github.com/zyedidia/micro/v2/internal/action"
++	"github.com/zyedidia/micro/v2/internal/buffer"
++	"github.com/zyedidia/micro/v2/internal/clipboard"
++	"github.com/zyedidia/micro/v2/internal/config"
++	ulua "github.com/zyedidia/micro/v2/internal/lua"
++	"github.com/zyedidia/micro/v2/internal/screen"
++)
++
++const (
++	woman    = "👩"
++	laptop   = "💻"
++	joiner   = "\u200d"
++	acute    = "\u0301"
++	joined   = woman + joiner + laptop
++	jamo     = "\u1100\u1161\u11a8"
++	flagRun  = "x🇦🇧🇨🇩🇪🇫🇬🇭MN"
++	newline  = "xa\n" + acute + "bc"
++	skinTone = "👍🏽"
++)
++
++type editor struct {
++	t      *testing.T
++	screen tcell.SimulationScreen
++	path   string
++}
++
++// Use the simulated screen and editor startup APIs from cmd/micro's tests in
++// a separate Go package. Each test owns its config directory and open files.
++func openDocument(t *testing.T, text string) *editor {
++	t.Helper()
++	dir := t.TempDir()
++	path := filepath.Join(dir, "document.txt")
++	if err := os.WriteFile(path, []byte(text), 0600); err != nil {
++		t.Fatal(err)
++	}
++	settings := `{
++		"backup": false,
++		"clipboard": "internal",
++		"eofnewline": false,
++		"ruler": false,
++		"savehistory": false,
++		"scrollmargin": 0,
++		"syntax": false
++	}`
++	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0600); err != nil {
++		t.Fatal(err)
++	}
++	return startEditor(t, path)
++}
++
++func startEditor(t *testing.T, path string) *editor {
++	t.Helper()
++	if err := config.InitConfigDir(filepath.Dir(path)); err != nil {
++		t.Fatal(err)
++	}
++	config.InitRuntimeFiles(true)
++	if err := config.ReadSettings(); err != nil {
++		t.Fatal(err)
++	}
++	if err := config.InitGlobalSettings(); err != nil {
++		t.Fatal(err)
++	}
++	clipboard.SetMethod("internal")
++	state := lua.NewState()
++	ulua.L = state
++	t.Cleanup(state.Close)
++	sim, err := screen.InitSimScreen()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(sim.Fini)
++	t.Cleanup(buffer.CloseOpenBuffers)
++	action.InitBindings()
++	action.InitCommands()
++	if err := config.InitColorscheme(); err != nil {
++		t.Fatal(err)
++	}
++	doc, err := buffer.NewBufferFromFile(path, buffer.BTDefault)
++	if err != nil {
++		t.Fatal(err)
++	}
++	action.InitTabs([]*buffer.Buffer{doc})
++	action.InitGlobals()
++
++	e := &editor{t: t, screen: sim, path: path}
++	sim.InjectResize()
++	e.dispatch()
++	return e
++}
++
++func (e *editor) activeBuffer() *buffer.Buffer {
++	return action.MainTab().CurPane().Buf
++}
++
++func (e *editor) dispatch() {
++	event := e.screen.PollEvent()
++	if _, resize := event.(*tcell.EventResize); resize {
++		action.InfoBar.HandleEvent(event)
++		action.Tabs.HandleEvent(event)
++	} else if action.InfoBar.HasPrompt {
++		action.InfoBar.HandleEvent(event)
++	} else {
++		action.Tabs.HandleEvent(event)
++	}
++	e.screen.Fill(' ', config.DefStyle)
++	e.screen.HideCursor()
++	action.Tabs.Display()
++	for _, pane := range action.MainTab().Panes {
++		pane.Display()
++	}
++	action.MainTab().Display()
++	action.InfoBar.Display()
++	e.screen.Show()
++}
++
++func (e *editor) key(key tcell.Key) {
++	e.screen.InjectKey(key, 0, tcell.ModNone)
++	e.dispatch()
++}
++
++func (e *editor) shift(key tcell.Key) {
++	e.screen.InjectKey(key, 0, tcell.ModShift)
++	e.dispatch()
++}
++
++func (e *editor) ctrl(key tcell.Key) {
++	e.screen.InjectKey(key, rune(key), tcell.ModCtrl)
++	e.dispatch()
++}
++
++func (e *editor) typeRune(r rune) {
++	e.screen.InjectKey(tcell.KeyRune, r, tcell.ModNone)
++	e.dispatch()
++}
++
++func (e *editor) paste(text string) {
++	e.t.Helper()
++	if err := e.screen.PostEvent(tcell.NewEventPaste(text, "")); err != nil {
++		e.t.Fatal(err)
++	}
++	e.dispatch()
++}
++
++func (e *editor) command(command string) {
++	e.t.Helper()
++	e.ctrl(tcell.KeyCtrlE)
++	if !action.InfoBar.HasPrompt {
++		e.t.Fatal("command prompt did not open")
++	}
++	for _, r := range command {
++		e.typeRune(r)
++	}
++	e.key(tcell.KeyEnter)
++	if action.InfoBar.HasPrompt {
++		e.t.Fatalf("%q left a prompt open", command)
++	}
++}
++
++func (e *editor) gotoColumn(line, col int) {
++	e.t.Helper()
++	e.command(fmt.Sprintf("goto %d:%d", line, col))
++}
++
++func (e *editor) wantText(stage, want string) {
++	e.t.Helper()
++	if got := string(e.activeBuffer().Bytes()); got != want {
++		e.t.Fatalf("%s: text = %q, want %q", stage, got, want)
++	}
++}
++
++func (e *editor) wantSelection(want string) {
++	e.t.Helper()
++	if err := clipboard.Write("", clipboard.ClipboardReg); err != nil {
++		e.t.Fatal(err)
++	}
++	e.ctrl(tcell.KeyCtrlC)
++	got, err := clipboard.Read(clipboard.ClipboardReg)
++	if err != nil {
++		e.t.Fatal(err)
++	}
++	if got != want {
++		e.t.Fatalf("copied selection = %q, want %q", got, want)
++	}
++}
++
++func (e *editor) split(command string) {
++	e.t.Helper()
++	oldPane := action.MainTab().CurPane()
++	e.command(shellquote.Join(command, e.path))
++	if action.MainTab().CurPane() == oldPane || e.activeBuffer().Path != e.path {
++		e.t.Fatalf("%s did not open another pane for the document", command)
++	}
++}
++
++func (e *editor) wrap(width int, words bool) {
++	e.t.Helper()
++	_, height := e.screen.Size()
++	e.screen.SetSize(width, height)
++	e.screen.InjectResize()
++	e.dispatch()
++	e.command("setlocal softwrap true")
++	if words {
++		e.command("setlocal wordwrap true")
++	}
++}
++
++type cell struct {
++	x, y int
++}
++
++func (e *editor) findCell(marker rune) cell {
++	e.t.Helper()
++	_, height := e.screen.Size()
++	return e.findCellInRows(marker, 0, height)
++}
++
++func (e *editor) findCellInRows(marker rune, first, end int) cell {
++	e.t.Helper()
++	// Clear covered cells from the previous frame before reading a marker.
++	e.screen.Sync()
++	cells, width, _ := e.screen.GetContents()
++	for i := first * width; i < end*width; i++ {
++		if runes := cells[i].Runes; len(runes) > 0 && runes[0] == marker {
++			return cell{i % width, i / width}
++		}
++	}
++	e.t.Fatalf("could not find %q in screen rows [%d, %d)", marker, first, end)
++	return cell{}
++}
++
++func (e *editor) click(at cell) {
++	e.screen.InjectMouse(at.x, at.y, tcell.Button1, tcell.ModNone)
++	e.dispatch()
++	e.screen.InjectMouse(at.x, at.y, tcell.ButtonNone, tcell.ModNone)
++	e.dispatch()
++}
++
++func (e *editor) wantCursorAt(at cell) {
++	e.t.Helper()
++	x, y, visible := e.screen.GetCursor()
++	if !visible || x != at.x || y != at.y {
++		e.t.Fatalf("terminal cursor = (%d, %d), visible = %t, want visible cursor at (%d, %d)", x, y, visible, at.x, at.y)
++	}
++}
++
++func (e *editor) saveAndClose(want string) {
++	e.t.Helper()
++	e.ctrl(tcell.KeyCtrlS)
++	data, err := os.ReadFile(e.path)
++	if err != nil {
++		e.t.Fatal(err)
++	}
++	if string(data) != want {
++		e.t.Fatalf("saved bytes = %q, want %q", data, want)
++	}
++
++	// Keep a blank split open so quitting the document leaves the editor running.
++	e.command("vsplit")
++	if e.activeBuffer().Path != "" || len(action.MainTab().Panes) != 2 {
++		e.t.Fatal("blank split did not open")
++	}
++	e.ctrl(tcell.KeyCtrlW)
++	if e.activeBuffer().Path != e.path {
++		e.t.Fatal("could not return to the saved document")
++	}
++	e.ctrl(tcell.KeyCtrlQ)
++	if e.activeBuffer().Path != "" || len(action.MainTab().Panes) != 1 {
++		e.t.Fatal("saved document did not close")
++	}
++}
++
++func (e *editor) reopen(want string) {
++	e.t.Helper()
++	e.command(shellquote.Join("open", shellquote.Join(e.path)))
++	if e.activeBuffer().Path != e.path {
++		e.t.Fatal("could not reopen the saved document")
++	}
++	e.wantText("after reopening", want)
++}
++
++// The expected boundaries follow the default extended grapheme rules in
++// UAX #29 for Unicode 12.0. The test data spells out the expected text so
++// editor behavior is checked independently of the segmenter it uses.
++
++func TestGraphemeSelectJoinedEmojiAfterPaste(t *testing.T) {
++	e := openDocument(t, woman+laptop+"!")
++	e.key(tcell.KeyRight)
++	e.paste(joiner)
++	e.wantText("after paste", joined+"!")
++	e.key(tcell.KeyHome)
++	e.shift(tcell.KeyRight)
++	e.wantSelection(joined)
++}
++
++func TestGraphemeRightOverEmojiModifier(t *testing.T) {
++	e := openDocument(t, skinTone+"!")
++	e.key(tcell.KeyRight)
++	e.typeRune('|')
++	e.wantText("after Right and typing", skinTone+"|!")
++}
++
++func TestGraphemeLeftOverHangulJamo(t *testing.T) {
++	// A run of leading, vowel and trailing Jamo makes one cluster.
++	const syllable = "\u1100\u1102\u1161\u1162\u11a8\u11ab"
++	e := openDocument(t, "x"+syllable)
++	e.key(tcell.KeyEnd)
++	e.key(tcell.KeyLeft)
++	e.typeRune('|')
++	e.wantText("after Left and typing", "x|"+syllable)
++}
++
++func TestGraphemeSelectPictographWithExtendBeforeJoiner(t *testing.T) {
++	const mechanic = "👩🏽‍🔧"
++	e := openDocument(t, mechanic+"!")
++	e.shift(tcell.KeyRight)
++	e.wantSelection(mechanic)
++}
++
++func TestGraphemeSelectPrependBackward(t *testing.T) {
++	const arabic = "\u0600ب"
++	e := openDocument(t, "x"+arabic)
++	e.key(tcell.KeyEnd)
++	e.shift(tcell.KeyLeft)
++	e.wantSelection(arabic)
++}
++
++func TestGraphemeDeleteHangulWithTrailingJamo(t *testing.T) {
++	e := openDocument(t, "가\u11a8x")
++	e.key(tcell.KeyDelete)
++	e.wantText("after Delete", "x")
++}
++
++func TestGraphemeBackspaceSecondFlag(t *testing.T) {
++	e := openDocument(t, "x🇦🇧🇨🇩")
++	e.key(tcell.KeyEnd)
++	e.key(tcell.KeyBackspace2)
++	e.wantText("after Backspace", "x🇦🇧")
++}
++
++func TestGraphemeSelectPairBeforeOddFlagTail(t *testing.T) {
++	e := openDocument(t, "x🇦🇧🇨")
++	e.key(tcell.KeyEnd)
++	e.key(tcell.KeyLeft)
++	e.shift(tcell.KeyLeft)
++	e.wantSelection("🇦🇧")
++}
++
++func TestGraphemeDeleteTabBeforeCombiningMark(t *testing.T) {
++	e := openDocument(t, "x\t"+acute+"z")
++	e.key(tcell.KeyRight)
++	e.key(tcell.KeyDelete)
++	e.wantText("after deleting the tab", "x"+acute+"z")
++}
++
++func TestGraphemeSelectThaiSpacingMark(t *testing.T) {
++	e := openDocument(t, "กำ!")
++	e.shift(tcell.KeyRight)
++	e.wantSelection("กำ")
++}
++
++func TestGraphemeSelectThroughNonJoiner(t *testing.T) {
++	e := openDocument(t, "a\u200cb")
++	e.shift(tcell.KeyRight)
++	e.wantSelection("a\u200c")
++}
++
++func TestGraphemeJoinerDoesNotLinkNonPictographToPictograph(t *testing.T) {
++	e := openDocument(t, "a"+joiner+laptop+"Z")
++	e.shift(tcell.KeyRight)
++	e.wantSelection("a" + joiner)
++}
++
++func TestGraphemeBackspaceEmojiTagSequence(t *testing.T) {
++	const england = "🏴\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
++	e := openDocument(t, "x"+england)
++	e.key(tcell.KeyEnd)
++	e.key(tcell.KeyBackspace2)
++	e.wantText("after Backspace", "x")
++}
++
++func TestGraphemeDeleteHalfwidthVoicing(t *testing.T) {
++	e := openDocument(t, "ｶﾞx")
++	e.key(tcell.KeyDelete)
++	e.wantText("after Delete", "x")
++}
++
++func TestGraphemeSelectBeforeMyanmarTallAA(t *testing.T) {
++	// U+102B is excluded from the SpacingMark grapheme-break property.
++	e := openDocument(t, "က\u102bx")
++	e.shift(tcell.KeyRight)
++	e.wantSelection("က")
++}
++
++func TestGraphemeGotoUsesUnicode12IndicBoundary(t *testing.T) {
++	// In Unicode 12 the virama attaches to KA, with a break before SSA.
++	e := openDocument(t, "ignored\n"+joined+"क्ष!")
++	e.gotoColumn(2, 3)
++	e.typeRune('|')
++	e.wantText("after goto and typing", "ignored\n"+joined+"क्|ष!")
++}
++
++func TestGraphemeGotoCountsFlagAndDecomposedAccent(t *testing.T) {
++	e := openDocument(t, "plain\n🇫🇷e"+acute+"x")
++	e.gotoColumn(2, 3)
++	e.typeRune('|')
++	e.wantText("after goto and typing", "plain\n🇫🇷e"+acute+"|x")
++}
++
++func TestGraphemeOverwriteWholeCluster(t *testing.T) {
++	e := openDocument(t, skinTone+"!x")
++	e.key(tcell.KeyInsert)
++	e.typeRune('|')
++	e.wantText("after overwrite", "|!x")
++}
++
++func TestGraphemeSelectAcrossHardLineBreak(t *testing.T) {
++	e := openDocument(t, "top\n"+jamo+"!")
++	e.key(tcell.KeyEnd)
++	e.shift(tcell.KeyRight)
++	e.shift(tcell.KeyRight)
++	e.wantSelection("\n" + jamo)
++}
++
++func TestGraphemeReplaceBackwardSelection(t *testing.T) {
++	e := openDocument(t, "x"+joined+"Z")
++	e.key(tcell.KeyEnd)
++	e.key(tcell.KeyLeft)
++	e.shift(tcell.KeyLeft)
++	e.typeRune('|')
++	e.wantText("after typing over the selection", "x|Z")
++}
++
++func TestGraphemeSelectPairAfterSeparator(t *testing.T) {
++	e := openDocument(t, "🇦X🇧🇨!")
++	e.key(tcell.KeyEnd)
++	e.key(tcell.KeyLeft)
++	e.shift(tcell.KeyLeft)
++	e.wantSelection("🇧🇨")
++}
++
++func TestGraphemeSoftWrapMovesWholeCluster(t *testing.T) {
++	const prefix = "abcdefghijkP"
++	e := openDocument(t, prefix+joined+"Z")
++	// Make the first row one cell too short for the cluster as this editor
++	// draws it. The cluster and the following marker fit on the second row.
++	e.wrap(e.findCell('Z').x-1, false)
++	start := e.findCell('P')
++	next := e.findCell('Z')
++	if next.y <= start.y {
++		t.Fatalf("marker after the cluster is on row %d, want a row after %d", next.y, start.y)
++	}
++	cells, width, _ := e.screen.GetContents()
++	for x := start.x + 1; x < width; x++ {
++		runes := cells[start.y*width+x].Runes
++		if len(runes) > 0 && runes[0] != ' ' {
++			t.Fatalf("content %q at (%d, %d) before the wrapped cluster", runes, x, start.y)
++		}
++	}
++}
++
++func TestGraphemeGotoAtMarkerOnWrappedRow(t *testing.T) {
++	const prefix = "abcdefghijkP"
++	e := openDocument(t, prefix+joined+"Ztail")
++	e.wrap(len(prefix), false)
++	e.gotoColumn(1, len(prefix)+2)
++	e.wantCursorAt(e.findCell('Z'))
++}
++
++func TestGraphemeRightAcrossWrap(t *testing.T) {
++	const prefix = "abcdefghijkP"
++	e := openDocument(t, prefix+skinTone+"Ztail")
++	e.wrap(len(prefix), false)
++	e.gotoColumn(1, len(prefix))
++	e.key(tcell.KeyRight)
++	e.key(tcell.KeyRight)
++	e.wantCursorAt(e.findCell('Z'))
++}
++
++func TestGraphemeShiftLeftAfterMousePlacementOnWrappedRow(t *testing.T) {
++	const prefix = "abcdefghijkP"
++	e := openDocument(t, prefix+jamo+"Ztail")
++	e.wrap(len(prefix), false)
++	e.click(e.findCell('Z'))
++	e.shift(tcell.KeyLeft)
++	e.wantSelection(jamo)
++}
++
++func TestGraphemeMousePlacementInsideWrappedCluster(t *testing.T) {
++	const prefix = "abcdefghijkP"
++	e := openDocument(t, prefix+"Q"+joined+"Ztail")
++	e.wrap(len(prefix), false)
++	left := e.findCell('Q')
++	right := e.findCell('Z')
++	if left.y != right.y || right.x <= left.x+1 {
++		t.Fatalf("expected the two markers to enclose a visible cluster, got %v and %v", left, right)
++	}
++	e.click(cell{(left.x + 1 + right.x) / 2, left.y})
++	e.typeRune('|')
++	got := string(e.activeBuffer().Bytes())
++	before := prefix + "Q|" + joined + "Ztail"
++	after := prefix + "Q" + joined + "|Ztail"
++	if got != before && got != after {
++		t.Fatalf("typing after the click produced %q, want %q or %q", got, before, after)
++	}
++}
++
++func TestGraphemeGotoInWordWrappedText(t *testing.T) {
++	const prefix = "abcdefghijklmp "
++	e := openDocument(t, prefix+"Q"+joined+"Z")
++	e.wrap(len(prefix)+1, true)
++	word := e.findCell('Q')
++	previous := e.findCell('p')
++	if word.y <= previous.y {
++		t.Fatalf("word starts on row %d, want a row after %d", word.y, previous.y)
++	}
++	e.gotoColumn(1, len(prefix)+3)
++	e.wantCursorAt(e.findCell('Z'))
++}
++
++func TestGraphemeSelectAfterMovingDownAcrossWrap(t *testing.T) {
++	const prefix = "abcdefghijkP"
++	const arabic = "\u0600ب"
++	e := openDocument(t, prefix+arabic+"Ztail")
++	e.wrap(len(prefix), false)
++	e.key(tcell.KeyDown)
++	e.shift(tcell.KeyRight)
++	e.wantSelection(arabic)
++}
++
++func TestGraphemeMouseSelectionAfterPassiveRewrap(t *testing.T) {
++	const prefix = "abcdefghijk"
++	e := openDocument(t, prefix+"\n"+joined+"Ztail")
++	clusterWidth := e.findCell('Z').x - e.findCell('👩').x
++	// Leave one cell less than the unwrapped cluster needs after the prefix.
++	e.wrap(len(prefix)+clusterWidth-1, true)
++	passive := action.MainTab().CurPane()
++	e.split("hsplit")
++	e.gotoColumn(1, len(prefix)+1)
++	e.key(tcell.KeyDelete)
++	e.wantText("after joining the lines", prefix+joined+"Ztail")
++
++	view := passive.BufView()
++	e.findCellInRows('👩', view.Y, view.Y+view.Height)
++	e.click(e.findCellInRows('Z', view.Y, view.Y+view.Height))
++	e.shift(tcell.KeyLeft)
++	e.wantSelection(joined)
++}
++
++func TestGraphemeCaretSnapsPastJoinedEmoji(t *testing.T) {
++	e := openDocument(t, woman+laptop+"Z!")
++	e.key(tcell.KeyRight)
++	e.paste(joiner)
++	e.shift(tcell.KeyRight)
++	e.wantSelection("Z")
++}
++
++func TestGraphemePassiveCaretSnapsAfterNewlineJoin(t *testing.T) {
++	e := openDocument(t, newline)
++	e.split("vsplit")
++	e.gotoColumn(2, 1)
++	e.ctrl(tcell.KeyCtrlW)
++	e.key(tcell.KeyEnd)
++	e.key(tcell.KeyDelete)
++	e.ctrl(tcell.KeyCtrlW)
++	e.typeRune('|')
++	e.wantText("typing at the vanished line start", "xa"+acute+"|bc")
++}
++
++func TestGraphemePassiveCaretKeepsSurvivingBoundaryAfterNewlineJoin(t *testing.T) {
++	e := openDocument(t, newline)
++	e.split("hsplit")
++	e.gotoColumn(2, 3) // Before c.
++	e.ctrl(tcell.KeyCtrlW)
++	e.key(tcell.KeyEnd)
++	e.key(tcell.KeyDelete)
++	e.ctrl(tcell.KeyCtrlW)
++	e.typeRune('|')
++	e.wantText("typing at the surviving boundary before c", "xa"+acute+"b|c")
++}
++
++func TestGraphemePassiveSelectionStartSnapsAfterNewlineJoin(t *testing.T) {
++	e := openDocument(t, newline)
++	e.split("vsplit")
++	e.gotoColumn(2, 1)
++	e.shift(tcell.KeyRight)
++	e.shift(tcell.KeyRight) // Select the leading accent and b.
++	e.ctrl(tcell.KeyCtrlW)
++	e.key(tcell.KeyEnd)
++	e.key(tcell.KeyDelete)
++	e.ctrl(tcell.KeyCtrlW)
++	e.wantSelection("b")
++}
++
++func TestGraphemePassiveBackwardSelectionExtendsFromRebasedAnchor(t *testing.T) {
++	e := openDocument(t, newline)
++	e.split("vsplit")
++	e.gotoColumn(2, 1)
++	e.shift(tcell.KeyLeft)
++	e.shift(tcell.KeyLeft) // Select a and the newline, anchored at the start of line two.
++	e.ctrl(tcell.KeyCtrlW)
++	e.key(tcell.KeyEnd)
++	e.key(tcell.KeyDelete)
++	e.ctrl(tcell.KeyCtrlW)
++	e.shift(tcell.KeyLeft)
++	e.wantSelection("xa" + acute)
++}
++
++func TestGraphemePassiveSelectionKeepsSurvivingCrossLineEndpoints(t *testing.T) {
++	e := openDocument(t, newline)
++	e.split("vsplit")
++	e.gotoColumn(1, 2)
++	for i := 0; i < 4; i++ {
++		e.shift(tcell.KeyRight) // From before a to before c.
++	}
++	e.ctrl(tcell.KeyCtrlW)
++	e.key(tcell.KeyEnd)
++	e.key(tcell.KeyDelete)
++	e.ctrl(tcell.KeyCtrlW)
++	e.wantSelection("a" + acute + "b")
++}
++
++func TestGraphemePassiveCaretSnapsBeyondRegionalIndicatorSplice(t *testing.T) {
++	e := openDocument(t, flagRun)
++	e.split("vsplit")
++	e.gotoColumn(1, 4) // Between D and E in the original run.
++	e.ctrl(tcell.KeyCtrlW)
++	e.gotoColumn(1, 2)
++	e.paste("🇿")
++	e.ctrl(tcell.KeyCtrlW)
++	e.typeRune('|')
++	e.wantText("typing after the re-paired DE cluster", "x🇿🇦🇧🇨🇩🇪|🇫🇬🇭MN")
++}
++
++func TestGraphemePassiveCaretKeepsBoundaryAtEndOfRegionalIndicatorRun(t *testing.T) {
++	e := openDocument(t, flagRun)
++	e.split("vsplit")
++	e.gotoColumn(1, 6) // Before M, after the four original pairs.
++	e.ctrl(tcell.KeyCtrlW)
++	e.gotoColumn(1, 2)
++	e.paste("🇿")
++	e.ctrl(tcell.KeyCtrlW)
++	e.typeRune('|')
++	e.wantText("typing at the surviving boundary before M", "x🇿🇦🇧🇨🇩🇪🇫🇬🇭|MN")
++}
++
++func TestGraphemePassiveSelectionSnapsBothEndpointsInRegionalIndicatorRun(t *testing.T) {
++	e := openDocument(t, flagRun)
++	e.split("vsplit")
++	e.gotoColumn(1, 3)
++	e.shift(tcell.KeyRight)
++	e.shift(tcell.KeyRight) // Select pairs CD and EF.
++	e.ctrl(tcell.KeyCtrlW)
++	e.gotoColumn(1, 2)
++	e.paste("🇿")
++	e.ctrl(tcell.KeyCtrlW)
++	e.wantSelection("🇩🇪🇫🇬")
++}
++
++func TestGraphemePassiveCaretTracksRegionalIndicatorsAfterSeparatorDeletion(t *testing.T) {
++	e := openDocument(t, "x🇦:🇧🇨🇩🇪🇫MN")
++	e.gotoColumn(1, 6) // Before the unpaired F.
++	e.split("vsplit")
++	e.gotoColumn(1, 3)
++	e.key(tcell.KeyDelete)
++	e.ctrl(tcell.KeyCtrlW)
++	e.typeRune('|')
++	e.wantText("typing after the re-paired EF cluster", "x🇦🇧🇨🇩🇪🇫|MN")
++}
++
++func TestGraphemeTracksCaretsInTwoPassiveViews(t *testing.T) {
++	e := openDocument(t, woman+laptop+"QR")
++	e.split("vsplit")
++	e.gotoColumn(1, 4) // Before R, a boundary that survives.
++	e.split("hsplit")
++	e.gotoColumn(1, 2) // Before the laptop, a boundary lost to the edit.
++	e.ctrl(tcell.KeyCtrlW)
++	e.gotoColumn(1, 2)
++	e.paste(joiner)
++	e.ctrl(tcell.KeyCtrlW)
++	e.shift(tcell.KeyRight)
++	e.wantSelection("R")
++	e.ctrl(tcell.KeyCtrlW)
++	e.shift(tcell.KeyRight)
++	e.wantSelection("Q")
++}
++
++func TestGraphemePassiveCaretTracksRepairedRunAfterMultilinePaste(t *testing.T) {
++	e := openDocument(t, "head\nx🇦🇧🇨🇩🇪🇫end\ntail")
++	e.split("hsplit")
++	e.gotoColumn(2, 4) // Between D and E.
++	e.ctrl(tcell.KeyCtrlW)
++	e.gotoColumn(2, 2)
++	e.paste("next\n🇿")
++	e.ctrl(tcell.KeyCtrlW)
++	e.typeRune('|')
++	e.wantText("typing at the rebased caret on the new line", "head\nxnext\n🇿🇦🇧🇨🇩🇪|🇫end\ntail")
++}
++
++func TestGraphemeUndoAccentInsertion(t *testing.T) {
++	const original = "aZ"
++	e := openDocument(t, original)
++	e.key(tcell.KeyRight)
++	e.paste(acute)
++	e.wantText("after paste", "a"+acute+"Z")
++	e.ctrl(tcell.KeyCtrlZ)
++	e.wantText("after undo", original)
++}
++
++func TestGraphemeUndoRedoNewlineJoin(t *testing.T) {
++	e := openDocument(t, newline)
++	e.key(tcell.KeyEnd)
++	e.key(tcell.KeyDelete)
++	e.wantText("after the join", "xa"+acute+"bc")
++	e.ctrl(tcell.KeyCtrlZ)
++	e.wantText("after undo", newline)
++	e.ctrl(tcell.KeyCtrlY)
++	e.wantText("after redo", "xa"+acute+"bc")
++}
++
++func TestGraphemeUndoCrossLineSelectionDeletion(t *testing.T) {
++	const original = "aX\n" + acute + "b"
++	e := openDocument(t, original)
++	e.key(tcell.KeyRight)
++	e.shift(tcell.KeyRight)
++	e.shift(tcell.KeyRight) // Remove X and the newline.
++	e.key(tcell.KeyDelete)
++	e.wantText("after deleting across the line break", "a"+acute+"b")
++	e.ctrl(tcell.KeyCtrlZ)
++	e.wantText("after undo", original)
++}
++
++func TestGraphemeUndoRedoPasteBetweenPictographs(t *testing.T) {
++	const original = woman + laptop + "Z"
++	const edited = woman + acute + joiner + laptop + "Z"
++	e := openDocument(t, original)
++	e.key(tcell.KeyRight)
++	e.paste(acute + joiner)
++	e.wantText("after paste", edited)
++	e.ctrl(tcell.KeyCtrlZ)
++	e.wantText("after undo", original)
++	e.ctrl(tcell.KeyCtrlY)
++	e.wantText("after redo", edited)
++}
++
++func TestGraphemePassiveCaretSnapsDuringUndo(t *testing.T) {
++	e := openDocument(t, flagRun)
++	e.split("vsplit")
++	e.ctrl(tcell.KeyCtrlW)
++	e.gotoColumn(1, 2)
++	e.paste("🇿")
++	e.ctrl(tcell.KeyCtrlW)
++	e.gotoColumn(1, 4) // After BC in the edited run, between C and D.
++	e.ctrl(tcell.KeyCtrlW)
++	e.ctrl(tcell.KeyCtrlZ)
++	e.wantText("after undo", flagRun)
++	e.ctrl(tcell.KeyCtrlW)
++	e.typeRune('|')
++	e.wantText("typing after the re-paired CD cluster", "x🇦🇧🇨🇩|🇪🇫🇬🇭MN")
++}
++
++func TestGraphemePassiveSelectionTracksTextDuringRedo(t *testing.T) {
++	e := openDocument(t, newline)
++	e.split("vsplit")
++	e.ctrl(tcell.KeyCtrlW)
++	e.key(tcell.KeyEnd)
++	e.key(tcell.KeyDelete)
++	e.ctrl(tcell.KeyCtrlZ)
++	e.wantText("after undo", newline)
++	e.ctrl(tcell.KeyCtrlW)
++	e.gotoColumn(2, 1)
++	e.shift(tcell.KeyRight)
++	e.shift(tcell.KeyRight)
++	e.ctrl(tcell.KeyCtrlW)
++	e.ctrl(tcell.KeyCtrlY)
++	e.ctrl(tcell.KeyCtrlW)
++	e.wantSelection("b")
++}
++
++func TestGraphemeSaveundoRoundTripPreservesCRLF(t *testing.T) {
++	const original = "head\r\naZ\r\ntail\r\n"
++	const edited = "head\r\na" + acute + "\r\nnextZ\r\ntail\r\n"
++	const reopenPath = "MICRO_GRAPHEME_TEST_REOPEN_PATH"
++	if path := os.Getenv(reopenPath); path != "" {
++		e := startEditor(t, path)
++		e.wantText("after reopening", edited)
++		e.ctrl(tcell.KeyCtrlZ)
++		e.wantText("undo after reopening", original)
++		e.ctrl(tcell.KeyCtrlY)
++		e.wantText("redo after reopening", edited)
++		return
++	}
++
++	e := openDocument(t, original)
++	e.command("set saveundo true")
++	e.gotoColumn(2, 2)
++	e.paste(acute + "\nnext")
++	e.saveAndClose(edited)
++
++	binary, err := os.Executable()
++	if err != nil {
++		t.Fatal(err)
++	}
++	reopen := exec.Command(binary, "-test.run=^TestGraphemeSaveundoRoundTripPreservesCRLF$")
++	reopen.Env = append(os.Environ(), reopenPath+"="+e.path)
++	if output, err := reopen.CombinedOutput(); err != nil {
++		t.Fatalf("undo and redo in the reopened editor failed (%v)\n%s", err, output)
++	}
++}
++
++func TestGraphemeSaveundoKeepsRedoForAnUndoneJoin(t *testing.T) {
++	e := openDocument(t, newline)
++	e.command("set saveundo true")
++	e.key(tcell.KeyEnd)
++	e.key(tcell.KeyDelete)
++	e.ctrl(tcell.KeyCtrlZ)
++	e.saveAndClose(newline)
++	e.reopen(newline)
++	e.ctrl(tcell.KeyCtrlY)
++	e.wantText("redo after reopening the undone join", "xa"+acute+"bc")
++}

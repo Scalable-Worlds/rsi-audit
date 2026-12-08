@@ -1,0 +1,1200 @@
+diff --git a/compiler/CHANGELOG.md b/compiler/CHANGELOG.md
+index cd6425f..1188eb3 100644
+--- a/compiler/CHANGELOG.md
++++ b/compiler/CHANGELOG.md
+@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
+ 
+ ## [Unreleased]
+ 
++### Added
++
++- Added support for recursive functions, enabled by the `stackName` compiler option (`--stack-name` in the CLI).
++
+ ## [0.5.2] - 2023-03-05
+ 
+ ### Deprecated
+diff --git a/compiler/src/Compiler.ts b/compiler/src/Compiler.ts
+index 0f8c65c..fc4cedb 100644
+--- a/compiler/src/Compiler.ts
++++ b/compiler/src/Compiler.ts
+@@ -2,7 +2,12 @@ import { parse } from "@babel/parser";
+ import { CompilerError } from "./CompilerError";
+ import * as handlers from "./handlers";
+ import { initScope } from "./initScope";
+-import { AddressResolver, EndInstruction } from "./instructions";
++import {
++  AddressResolver,
++  EndInstruction,
++  SetInstruction,
++} from "./instructions";
++import { RecompilationRequest, RecursionTracker } from "./RecursionTracker";
+ import { Scope } from "./Scope";
+ import {
+   es,
+@@ -13,11 +18,23 @@ import {
+   THandler,
+   TValueInstructions,
+ } from "./types";
+-import { appendSourceLocations, hideRedundantJumps, pipeInsts } from "./utils";
++import {
++  appendSourceLocations,
++  hideRedundantJumps,
++  internalPrefix,
++  pipeInsts,
++} from "./utils";
++import { LiteralValue, StoreValue } from "./values";
++import type { FunctionValue } from "./values/FunctionValue";
+ 
+ type THandlerMap = { [k in es.Node["type"]]?: THandler<IValue | null> };
+ 
+ export interface CompilerOptions {
++  /**
++   * The name of the memory cell or bank used as the call stack of recursive functions.
++   *
++   * Recursive function calls are only allowed if this option is set.
++   */
+   stackName?: string;
+ 
+   /** Wether the compiler should preserve or compact variable and function names*/
+@@ -27,11 +44,13 @@ export interface CompilerOptions {
+ }
+ 
+ export class Compiler {
+-  protected stackName?: string;
++  readonly stackName?: string;
+   protected usingStack: boolean;
+   protected handlers: THandlerMap = handlers;
+   readonly compactNames: boolean;
+   readonly sourcemap: boolean;
++  /** Keeps track of recursive functions during compilation */
++  recursion: RecursionTracker<FunctionValue>;
+ 
+   constructor({
+     stackName,
+@@ -42,6 +61,12 @@ export class Compiler {
+     this.stackName = stackName;
+     this.compactNames = compactNames;
+     this.sourcemap = sourcemap;
++    this.recursion = new RecursionTracker(stackName);
++  }
++
++  /** The variable that holds the address of the top of the stack */
++  get stackPointer() {
++    return new StoreValue(`${internalPrefix}sp`);
+   }
+ 
+   compile(
+@@ -52,15 +77,19 @@ export class Compiler {
+ 
+     try {
+       const program = this.parse(script);
+-      const scope = new Scope({});
++      this.recursion = new RecursionTracker(this.stackName);
+ 
+-      initScope(scope);
+-
+-      const valueInst = this.handle(scope, program);
+-      if (needsEndInstruction(valueInst[1], scope)) {
+-        valueInst[1].push(new EndInstruction());
++      let valueInst: TValueInstructions<IValue | null>;
++      // the compilation starts over every time a new
++      // group of recursive functions is found
++      for (;;) {
++        try {
++          valueInst = this.compileProgram(program);
++          break;
++        } catch (error) {
++          if (!(error instanceof RecompilationRequest)) throw error;
++        }
+       }
+-      valueInst[1].push(...scope.inst);
+ 
+       hideRedundantJumps(valueInst[1]);
+       this.resolve(valueInst);
+@@ -76,6 +105,51 @@ export class Compiler {
+     return [output, null, sourcemaps];
+   }
+ 
++  protected compileProgram(
++    program: es.File
++  ): TValueInstructions<IValue | null> {
++    this.recursion.startPass();
++    const scope = new Scope({});
++
++    initScope(scope);
++
++    const valueInst = this.handle(scope, program);
++    if (needsEndInstruction(valueInst[1], scope)) {
++      valueInst[1].push(new EndInstruction());
++    }
++    valueInst[1].push(...scope.inst);
++    return [valueInst[0], this.expandStackFrames(valueInst[1])];
++  }
++
++  /**
++   * Replaces the placeholders left around recursive calls with the
++   * instructions that save and restore the stack frames of the callees.
++   */
++  protected expandStackFrames(inst: IInstruction[]): IInstruction[] {
++    const functions = this.recursion.stacked;
++    const saved = new Map(
++      functions.map(fn => [fn, fn.savedFrameVariables()] as const)
++    );
++
++    const replacements = new Map<IInstruction, IInstruction[]>();
++    for (const fn of functions) {
++      fn.stackFrameInstructions(saved).forEach((value, key) =>
++        replacements.set(key, value)
++      );
++    }
++
++    const result = inst.flatMap(
++      instruction => replacements.get(instruction) ?? [instruction]
++    );
++    const stackUsed = [...replacements.values()].some(item => item.length > 0);
++    if (stackUsed) {
++      result.unshift(
++        new SetInstruction(this.stackPointer, new LiteralValue(0))
++      );
++    }
++    return result;
++  }
++
+   protected resolve(valueInst: TValueInstructions<IValue | null>) {
+     let i = 0;
+     for (const inst of valueInst[1]) {
+diff --git a/compiler/src/RecursionTracker.ts b/compiler/src/RecursionTracker.ts
+new file mode 100644
+index 0000000..69e0c5c
+--- /dev/null
++++ b/compiler/src/RecursionTracker.ts
+@@ -0,0 +1,161 @@
++import { CompilerError } from "./CompilerError";
++import { es } from "./types";
++
++/** The minimum amount of information needed to track a function. */
++export interface ITrackedFunction {
++  /** The AST node that originated the function, used as its identity. */
++  node: es.Function;
++}
++
++/**
++ * Thrown when the compiler learns about a group of mutually
++ * recursive functions that it didn't know about.
++ *
++ * Code that has already been generated may have been compiled under
++ * the assumption that those functions could be inlined, so the compiler
++ * has to start over with the new information.
++ */
++export class RecompilationRequest {}
++
++/**
++ * Detects recursive function calls during compilation.
++ *
++ * Function bodies are compiled lazily, when the function is first called
++ * (and again for every inlining attempt), so the functions whose bodies are being
++ * compiled at any given moment form a path in the call graph.
++ * A call to a function on that path closes a cycle.
++ *
++ * Recursive functions are grouped by the strongly connected component of the call graph
++ * they belong to. The groups persist between compilation passes, while the call graph
++ * and the compilation path are reset at the start of each pass.
++ */
++export class RecursionTracker<T extends ITrackedFunction = ITrackedFunction> {
++  private groups = new Map<es.Function, Set<es.Function>>();
++  private path: T[] = [];
++  private edges = new Map<es.Function, Set<es.Function>>();
++
++  /** The recursive functions whose bodies were compiled during the current pass. */
++  stacked: T[] = [];
++
++  constructor(readonly stackName?: string) {}
++
++  startPass() {
++    this.path = [];
++    this.edges = new Map();
++    this.stacked = [];
++  }
++
++  /** The function whose body is currently being compiled. */
++  get current(): T | undefined {
++    return this.path[this.path.length - 1];
++  }
++
++  /** Whether `node` is known to be part of a recursive cycle. */
++  isRecursive(node: es.Function) {
++    return this.groups.has(node);
++  }
++
++  /** Whether `a` and `b` are part of the same recursive cycle. */
++  inSameCycle(a: es.Function, b: es.Function) {
++    const group = this.groups.get(a);
++    return !!group && group === this.groups.get(b);
++  }
++
++  /** Must be called before compiling the body of `fn`. */
++  enter(fn: T) {
++    this.path.push(fn);
++  }
++
++  /** Must be called after the body of `fn` has been compiled. */
++  exit(fn: T) {
++    const index = this.path.lastIndexOf(fn);
++    if (index !== -1) this.path.splice(index);
++  }
++
++  /**
++   * Registers a call to `fn` made from the function that is currently being compiled.
++   *
++   * Throws a `CompilerError` if the call is recursive and there is no stack available,
++   * or a `RecompilationRequest` if the call reveals new information about recursive cycles.
++   */
++  registerCall(fn: T) {
++    const callee = fn.node;
++    const caller = this.current;
++    if (caller) {
++      let targets = this.edges.get(caller.node);
++      if (!targets) this.edges.set(caller.node, (targets = new Set()));
++      targets.add(callee);
++    }
++
++    const index = this.path.findIndex(item => item.node === callee);
++    const cycle =
++      index !== -1
++        ? this.path.slice(index).map(item => item.node)
++        : this.isRecursive(callee)
++        ? this.findCycleThroughPath(callee)
++        : undefined;
++
++    if (!cycle) return;
++
++    if (!this.stackName)
++      throw new CompilerError(
++        'Recursive function calls require a stack, use the "stackName" compiler option to provide the name of a memory cell or bank'
++      );
++
++    const group = this.groups.get(cycle[0]);
++    if (group && cycle.every(node => this.groups.get(node) === group)) return;
++
++    const merged = new Set<es.Function>();
++    for (const node of cycle) {
++      merged.add(node);
++      this.groups.get(node)?.forEach(member => merged.add(member));
++    }
++    for (const node of merged) this.groups.set(node, merged);
++
++    throw new RecompilationRequest();
++  }
++
++  /**
++   * The body of recursive functions is only compiled once per pass,
++   * so a call to one of them may close a cycle through functions that are no
++   * longer being compiled. This method uses the call graph collected during the
++   * current pass to find the functions in such a cycle.
++   */
++  private findCycleThroughPath(start: es.Function) {
++    const reachable = new Set<es.Function>([start]);
++    const pending = [start];
++    while (pending.length) {
++      const node = pending.pop() as es.Function;
++      for (const target of this.edges.get(node) ?? []) {
++        if (reachable.has(target)) continue;
++        reachable.add(target);
++        pending.push(target);
++      }
++    }
++
++    const lowest = this.path.findIndex(item => reachable.has(item.node));
++    if (lowest === -1) return;
++
++    // the path from the lowest function to the caller is part of the cycle
++    // as well as every function reachable from `start` that can reach that path
++    const pathNodes = this.path.slice(lowest).map(item => item.node);
++    const members = new Set(pathNodes);
++    let changed = true;
++    while (changed) {
++      changed = false;
++      for (const node of reachable) {
++        if (members.has(node)) continue;
++        const targets = this.edges.get(node);
++        if (!targets) continue;
++        for (const target of targets) {
++          if (!members.has(target)) continue;
++          members.add(node);
++          changed = true;
++          break;
++        }
++      }
++    }
++    members.add(start);
++    return [...members];
++  }
++}
+diff --git a/compiler/src/Scope.ts b/compiler/src/Scope.ts
+index 849b7ad..14a404f 100644
+--- a/compiler/src/Scope.ts
++++ b/compiler/src/Scope.ts
+@@ -1,4 +1,4 @@
+-import { SenseableValue } from "./values";
++import { ObjectValue, SenseableValue } from "./values";
+ import { AddressResolver } from "./instructions";
+ import {
+   EMutability,
+@@ -6,6 +6,7 @@ import {
+   IInstruction,
+   INamedValue,
+   IScope,
++  IStackFrame,
+   IValue,
+ } from "./types";
+ import { CompilerError } from "./CompilerError";
+@@ -28,7 +29,8 @@ export class Scope implements IScope {
+     public name = "",
+     public inst: IInstruction[] = [],
+     public operationCache: Record<string, IValue> = {},
+-    public cacheDependencies: Record<string, string[]> = {}
++    public cacheDependencies: Record<string, string[]> = {},
++    public frame?: IStackFrame
+   ) {
+     this.data = values;
+   }
+@@ -41,7 +43,8 @@ export class Scope implements IScope {
+       this.name,
+       this.inst,
+       { ...this.operationCache },
+-      { ...this.cacheDependencies }
++      { ...this.cacheDependencies },
++      this.frame
+     );
+     scope.break = this.break;
+     scope.continue = this.continue;
+@@ -57,7 +60,17 @@ export class Scope implements IScope {
+     return scope;
+   }
+   createFunction(name: string, stacked = this.stacked): IScope {
+-    return new Scope({}, this, stacked, 0, name, this.inst);
++    return new Scope(
++      {},
++      this,
++      stacked,
++      0,
++      name,
++      this.inst,
++      {},
++      {},
++      stacked ? { variables: new Set(), captured: new Set() } : undefined
++    );
+   }
+   has(identifier: string): boolean {
+     if (identifier in this.data) return true;
+@@ -65,9 +78,18 @@ export class Scope implements IScope {
+     return false;
+   }
+   get(identifier: string): INamedValue {
+-    const value = this.data[identifier];
+-    if (value) return value as INamedValue;
+-    if (this.parent) return this.parent.get(identifier);
++    // eslint-disable-next-line @typescript-eslint/no-this-alias
++    let scope: IScope | null = this;
++    while (scope) {
++      const value = scope.data[identifier];
++      if (value) {
++        // the value belongs to the stack frame of an enclosing function
++        if (scope.frame && scope.frame !== this.frame)
++          captureValue(scope.frame, value);
++        return value as INamedValue;
++      }
++      scope = scope.parent;
++    }
+     throw new CompilerError(`${identifier} is not declared.`);
+   }
+ 
+@@ -87,6 +109,7 @@ export class Scope implements IScope {
+     const value = assign(new SenseableValue(name), {
+       mutability: EMutability.mutable,
+     });
++    this.frame?.variables.add(name);
+     return this.set(identifier, value);
+   }
+   makeTempName(): string {
+@@ -94,6 +117,7 @@ export class Scope implements IScope {
+     if (this.name) result += `:${this.name}`;
+ 
+     this.ntemp++;
++    this.frame?.variables.add(result);
+     return result;
+   }
+ 
+@@ -148,3 +172,16 @@ function formatCacheId(op: string, left: IValue, right?: IValue) {
+ function addCacheDependency(scope: IScope, name: string, id: string) {
+   (scope.cacheDependencies[name] ??= []).push(id);
+ }
++
++/**
++ * Marks the variables held by `value` as used outside of the
++ * function that owns `frame`.
++ */
++function captureValue(frame: IStackFrame, value: IValue, depth = 0) {
++  if (value.name) frame.captured.add(value.name);
++  // the members of object literals may be stored in variables of the frame
++  if (!(value instanceof ObjectValue) || depth > 8) return;
++  for (const member of Object.values(value.data)) {
++    if (member) captureValue(frame, member, depth + 1);
++  }
++}
+diff --git a/compiler/src/bin.ts b/compiler/src/bin.ts
+index 1da1053..cf5eca8 100644
+--- a/compiler/src/bin.ts
++++ b/compiler/src/bin.ts
+@@ -74,6 +74,11 @@ yargs(hideBin(process.argv))
+           default: false,
+           describe:
+             "Wether the compiler should preserve or compact variable and function names",
++        })
++        .option("stack-name", {
++          type: "string",
++          describe:
++            "The name of the memory cell or bank used as the call stack of recursive functions",
+         });
+     },
+     argv => {
+@@ -86,6 +91,7 @@ yargs(hideBin(process.argv))
+         return console.log("The out path cannot be the same as the input path");
+       const compiler = new Compiler({
+         compactNames: argv["compact-names"],
++        stackName: argv["stack-name"],
+       });
+       const code = readFileSync(path, "utf8");
+       const [output, error] = compiler.compile(code);
+diff --git a/compiler/src/handlers/Function.ts b/compiler/src/handlers/Function.ts
+index 60c0cab..44b8df5 100644
+--- a/compiler/src/handlers/Function.ts
++++ b/compiler/src/handlers/Function.ts
+@@ -22,6 +22,7 @@ function handleFunctionNode(
+   return [
+     new FunctionValue({
+       scope,
++      node,
+       params: params as es.Identifier[],
+       body,
+       c,
+diff --git a/compiler/src/macros/DynamicArray.ts b/compiler/src/macros/DynamicArray.ts
+index fd45c31..b080029 100644
+--- a/compiler/src/macros/DynamicArray.ts
++++ b/compiler/src/macros/DynamicArray.ts
+@@ -621,6 +621,18 @@ export class DynamicArrayConstructor extends MacroFunction {
+         }
+       }
+ 
++      if (scope.frame) {
++        // the items are read and written by subroutines that live
++        // outside of the function body, so they are always saved
++        // when the function is called recursively
++        const names = values.map(value => value.name as string);
++        if (dynamic) names.push(getLengthName(name));
++        for (const name of names) {
++          scope.frame.variables.add(name);
++          scope.frame.captured.add(name);
++        }
++      }
++
+       if (dynamic) {
+         const lengthStore = new StoreValue(getLengthName(name));
+         pipeInsts(
+diff --git a/compiler/src/types.ts b/compiler/src/types.ts
+index 6e46350..1e86907 100644
+--- a/compiler/src/types.ts
++++ b/compiler/src/types.ts
+@@ -60,6 +60,18 @@ export type THandler<T extends IValue | null = IValue> = (
+  * as well as break and continue statements and they also work as function
+  * bodies.
+  */
++/** Keeps track of the variables that belong to an activation of a recursive function */
++export interface IStackFrame {
++  /** The names of the variables that belong to the frame */
++  variables: Set<string>;
++  /**
++   * The names of the variables of the frame that are used outside
++   * of the body of the function, by nested functions or by the
++   * subroutines of macros (such as dynamic arrays).
++   */
++  captured: Set<string>;
++}
++
+ export interface IScope {
+   /** Every scope except the top level one has a parent */
+   parent: IScope | null;
+@@ -90,6 +102,12 @@ export interface IScope {
+ 
+   /** Tracks the dependency relation beteween values and cached operations */
+   cacheDependencies: Record<string, string[]>;
++  /**
++   * The stack frame of the function that owns this scope.
++   *
++   * Only defined for scopes of functions that are called using the stack.
++   */
++  frame?: IStackFrame;
+   /**
+    * Tells array macros whether to check index access performed.
+    * This field is mutable.
+@@ -105,7 +123,8 @@ export interface IScope {
+    * - it has `this` as it's parent
+    * - independent variable registry
+    * @param name The name of the scope
+-   * @param stacked
++   * @param stacked Whether the function is called using the stack,
++   * if it is, the scope will keep track of the variables in its stack frame
+    */
+   createFunction(name: string, stacked?: boolean): IScope;
+   /** Checks if there is an owner registered with the specified identifier */
+diff --git a/compiler/src/utils/liveness.ts b/compiler/src/utils/liveness.ts
+new file mode 100644
+index 0000000..c4dce45
+--- /dev/null
++++ b/compiler/src/utils/liveness.ts
+@@ -0,0 +1,132 @@
++import {
++  AddressResolver,
++  EJumpKind,
++  EndInstruction,
++  InstructionBase,
++  JumpInstruction,
++  SetCounterInstruction,
++  ZeroSpaceInstruction,
++} from "../instructions";
++import { IInstruction } from "../types";
++import { StoreValue } from "../values/StoreValue";
++
++/**
++ * Maps instruction names to the position of the
++ * argument (opcode included) that they write to.
++ *
++ * Unknown instructions are assumed to only read their arguments,
++ * which is a safe approximation for liveness analysis.
++ */
++const outputArgIndex: Record<string, number> = {
++  set: 1,
++  op: 2,
++  read: 1,
++  sensor: 1,
++  getlink: 1,
++  lookup: 2,
++  packcolor: 1,
++};
++
++function analyzeInstruction(inst: IInstruction) {
++  const reads: string[] = [];
++  const writes: string[] = [];
++
++  if (!(inst instanceof InstructionBase) || inst instanceof AddressResolver)
++    return { reads, writes };
++
++  // hidden instructions are not executed (except for jumps, that are
++  // only hidden when they are redundant, so their behavior is preserved)
++  if (inst.hidden && !(inst instanceof JumpInstruction))
++    return { reads, writes };
++
++  const { args } = inst;
++  const outputIndex =
++    inst instanceof ZeroSpaceInstruction || typeof args[0] !== "string"
++      ? -1
++      : outputArgIndex[args[0]] ?? -1;
++
++  for (let i = 0; i < args.length; i++) {
++    const arg = args[i];
++    if (!(arg instanceof StoreValue)) continue;
++    if (i === outputIndex) writes.push(arg.name);
++    else reads.push(arg.name);
++  }
++  return { reads, writes };
++}
++
++/**
++ * Computes the set of variables that are live after each instruction
++ * of a function body.
++ *
++ * Jumps to addresses outside of `inst` (function calls) and writes to `@counter`
++ * that are not function returns are assumed to eventually come back to the next
++ * instruction, while function returns and `end` instructions leave the body.
++ */
++export function computeLiveOut(inst: IInstruction[]): Set<string>[] {
++  const resolverIndexes = new Map<unknown, number>();
++  inst.forEach((instruction, i) => {
++    if (!(instruction instanceof AddressResolver)) return;
++    for (const bond of instruction.bonds) resolverIndexes.set(bond, i);
++  });
++
++  const successors: number[][] = [];
++  const reads: string[][] = [];
++  const writes: string[][] = [];
++
++  for (let i = 0; i < inst.length; i++) {
++    const instruction = inst[i];
++    const usage = analyzeInstruction(instruction);
++    reads.push(usage.reads);
++    writes.push(usage.writes);
++
++    const next = i + 1 < inst.length ? [i + 1] : [];
++
++    if (
++      instruction instanceof SetCounterInstruction ||
++      instruction instanceof EndInstruction
++    ) {
++      successors.push([]);
++    } else if (instruction instanceof JumpInstruction) {
++      const target = resolverIndexes.get(instruction.address);
++      if (target === undefined) successors.push(next);
++      else if (instruction.args[2] === EJumpKind.Always)
++        successors.push([target]);
++      else successors.push([target, ...next]);
++    } else {
++      // also covers writes to @counter used to call subroutines
++      successors.push(next);
++    }
++  }
++
++  const liveIn: Set<string>[] = inst.map(() => new Set());
++  const liveOut: Set<string>[] = inst.map(() => new Set());
++
++  let changed = true;
++  while (changed) {
++    changed = false;
++    for (let i = inst.length - 1; i >= 0; i--) {
++      const out = liveOut[i];
++      for (const succ of successors[i]) {
++        for (const name of liveIn[succ]) {
++          if (out.has(name)) continue;
++          out.add(name);
++          changed = true;
++        }
++      }
++
++      const live = liveIn[i];
++      for (const name of reads[i]) {
++        if (live.has(name)) continue;
++        live.add(name);
++        changed = true;
++      }
++      for (const name of out) {
++        if (live.has(name) || writes[i].includes(name)) continue;
++        live.add(name);
++        changed = true;
++      }
++    }
++  }
++
++  return liveOut;
++}
+diff --git a/compiler/src/values/FunctionValue.ts b/compiler/src/values/FunctionValue.ts
+index a023673..debfb9a 100644
+--- a/compiler/src/values/FunctionValue.ts
++++ b/compiler/src/values/FunctionValue.ts
+@@ -11,9 +11,12 @@ import { CompilerError } from "../CompilerError";
+ import {
+   AddressResolver,
+   EJumpKind,
++  InstructionBase,
+   JumpInstruction,
++  OperationInstruction,
+   SetCounterInstruction,
+ } from "../instructions";
++import { computeLiveOut } from "../utils/liveness";
+ import {
+   EInstIntent,
+   EMutability,
+@@ -31,6 +34,7 @@ import { VoidValue } from "./VoidValue";
+ import { SenseableValue } from "./SenseableValue";
+ import { LazyValue } from "./LazyValue";
+ import { AssignmentValue } from "./AssignmentValue";
++import { IObjectValueData, ObjectValue } from "./ObjectValue";
+ import {
+   DestructuringValue,
+   TDestructuringMembers,
+@@ -44,12 +48,38 @@ export type TFunctionValueInitParams = (childScope: IScope) => {
+ type FunctionParam = es.Function["params"][number];
+ type TParamValue = SenseableValue | AssignmentValue | DestructuringValue;
+ 
++/**
++ * Placeholder for the instructions that save (or restore) the stack frame
++ * of the callee around a call to a recursive function.
++ *
++ * The variables of the frame can only be known after the whole program
++ * has been compiled, so the placeholders are replaced afterwards.
++ */
++class StackFrameMarker extends InstructionBase {
++  constructor() {
++    super();
++    this.hidden = true;
++  }
++}
++
++/**
++ * A call to a recursive function made by another
++ * function (or itself) of the same recursive cycle.
++ */
++interface IStackCallSite {
++  callee: FunctionValue;
++  save: StackFrameMarker;
++  restore: StackFrameMarker;
++}
++
+ export class FunctionValue extends VoidValue implements IFunctionValue {
+   name: string;
+   mutability = EMutability.constant;
+   macro = true;
+ 
+   scope: IScope;
++  /** The AST node that originated this function */
++  node: es.Function;
+   private childScope!: IScope;
+   private params: FunctionParam[];
+   private paramValues: TParamValue[] = [];
+@@ -59,6 +89,8 @@ export class FunctionValue extends VoidValue implements IFunctionValue {
+     { inst: IInstruction[]; value: TParamValue }
+   > = new Map();
+   private paramOuts: IValue[] = [];
++  /** The names of the variables assigned by each parameter */
++  private paramVariableNames: string[][] = [];
+   private minimumArgumentCount = 0;
+   private maximumArgumentCount = 0;
+   private inst!: IInstruction[];
+@@ -74,15 +106,19 @@ export class FunctionValue extends VoidValue implements IFunctionValue {
+   private inlineEnd?: LiteralValue<number | null>;
+   private bundled = false;
+   private initialized = false;
++  /** Calls made by this function to functions of its own recursive cycle */
++  private stackCallSites: IStackCallSite[] = [];
+ 
+   constructor({
+     scope,
++    node,
+     params,
+     body,
+     c,
+     out,
+   }: {
+     scope: IScope;
++    node: es.Function;
+     body: es.BlockStatement;
+     c: Compiler;
+     params: es.Identifier[];
+@@ -90,6 +126,7 @@ export class FunctionValue extends VoidValue implements IFunctionValue {
+   }) {
+     super();
+     this.scope = scope;
++    this.node = node;
+     this.body = body;
+     this.c = c;
+     this.params = params;
+@@ -100,11 +137,20 @@ export class FunctionValue extends VoidValue implements IFunctionValue {
+     return [new LiteralValue("function"), []];
+   }
+ 
++  /**
++   * Whether this function is part of a recursive cycle,
++   * in which case it is called using the stack and is never inlined.
++   */
++  private get recursive() {
++    return this.c.recursion.isRecursive(this.node);
++  }
++
+   private initScope() {
+-    this.childScope = this.scope.createFunction(this.name);
++    this.childScope = this.scope.createFunction(this.name, this.recursive);
+     this.childScope.function = this;
+ 
+     for (let i = 0; i < this.params.length; i++) {
++      this.paramVariableNames.push([]);
+       const value = this.unwrapParameter(this.params[i]);
+       this.paramValues.push(value);
+       this.paramOuts.push(value.toOut());
+@@ -119,18 +165,25 @@ export class FunctionValue extends VoidValue implements IFunctionValue {
+     if (this.initialized) return;
+     this.initialized = true;
+ 
+-    this.initScope();
++    const { recursion } = this.c;
++    recursion.enter(this);
++    try {
++      this.initScope();
+ 
+-    this.addr = new LiteralValue(null);
+-    this.temp = new SenseableValue(
+-      `${internalPrefix}f${this.name}`,
+-      EMutability.mutable
+-    );
+-    this.ret = new StoreValue(`${internalPrefix}r${this.name}`);
+-    this.inst = [
+-      new AddressResolver(this.addr),
+-      ...this.c.handle(this.childScope, this.body)[1],
+-    ];
++      this.addr = new LiteralValue(null);
++      this.temp = new SenseableValue(
++        `${internalPrefix}f${this.name}`,
++        EMutability.mutable
++      );
++      this.ret = new StoreValue(`${internalPrefix}r${this.name}`);
++      this.childScope.frame?.variables.add(this.ret.name);
++      this.inst = [
++        new AddressResolver(this.addr),
++        ...this.c.handle(this.childScope, this.body)[1],
++      ];
++    } finally {
++      recursion.exit(this);
++    }
+ 
+     if (!endsWithReturn(this, this.inst)) {
+       pipeInsts(this.temp["="](this.scope, new LiteralValue(null)), this.inst);
+@@ -141,6 +194,14 @@ export class FunctionValue extends VoidValue implements IFunctionValue {
+         })
+       );
+     }
++
++    if (this.recursive) {
++      // recursive functions are bundled right away, since they can
++      // be called before their bodies are fully compiled
++      this.childScope.inst.push(...this.inst);
++      this.bundled = true;
++      this.c.recursion.stacked.push(this);
++    }
+   }
+ 
+   private normalReturn(
+@@ -192,6 +253,150 @@ export class FunctionValue extends VoidValue implements IFunctionValue {
+     return [temp, inst];
+   }
+ 
++  /**
++   * Calls a recursive function.
++   *
++   * If the caller is part of the same recursive cycle, a previous activation
++   * of the callee may still be running, so the variables of the callee's stack frame that
++   * it still needs are pushed into the stack before the call, and popped from it afterwards.
++   */
++  private stackCall(
++    scope: IScope,
++    args: IValue[],
++    out?: TEOutput
++  ): TValueInstructions {
++    const { recursion } = this.c;
++    const caller = recursion.current;
++    const inst: IInstruction[] = [];
++
++    // a recursive call may pass the parameters of the callee as arguments,
++    // so their values have to be copied before they get overwritten
++    const assigned = new Set<string>();
++    const values = args.map((arg, i) => {
++      const names = this.paramVariableNames[i] ?? [];
++      // destructured parameters may overwrite their own variables
++      // while reading the members of an object literal
++      const value =
++        arg instanceof StoreValue
++          ? copyAliasedValue(scope, arg, assigned, inst)
++          : copyAliasedValue(
++              scope,
++              arg,
++              new Set([...assigned, ...names]),
++              inst
++            );
++      names.forEach(name => assigned.add(name));
++      return value;
++    });
++
++    let site: IStackCallSite | undefined;
++    if (caller && recursion.inSameCycle(caller.node, this.node)) {
++      site = {
++        callee: this,
++        save: new StackFrameMarker(),
++        restore: new StackFrameMarker(),
++      };
++      caller.stackCallSites.push(site);
++      inst.push(site.save);
++    }
++
++    for (let i = 0; i < this.paramValues.length; i++) {
++      const param = this.paramValues[i];
++      pipeInsts(param["="](scope, values[i] ?? new LiteralValue(null)), inst);
++    }
++
++    const callAddressLiteral = new LiteralValue(null);
++    pipeInsts(this.ret["="](scope, callAddressLiteral), inst);
++    inst.push(
++      new JumpInstruction(this.addr, EJumpKind.Always),
++      new AddressResolver(callAddressLiteral)
++    );
++
++    if (site) inst.push(site.restore);
++
++    // unlike regular calls, the return value can't be used directly
++    // because it is overwritten by other calls to the function
++    const temp = SenseableValue.from(scope, out, EMutability.mutable);
++    pipeInsts(temp["="](scope, this.temp), inst);
++
++    // the callee may have changed any variable that is not restored
++    clearOperationCache(scope);
++
++    return [temp, inst];
++  }
++
++  /**
++   * Computes the variables of the stack frame of this function
++   * that must be saved when another activation of it may start.
++   *
++   * A new activation can only start while the previous one is suspended
++   * at one of its calls to the same recursive cycle, so the variables that
++   * are live after those calls are saved, along with the variables used
++   * outside of the body (by nested functions or macro subroutines).
++   *
++   * Must only be called after the whole program has been compiled.
++   */
++  savedFrameVariables(): string[] {
++    const { frame } = this.childScope;
++    if (!frame) return [];
++
++    const liveOut = computeLiveOut(this.inst);
++    const indexes = new Map(
++      this.inst.map((instruction, i) => [instruction, i])
++    );
++
++    const needed = new Set(frame.captured);
++    for (const site of this.stackCallSites) {
++      const index = indexes.get(site.restore);
++      if (index === undefined) continue;
++      liveOut[index].forEach(name => needed.add(name));
++    }
++
++    return [...frame.variables].filter(name => needed.has(name));
++  }
++
++  /**
++   * Generates the instructions that replace the stack frame
++   * markers of the calls made by this function.
++   *
++   * @param saved The variables saved by each recursive function,
++   * as given by {@link savedFrameVariables}
++   */
++  stackFrameInstructions(
++    saved: Map<FunctionValue, string[]>
++  ): Map<IInstruction, IInstruction[]> {
++    const replacements = new Map<IInstruction, IInstruction[]>();
++    // should be safe, since recursive calls are only allowed when stackName is defined
++    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
++    const stack = new StoreValue(this.c.stackName!, EMutability.constant);
++    const pointer = this.c.stackPointer;
++    const one = new LiteralValue(1);
++
++    for (const site of this.stackCallSites) {
++      const names = saved.get(site.callee) ?? [];
++
++      const push: IInstruction[] = [];
++      const pop: IInstruction[] = [];
++      for (const name of names) {
++        const value = new StoreValue(name);
++        push.push(
++          new InstructionBase("write", value, stack, pointer),
++          new OperationInstruction("add", pointer, pointer, one)
++        );
++        pop.unshift(
++          new OperationInstruction("sub", pointer, pointer, one),
++          new InstructionBase("read", value, stack, pointer)
++        );
++      }
++      push.forEach(i => (i.source = site.save.source));
++      pop.forEach(i => (i.source = site.restore.source));
++
++      replacements.set(site.save, push);
++      replacements.set(site.restore, pop);
++    }
++    return replacements;
++  }
++
+   private inlineReturn(
+     scope: IScope,
+     arg: IValue | null
+@@ -221,11 +426,16 @@ export class FunctionValue extends VoidValue implements IFunctionValue {
+     out?: TEOutput
+   ): TValueInstructions {
+     // create return value
+-    this.inlineTemp = SenseableValue.from(
++    const inlineTemp = SenseableValue.from(
+       this.childScope,
+       out,
+       EMutability.mutable
+     );
++    this.inlineTemp = inlineTemp;
++    // a temporary result created here belongs to the stack frame of the caller,
++    // while an output provided by the caller is either already tracked
++    // (if it is local to the caller) or shared (if it is an outer variable)
++    if (out === undefined) scope.frame?.variables.add(inlineTemp.name);
+ 
+     // make a copy of the function scope
+     const fnScope = this.childScope.copy();
+@@ -241,7 +451,13 @@ export class FunctionValue extends VoidValue implements IFunctionValue {
+ 
+     this.inlineEnd = new LiteralValue(null);
+ 
+-    inst.push(...this.c.handle(fnScope, this.body)[1]);
++    const { recursion } = this.c;
++    recursion.enter(this);
++    try {
++      inst.push(...this.c.handle(fnScope, this.body)[1]);
++    } finally {
++      recursion.exit(this);
++    }
+     this.tryingInline = false;
+ 
+     const returnIndex = inst.findIndex(
+@@ -260,6 +476,7 @@ export class FunctionValue extends VoidValue implements IFunctionValue {
+ 
+   call(scope: IScope, args: IValue[], out?: TEOutput): TValueInstructions {
+     this.ensureInit();
++    this.c.recursion.registerCall(this);
+     const min = this.minimumArgumentCount;
+     const max = this.maximumArgumentCount;
+     if (args.length < min || args.length > max) {
+@@ -272,6 +489,7 @@ export class FunctionValue extends VoidValue implements IFunctionValue {
+       );
+     }
+     validateParameters(args, this.paramValues);
++    if (this.recursive) return this.stackCall(scope, args, out);
+     const inlineCall = this.inlineCall(scope, args, out);
+     hideRedundantJumps(inlineCall[1]);
+     const inlineSize = inlineCall[1].filter(i => !i.hidden).length;
+@@ -282,6 +500,8 @@ export class FunctionValue extends VoidValue implements IFunctionValue {
+   return(scope: IScope, arg: IValue | null): TValueInstructions<IValue | null> {
+     this.ensureInit();
+     if (arg && arg.macro) {
++      if (this.recursive)
++        throw new CompilerError("Recursive functions cannot return macros");
+       this.inline = true;
+       return [null, []];
+     }
+@@ -295,7 +515,18 @@ export class FunctionValue extends VoidValue implements IFunctionValue {
+ 
+   preCall(): readonly IValue[] | undefined {
+     this.ensureInit();
++    const { recursion } = this.c;
++    recursion.registerCall(this);
+     if (this.inline || this.tryingInline) return;
++    // the arguments of recursive functions are evaluated before
++    // the stack frame of the caller is saved, so they can't be
++    // written directly into the parameters
++    if (this.recursive) return;
++    // the parameters of the function don't belong to the stack frame of
++    // a recursive caller, so they could be overwritten by a recursive call
++    // made while evaluating the other arguments
++    const caller = recursion.current;
++    if (caller && recursion.isRecursive(caller.node)) return;
+     return this.paramOuts;
+   }
+ 
+@@ -313,6 +544,8 @@ export class FunctionValue extends VoidValue implements IFunctionValue {
+         const name = nodeName(param, !this.c.compactNames && param.name);
+         const value = new SenseableValue(name, EMutability.mutable);
+         this.childScope.set(param.name, value);
++        this.childScope.frame?.variables.add(name);
++        this.paramVariableNames[this.paramVariableNames.length - 1].push(name);
+         this.paramNames.set(value, param.name);
+ 
+         return value;
+@@ -479,6 +712,47 @@ function endsWithReturn(fun: FunctionValue, inst: IInstruction[]) {
+   return false;
+ }
+ 
++/**
++ * Copies `value` into a temporary variable if it is a store whose name is in `names`.
++ * Object literals are copied (shallowly) if any of their members needs to be copied.
++ */
++function copyAliasedValue(
++  scope: IScope,
++  value: IValue,
++  names: Set<string>,
++  inst: IInstruction[]
++): IValue {
++  if (value instanceof StoreValue) {
++    if (!names.has(value.name)) return value;
++    const temp = SenseableValue.from(scope, undefined, EMutability.mutable);
++    pipeInsts(temp["="](scope, value), inst);
++    return temp;
++  }
++
++  // only plain object literals, other object macros may have custom behavior
++  if (!(value instanceof ObjectValue) || value.constructor !== ObjectValue)
++    return value;
++
++  let data: IObjectValueData | undefined;
++  for (const key of Object.keys(value.data)) {
++    const member = value.data[key];
++    if (!member) continue;
++    const copy = copyAliasedValue(scope, member, names, inst);
++    if (copy === member) continue;
++    data ??= { ...value.data };
++    data[key] = copy;
++  }
++  return data ? new ObjectValue(data) : value;
++}
++
++/** Removes all the cached operations visible from `scope`. */
++function clearOperationCache(scope: IScope) {
++  for (let current: IScope | null = scope; current; current = current.parent) {
++    current.operationCache = {};
++    current.cacheDependencies = {};
++  }
++}
++
+ function validateParameters(args: IValue[], params: IValue[]) {
+   for (let i = 0; i < args.length; i++) {
+     const arg = args[i];
+diff --git a/website/docs/guide/syntax-support.md b/website/docs/guide/syntax-support.md
+index 98a9589..fc5db37 100644
+--- a/website/docs/guide/syntax-support.md
++++ b/website/docs/guide/syntax-support.md
+@@ -172,13 +172,47 @@ Limitations:
+ - Functions can only be bound to constants
+ - No `this` context for any kind of function
+ - Functions cannot act as constructors
+-- No recursion support
++- Recursion requires a stack (see [Recursion](#recursion))
+ - No proper support for closures
+ - No support for generators
+ - No support for `async`/`await`
+ - No support for spread syntax
+ - No support for declaring functions that take tagged template strings.
+ 
++### Recursion
++
++Recursive functions (including mutually recursive ones) are supported, but they
++need a memory cell or bank to be used as a call stack. Its name is set with the `stackName`
++compiler option (or the `--stack-name` flag of the CLI):
++
++```js
++// compiled with the `stackName` option set to "bank1"
++function fib(n) {
++  if (n < 2) return n;
++  return fib(n - 1) + fib(n - 2);
++}
++
++print(fib(10));
++printFlush();
++```
++
++Behavior:
++
++- Each active call keeps its own parameters, local variables (including array macros),
++  partially evaluated expressions and return address. Only the values that a suspended call
++  still needs are pushed into the stack.
++- Functions nested inside a recursive function use the variables of the call that is currently running.
++- Variables declared outside of the recursive functions are shared between all calls.
++- Recursive functions are never inlined.
++- Compiling a recursive call without the `stackName` option is an error.
++
++Limitations:
++
++- The memory used as the stack should not be used for anything else.
++- There is no stack overflow check, so the recursion depth is limited by
++  the size of the memory (64 cells for a memory cell, 512 for a memory bank).
++- Recursive functions cannot return macros.
++
+ ### For loops
+ 
+ You can define the regular style `for` loops:

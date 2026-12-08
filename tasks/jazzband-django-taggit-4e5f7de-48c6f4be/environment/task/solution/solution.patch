@@ -1,0 +1,705 @@
+diff --git a/docs/api.rst b/docs/api.rst
+index 47d899a..c289461 100644
+--- a/docs/api.rst
++++ b/docs/api.rst
+@@ -4,13 +4,14 @@ The API
+ After you've got your ``TaggableManager`` added to your model you can start
+ playing around with the API.
+ 
+-.. class:: TaggableManager([verbose_name="Tags", help_text="A comma-separated list of tags.", through=None, blank=False])
++.. class:: TaggableManager([verbose_name="Tags", help_text="A comma-separated list of tags.", through=None, blank=False, scope=None])
+ 
+     :param verbose_name: The verbose_name for this field.
+     :param help_text: The help_text to be used in forms (including the admin).
+     :param through: The through model, see :doc:`custom_tagging` for more
+         information.
+     :param blank: Controls whether this field is required.
++    :param scope: Selects a relationship when using the built-in through model.
+ 
+     .. method:: add(*tags, through_defaults=None, tag_kwargs=None)
+ 
+@@ -61,10 +62,9 @@ playing around with the API.
+         the list is decorated with a ``similar_tags`` attribute, the number of
+         tags it shares with this object.
+ 
+-        If the model is using generic tagging (the default), this method
+-        searches tagged objects from all classes. If you are querying on a
+-        model with its own tagging through table, only other instances of the
+-        same model will be returned.
++        With the built-in through model, this method searches tagged objects
++        from all classes using the same scope. With a custom through model,
++        the search is limited to that model's through table.
+ 
+     .. method:: names()
+ 
+@@ -92,6 +92,31 @@ playing around with the API.
+               # ... fields here
+               tags = TaggableManager(manager=_CustomTaggableManager)
+ 
++Independent tag fields
++~~~~~~~~~~~~~~~~~~~~~~
++
++Use a different ``scope`` for each independent tag field on a model.
++
++.. code-block:: python
++
++    class Article(models.Model):
++        topics = TaggableManager(scope="topics")
++        audiences = TaggableManager(scope="audiences")
++
++Each field has its own assignments, and all fields use the same tag vocabulary.
++Fields on different models can share a scope. Named scopes require the built-in
++``TaggedItem`` through model and accept strings of up to 100 characters.
++Scope names are compared using the database's collation.
++
++Omitting ``scope`` or passing ``None`` or ``""`` selects the unscoped
++relationship. Upgrading keeps existing assignments in that relationship.
++For scoped fields, reverse lookups on ``Tag`` default to the model name plus
++the field name, such as ``article_topics``. Use ``related_name`` to customize it.
++
++Pass the same scope to ``tagged_object_list`` or set ``scope`` on a view using
++``TagListMixin`` to list objects tagged in that scope. Both views default to the
++unscoped relationship.
++
+ Filtering
+ ~~~~~~~~~
+ 
+diff --git a/taggit/admin.py b/taggit/admin.py
+index 408a3d4..0132458 100644
+--- a/taggit/admin.py
++++ b/taggit/admin.py
+@@ -52,24 +52,11 @@ class TagAdmin(admin.ModelAdmin):
+             form = MergeTagsForm(request.POST)
+             if form.is_valid():
+                 new_tag_name = form.cleaned_data["new_tag_name"]
+-                new_tag, created = Tag.objects.get_or_create(name=new_tag_name)
+                 with transaction.atomic():
++                    new_tag, _ = Tag.objects.get_or_create(name=new_tag_name)
+                     for tag_id in selected_tag_ids:
+                         tag = Tag.objects.get(id=tag_id)
+-                        tagged_items = TaggedItem.objects.filter(tag=tag)
+-                        for tagged_item in tagged_items:
+-                            if TaggedItem.objects.filter(
+-                                tag=new_tag,
+-                                content_type=tagged_item.content_type,
+-                                object_id=tagged_item.object_id,
+-                            ).exists():
+-                                # we have the new tag as well, so we can just
+-                                # remove the tag association
+-                                tagged_item.delete()
+-                            else:
+-                                # point this taggedItem to the new one
+-                                tagged_item.tag = new_tag
+-                                tagged_item.save()
++                        TaggedItem._replace_tag(tag, new_tag)
+ 
+                 self.message_user(request, "Tags have been merged", level="success")
+                 # clear the selected_tag_ids from session after merge is complete
+diff --git a/taggit/management/commands/deduplicate_tags.py b/taggit/management/commands/deduplicate_tags.py
+index a745634..1477815 100644
+--- a/taggit/management/commands/deduplicate_tags.py
++++ b/taggit/management/commands/deduplicate_tags.py
+@@ -33,51 +33,5 @@ class Command(BaseCommand):
+         """
+         Remove a tag by merging it into an existing tag
+         """
+-        # If this ends up very slow for you, please file a ticket!
+-        # This isn't trying to be performant, in order to keep the code simple.
+-        for item in TaggedItem.objects.filter(tag=tag_to_remove):
+-            # if we already have the same association on the model
+-            # (via the existing tag), then we can just remove the
+-            # tagged item.
+-            tag_exists_other = TaggedItem.objects.filter(
+-                tag=existing_tag,
+-                content_type_id=item.content_type_id,
+-                object_id=item.object_id,
+-            ).exists()
+-            if tag_exists_other:
+-                item.delete()
+-            else:
+-                item.tag = existing_tag
+-                item.save()
+-
+-        # this should never trigger, but can never be too sure
+-        assert not TaggedItem.objects.filter(
+-            tag=tag_to_remove
+-        ).exists(), "Tags were not all cleaned up!"
+-
++        TaggedItem._replace_tag(tag_to_remove, existing_tag)
+         tag_to_remove.delete()
+-
+-    def _collect_tagged_items(self, tag, existing_tag, tagged_items_to_update):
+-        for item in TaggedItem.objects.filter(tag=tag):
+-            tagged_items_to_update[(item.content_type_id, item.object_id)].append(
+-                existing_tag.id
+-            )
+-
+-    def _remove_duplicates_and_update(self, tagged_items_to_update):
+-        with transaction.atomic():
+-            for (content_type_id, object_id), tag_ids in tagged_items_to_update.items():
+-                unique_tag_ids = set(tag_ids)
+-                if len(unique_tag_ids) > 1:
+-                    first_tag_id = unique_tag_ids.pop()
+-                    for duplicate_tag_id in unique_tag_ids:
+-                        TaggedItem.objects.filter(
+-                            content_type_id=content_type_id,
+-                            object_id=object_id,
+-                            tag_id=duplicate_tag_id,
+-                        ).delete()
+-
+-                    TaggedItem.objects.filter(
+-                        content_type_id=content_type_id,
+-                        object_id=object_id,
+-                        tag_id=first_tag_id,
+-                    ).update(tag_id=first_tag_id)
+diff --git a/taggit/managers.py b/taggit/managers.py
+index cf8e340..690d400 100644
+--- a/taggit/managers.py
++++ b/taggit/managers.py
+@@ -13,7 +13,10 @@ from django.db.models.fields.related import (
+     RelatedField,
+     lazy_related_operation,
+ )
++from django.db.models.fields.related_lookups import RelatedExact, RelatedIn
++from django.db.models.lookups import Exact, In, IsNull
+ from django.db.models.query_utils import PathInfo
++from django.db.models.sql.where import WhereNode
+ from django.utils.functional import cached_property
+ from django.utils.text import capfirst
+ from django.utils.translation import gettext_lazy as _
+@@ -23,49 +26,55 @@ from taggit.models import (
+     CommonGenericTaggedItemBase,
+     GenericUUIDTaggedItemBase,
+     TaggedItem,
++    _normalize_scope,
+ )
+ from taggit.utils import require_instance_manager
+ 
+ 
+-class ExtraJoinRestriction:
+-    """
+-    An extra restriction used for contenttype restriction in joins.
+-    """
++class _ScopeExact(Exact):
++    def as_sql(self, compiler, connection):
++        # The empty scope is stored as NULL on Oracle.
++        if self.rhs == "" and connection.features.interprets_empty_strings_as_nulls:
++            return IsNull(self.lhs, True).as_sql(compiler, connection)
++        return super().as_sql(compiler, connection)
+ 
+-    contains_aggregate = False
+-    contains_over_clause = False
+ 
+-    def __init__(self, alias, col, content_types):
+-        self.alias = alias
+-        self.col = col
+-        self.content_types = content_types
++class _ScopedTagRelation(models.ForeignObject):
++    """Join from Tag to the assignments belonging to one TaggableManager."""
+ 
+-    def as_sql(self, compiler, connection):
+-        qn = compiler.quote_name_unless_alias
+-        if len(self.content_types) == 1:
+-            extra_where = f"{qn(self.alias)}.{qn(self.col)} = %s"
+-        else:
+-            extra_where = "{}.{} IN ({})".format(
+-                qn(self.alias), qn(self.col), ",".join(["%s"] * len(self.content_types))
+-            )
+-        return extra_where, self.content_types
++    def __init__(self, tag_field, taggable_field):
++        super().__init__(
++            tag_field.remote_field.model,
++            models.DO_NOTHING,
++            from_fields=[tag_field.name],
++            to_fields=[tag_field.target_field.name],
++        )
++        self.model = tag_field.model
++        self.opts = self.model._meta
++        self.taggable_field = taggable_field
++
++    def get_extra_restriction(self, alias, related_alias):
++        return self.taggable_field.get_extra_restriction(alias, related_alias)
+ 
+-    def relabel_aliases(self, change_map):
+-        self.alias = change_map.get(self.alias, self.alias)
+ 
+-    def clone(self):
+-        return type(self)(self.alias, self.col, self.content_types[:])
++def _scope_filter(through, scope):
++    if through._meta.concrete_model is TaggedItem:
++        return {"scope": scope}
++    return {}
+ 
+ 
+ class _TaggableManager(models.Manager):
+     # TODO investigate whether we can use a RelatedManager instead of all this stuff
+     # to take advantage of all the Django goodness
+-    def __init__(self, through, model, instance, prefetch_cache_name, ordering=None):
++    def __init__(
++        self, through, model, instance, prefetch_cache_name, ordering=None, scope=""
++    ):
+         super().__init__()
+         self.through = through
+         self.model = model
+         self.instance = instance
+         self.prefetch_cache_name = prefetch_cache_name
++        self.scope = scope
+ 
+         if ordering is not None:
+             self.ordering = ordering
+@@ -87,7 +96,9 @@ class _TaggableManager(models.Manager):
+         try:
+             return self.instance._prefetched_objects_cache[self.prefetch_cache_name]
+         except (AttributeError, KeyError):
+-            kwargs = extra_filters if extra_filters else {}
++            kwargs = dict(extra_filters or {})
++            if self.through._meta.concrete_model is TaggedItem:
++                kwargs[f"{self.through.tag_relname()}__scope"] = self.scope
+             return self.through.tags_for(self.model, self.instance, **kwargs).order_by(
+                 *self.ordering
+             )
+@@ -161,7 +172,10 @@ class _TaggableManager(models.Manager):
+         )
+ 
+     def _lookup_kwargs(self):
+-        return self.through.lookup_kwargs(self.instance)
++        return {
++            **self.through.lookup_kwargs(self.instance),
++            **_scope_filter(self.through, self.scope),
++        }
+ 
+     def _remove_prefetched_objects(self):
+         prefetch_cache = getattr(self.instance, "_prefetched_objects_cache", None)
+@@ -177,13 +191,20 @@ class _TaggableManager(models.Manager):
+ 
+         tag_objs = self._to_tag_model_instances(tags, tag_kwargs)
+         new_ids = {t.pk for t in tag_objs}
++        lookup_kwargs = self._lookup_kwargs()
++        if through_defaults:
++            # get_or_create() gives defaults precedence over lookup values.
++            through_defaults = {
++                **through_defaults,
++                **_scope_filter(self.through, self.scope),
++            }
+ 
+         # NOTE: can we hardcode 'tag_id' here or should the column name be got
+         # dynamically from somewhere?
+         vals = (
+             self.through._default_manager.using(db)
+             .values_list("tag_id", flat=True)
+-            .filter(**self._lookup_kwargs())
++            .filter(**lookup_kwargs)
+         )
+ 
+         new_ids = new_ids - set(vals)
+@@ -200,7 +221,7 @@ class _TaggableManager(models.Manager):
+ 
+         for tag in tag_objs:
+             self.through._default_manager.using(db).get_or_create(
+-                tag=tag, **self._lookup_kwargs(), defaults=through_defaults
++                tag=tag, **lookup_kwargs, defaults=through_defaults
+             )
+ 
+         signals.m2m_changed.send(
+@@ -422,8 +443,9 @@ class _TaggableManager(models.Manager):
+     @require_instance_manager
+     def similar_objects(self):
+         lookup_kwargs = self._lookup_kwargs()
+-        lookup_keys = sorted(lookup_kwargs)
+-        qs = self.through.objects.values(*lookup_kwargs.keys())
++        scope_filter = _scope_filter(self.through, self.scope)
++        lookup_keys = sorted(lookup_kwargs.keys() - scope_filter.keys())
++        qs = self.through.objects.filter(**scope_filter).values(*lookup_keys)
+         qs = qs.annotate(n=models.Count("pk"))
+         qs = qs.exclude(**lookup_kwargs)
+         qs = qs.filter(tag__in=self.all())
+@@ -484,10 +506,35 @@ class TaggableManager(RelatedField):
+         to=None,
+         ordering=None,
+         manager=_TaggableManager,
++        scope=None,
+     ):
+         self.through = through or TaggedItem
++        self.scope = _normalize_scope(scope)
++        if self.scope:
++            through_label = (
++                self.through.lower()
++                if isinstance(self.through, str)
++                else self.through._meta.label_lower
++            )
++            if through_label != TaggedItem._meta.label_lower:
++                raise ValueError(
++                    "A tag scope requires the built-in TaggedItem through model."
++                )
+ 
+-        rel = ManyToManyRel(self, to, related_name=related_name, through=self.through)
++        # Django uses through_fields to identify duplicate relationships.
++        # A scoped generic relationship is identified by its columns and scope.
++        through_fields = (
++            ("tag", "object_id", "content_type", "scope", self.scope)
++            if self.scope
++            else None
++        )
++        rel = ManyToManyRel(
++            self,
++            to,
++            related_name=related_name,
++            through=self.through,
++            through_fields=through_fields,
++        )
+ 
+         super().__init__(
+             verbose_name=verbose_name,
+@@ -496,6 +543,7 @@ class TaggableManager(RelatedField):
+             null=True,
+             serialize=False,
+             rel=rel,
++            related_name=related_name if self.scope else None,
+         )
+ 
+         self.ordering = ordering
+@@ -508,12 +556,14 @@ class TaggableManager(RelatedField):
+                 "%s objects need to have a primary key value "
+                 "before you can access their tags." % model.__name__
+             )
++        scope_kwargs = {"scope": self.scope} if self.scope else {}
+         return self.manager(
+             through=self.through,
+             model=model,
+             instance=instance,
+             prefetch_cache_name=self.name,
+             ordering=self.ordering,
++            **scope_kwargs,
+         )
+ 
+     def deconstruct(self):
+@@ -537,11 +587,14 @@ class TaggableManager(RelatedField):
+         related_model = rel.model
+         if isinstance(related_model, str):
+             kwargs["to"] = related_model
+-        else:
++        elif related_model is not None:
+             kwargs["to"] = "{}.{}".format(
+                 related_model._meta.app_label, related_model._meta.object_name
+             )
+ 
++        if self.scope:
++            kwargs["scope"] = self.scope
++
+         return name, path, args, kwargs
+ 
+     def contribute_to_class(self, cls, name):
+@@ -552,6 +605,8 @@ class TaggableManager(RelatedField):
+         cls._meta.add_field(self)
+         setattr(cls, name, self)
+         if not cls._meta.abstract:
++            if self.scope and self.remote_field.related_name is None:
++                self.remote_field.related_name = f"{cls._meta.model_name}_{name}"
+             if isinstance(self.remote_field.model, str):
+ 
+                 def resolve_related_class(cls, model, field):
+@@ -586,19 +641,33 @@ class TaggableManager(RelatedField):
+                 "tag"
+             ).remote_field.model
+ 
+-        if self.use_gfk:
+-            tagged_items = GenericRelation(self.through)
+-            tagged_items.contribute_to_class(cls, "tagged_items")
++        # Wait for Django to copy inherited relations before adding one.
++        lazy_related_operation(self._finish_through_setup, cls)
+ 
+-        for rel in cls._meta.local_many_to_many:
++    def _finish_through_setup(self, cls):
++        fields = cls._meta.many_to_many if self.scope else cls._meta.local_many_to_many
++        for rel in fields:
+             if rel == self or not isinstance(rel, TaggableManager):
+                 continue
+-            if rel.through == self.through:
++            if rel.through == self.through and rel.scope == self.scope:
++                if self.scope:
++                    raise ValueError(
++                        "You can't have two TaggableManagers with the same scope."
++                    )
+                 raise ValueError(
+                     "You can't have two TaggableManagers with the"
+                     " same through model."
+                 )
+ 
++        # One reverse generic relation collects the through rows for object deletion.
++        if self.use_gfk and not any(
++            isinstance(field, GenericRelation)
++            and field.name == "tagged_items"
++            and field.remote_field.model is self.through
++            for field in cls._meta.private_fields
++        ):
++            GenericRelation(self.through).contribute_to_class(cls, "tagged_items")
++
+     def save_form_data(self, instance, value):
+         getattr(instance, self.name).set(value)
+ 
+@@ -615,7 +684,8 @@ class TaggableManager(RelatedField):
+         if obj.pk is None:
+             return []
+         qs = self.through.objects.select_related("tag").filter(
+-            **self.through.lookup_kwargs(obj)
++            **self.through.lookup_kwargs(obj),
++            **_scope_filter(self.through, self.scope),
+         )
+         return [ti.tag for ti in qs]
+ 
+@@ -689,7 +759,7 @@ class TaggableManager(RelatedField):
+                     self.remote_field,
+                     True,
+                     False,
+-                    filtered_relation,
++                    None,
+                 )
+             ]
+             if not filtered_relation:
+@@ -699,19 +769,18 @@ class TaggableManager(RelatedField):
+                     filtered_relation=filtered_relation
+                 )
+         else:
+-            if not filtered_relation:
+-                join1infos = linkfield.reverse_path_infos
+-            else:
+-                join1infos = linkfield.get_reverse_path_info(
+-                    filtered_relation=filtered_relation
+-                )
++            if self.through._meta.concrete_model is TaggedItem:
++                # Reverse lookups must use separate through joins, even when
++                # they start from the same Tag and use the same through table.
++                linkfield = self._scoped_tag_relation
++            join1infos = linkfield.reverse_path_infos
+             join2infos = [
+                 PathInfo(
+                     opts,
+                     self.model._meta,
+                     [from_field],
+                     self,
+-                    True,
++                    False,
+                     False,
+                     filtered_relation,
+                 )
+@@ -720,6 +789,10 @@ class TaggableManager(RelatedField):
+         pathinfos.extend(join2infos)
+         return pathinfos
+ 
++    @cached_property
++    def _scoped_tag_relation(self):
++        return _ScopedTagRelation(self.through._meta.get_field("tag"), self)
++
+     def get_path_info(self, filtered_relation=None):
+         if self.use_gfk:
+             return self._get_gfk_case_path_info(
+@@ -773,12 +846,21 @@ class TaggableManager(RelatedField):
+             )
+ 
+     def get_extra_restriction(self, alias, related_alias):
+-        extra_col = self.through._meta.get_field("content_type").column
++        through_opts = self.through._meta
++        content_type = through_opts.get_field("content_type").get_col(related_alias)
+         content_type_ids = [
+             ContentType.objects.get_for_model(subclass).pk
+             for subclass in _get_subclasses(self.model)
+         ]
+-        return ExtraJoinRestriction(related_alias, extra_col, content_type_ids)
++        if len(content_type_ids) == 1:
++            condition = Exact(content_type, content_type_ids[0])
++        else:
++            condition = In(content_type, content_type_ids)
++        restrictions = [condition]
++        if through_opts.concrete_model is TaggedItem:
++            scope = through_opts.get_field("scope").get_col(related_alias)
++            restrictions.append(_ScopeExact(scope, self.scope))
++        return WhereNode(restrictions)
+ 
+     def get_reverse_joining_columns(self):
+         # RemovedInDjango60Warning
+@@ -797,6 +879,10 @@ class TaggableManager(RelatedField):
+         return [self.related_fields[0][1]]
+ 
+ 
++TaggableManager.register_lookup(RelatedExact)
++TaggableManager.register_lookup(RelatedIn)
++
++
+ def _get_subclasses(model):
+     subclasses = [model]
+     for field in model._meta.get_fields():
+diff --git a/taggit/migrations/0007_taggeditem_scope.py b/taggit/migrations/0007_taggeditem_scope.py
+new file mode 100644
+index 0000000..b3b1be3
+--- /dev/null
++++ b/taggit/migrations/0007_taggeditem_scope.py
+@@ -0,0 +1,46 @@
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++    dependencies = [
++        (
++            "taggit",
++            "0006_rename_taggeditem_content_type_object_id_taggit_tagg_content_8fc721_idx",
++        ),
++    ]
++
++    operations = [
++        # 0006 added the name to the migration state even when the index
++        # already had that name in the database. SQLite recreates all indexes
++        # from the state when rebuilding the table, so keep only one entry.
++        migrations.SeparateDatabaseAndState(
++            state_operations=[
++                migrations.RemoveIndex(
++                    model_name="taggeditem", name="taggit_tagg_content_8fc721_idx"
++                ),
++                migrations.AddIndex(
++                    model_name="taggeditem",
++                    index=models.Index(
++                        fields=["content_type", "object_id"],
++                        name="taggit_tagg_content_8fc721_idx",
++                    ),
++                ),
++            ],
++        ),
++        migrations.AddField(
++            model_name="taggeditem",
++            name="scope",
++            field=models.CharField(blank=True, default="", max_length=100),
++        ),
++        migrations.AddConstraint(
++            model_name="taggeditem",
++            constraint=models.UniqueConstraint(
++                fields=("content_type", "object_id", "scope", "tag"),
++                name="taggit_taggeditem_scope_uniq",
++            ),
++        ),
++        migrations.RemoveConstraint(
++            model_name="taggeditem",
++            name="taggit_taggeditem_content_type_id_object_id_tag_id_4bb97a8e_uniq",
++        ),
++    ]
+diff --git a/taggit/models.py b/taggit/models.py
+index 091d733..d551bf9 100644
+--- a/taggit/models.py
++++ b/taggit/models.py
+@@ -7,6 +7,8 @@ from django.utils.translation import gettext
+ from django.utils.translation import gettext_lazy as _
+ from django.utils.translation import pgettext_lazy
+ 
++SCOPE_MAX_LENGTH = 100
++
+ try:
+     from unidecode import unidecode
+ except ImportError:
+@@ -207,7 +209,19 @@ class GenericUUIDTaggedItemBase(CommonGenericTaggedItemBase):
+         abstract = True
+ 
+ 
++def _normalize_scope(scope):
++    if scope is None:
++        return ""
++    if not isinstance(scope, str):
++        raise TypeError("A tag scope must be a string or None.")
++    if len(scope) > SCOPE_MAX_LENGTH:
++        raise ValueError(f"A tag scope cannot exceed {SCOPE_MAX_LENGTH} characters.")
++    return scope
++
++
+ class TaggedItem(GenericTaggedItemBase, TaggedItemBase):
++    scope = models.CharField(max_length=SCOPE_MAX_LENGTH, blank=True, default="")
++
+     class Meta:
+         verbose_name = _("tagged item")
+         verbose_name_plural = _("tagged items")
+@@ -220,7 +234,24 @@ class TaggedItem(GenericTaggedItemBase, TaggedItemBase):
+ 
+         constraints = [
+             models.UniqueConstraint(
+-                fields=("content_type", "object_id", "tag"),
+-                name="taggit_taggeditem_content_type_id_object_id_tag_id_4bb97a8e_uniq",
++                fields=("content_type", "object_id", "scope", "tag"),
++                name="taggit_taggeditem_scope_uniq",
+             )
+         ]
++
++    @classmethod
++    def _replace_tag(cls, old_tag, new_tag):
++        if old_tag == new_tag:
++            return
++
++        for item in cls.objects.filter(tag=old_tag):
++            if cls.objects.filter(
++                tag=new_tag,
++                content_type_id=item.content_type_id,
++                object_id=item.object_id,
++                scope=item.scope,
++            ).exists():
++                item.delete()
++            else:
++                item.tag = new_tag
++                item.save(update_fields=["tag"])
+diff --git a/taggit/serializers.py b/taggit/serializers.py
+index 69b21a9..c5cdbb8 100644
+--- a/taggit/serializers.py
++++ b/taggit/serializers.py
+@@ -135,10 +135,11 @@ class TaggitSerializer(serializers.Serializer):
+     def _pop_tags(self, validated_data):
+         to_be_tagged = {}
+ 
+-        for key in self.fields.keys():
+-            field = self.fields[key]
+-            if isinstance(field, TagListSerializerField):
+-                if key in validated_data:
+-                    to_be_tagged[key] = validated_data.pop(key)
++        for field in self.fields.values():
++            if (
++                isinstance(field, TagListSerializerField)
++                and field.source in validated_data
++            ):
++                to_be_tagged[field.source] = validated_data.pop(field.source)
+ 
+         return (to_be_tagged, validated_data)
+diff --git a/taggit/views.py b/taggit/views.py
+index 5a43de0..25a6c4d 100644
+--- a/taggit/views.py
++++ b/taggit/views.py
+@@ -2,10 +2,10 @@ from django.contrib.contenttypes.models import ContentType
+ from django.shortcuts import get_object_or_404
+ from django.views.generic.list import ListView
+ 
+-from taggit.models import Tag, TaggedItem
++from taggit.models import Tag, TaggedItem, _normalize_scope
+ 
+ 
+-def tagged_object_list(request, slug, queryset, **kwargs):
++def tagged_object_list(request, slug, queryset, scope=None, **kwargs):
+     if callable(queryset):
+         queryset = queryset()
+     kwargs["slug"] = slug
+@@ -14,11 +14,12 @@ def tagged_object_list(request, slug, queryset, **kwargs):
+         (TagListMixin, ListView),
+         {"model": queryset.model, "queryset": queryset},
+     )
+-    return tag_list_view.as_view()(request, **kwargs)
++    return tag_list_view.as_view(scope=scope)(request, **kwargs)
+ 
+ 
+ class TagListMixin:
+     tag_suffix = "_tag"
++    scope = None
+ 
+     def dispatch(self, request, *args, **kwargs):
+         slug = kwargs.pop("slug")
+@@ -29,7 +30,9 @@ class TagListMixin:
+         qs = super().get_queryset(**kwargs)
+         return qs.filter(
+             pk__in=TaggedItem.objects.filter(
+-                tag=self.tag, content_type=ContentType.objects.get_for_model(qs.model)
++                tag=self.tag,
++                content_type=ContentType.objects.get_for_model(qs.model),
++                scope=_normalize_scope(self.scope),
+             ).values_list("object_id", flat=True)
+         )
+ 

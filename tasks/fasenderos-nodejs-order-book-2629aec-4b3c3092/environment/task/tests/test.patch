@@ -1,0 +1,914 @@
+diff --git a/test/decimal-conditional.test.ts b/test/decimal-conditional.test.ts
+new file mode 100644
+index 0000000..a1fabec
+--- /dev/null
++++ b/test/decimal-conditional.test.ts
+@@ -0,0 +1,39 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import { OrderBook, Side } from "../src/index";
++
++void test("decimal market reports the exact partial fill of an activated OCO stop", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	const placeAsk = (id: string, price: string, size: string) => {
++		assert.equal(book.limit({ id, side: Side.SELL, price, size }).err, null);
++	};
++
++	placeAsk("warm-up", "1", "0.1");
++	assert.equal(book.market({ side: Side.BUY, size: "0.1" }).err, null);
++	assert.equal(
++		book.oco({
++			id: "pair",
++			side: Side.BUY,
++			price: "0.95",
++			stopPrice: "1.05",
++			stopLimitPrice: "1.15",
++			size: "900719925474099.3",
++		}).err,
++		null,
++	);
++	placeAsk("trigger", "1.05", "0.1");
++	placeAsk("next", "1.15", "900719925474099.2");
++
++	// The market order takes the entire trigger ask. Only the activated
++	// stop-limit order trades partially.
++	const result = book.market({ side: Side.BUY, size: "0.1" });
++	assert.equal(result.err, null);
++	assert.deepEqual(
++		{
++			id: result.partial?.id,
++			remaining: result.partial?.size,
++			filled: result.partialQuantityProcessed,
++		},
++		{ id: "pair", remaining: "0.1", filled: "900719925474099.2" },
++	);
++});
+diff --git a/test/decimal-matching.test.ts b/test/decimal-matching.test.ts
+new file mode 100644
+index 0000000..26b16ad
+--- /dev/null
++++ b/test/decimal-matching.test.ts
+@@ -0,0 +1,396 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import { ErrorCodes } from "../src/errors";
++import { OrderBook, OrderType, Side } from "../src/index";
++import { TimeInForce } from "../src/types";
++
++type DecimalBook = ReturnType<typeof OrderBook.decimal>;
++
++const lowerPrice = "9007199254740992";
++const higherPrice = "9007199254740992.05";
++const largeSize = "900719925474099.2";
++const oneLotMore = "900719925474099.3";
++
++function place(
++	book: DecimalBook,
++	side: Side,
++	id: string,
++	price: string,
++	size: string,
++) {
++	assert.equal(book.limit({ side, id, price, size }).err, null);
++}
++
++function completedPrice(result: ReturnType<DecimalBook["limit"]>, id: string) {
++	assert.equal(result.err, null);
++	return result.done
++		.filter((order) => order.type === OrderType.LIMIT)
++		.find((order) => order.id === id)?.price;
++}
++
++void test("decimal FOK buy clears two fractional asks at its limit", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.SELL, "first", "1.05", "0.1");
++	place(book, Side.SELL, "second", "1.05", "0.2");
++
++	const result = book.limit({
++		id: "buy",
++		side: Side.BUY,
++		price: "1.05",
++		size: "0.3",
++		timeInForce: TimeInForce.FOK,
++	});
++	assert.equal(result.err, null);
++	assert.equal(result.quantityLeft, "0");
++	assert.deepEqual(book.depth(), [[], []]);
++});
++
++void test("decimal FOK sell sums large lot counts across bid levels", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.BUY, "best", "1.05", largeSize);
++	place(book, Side.BUY, "next", "1", "0.1");
++
++	const result = book.limit({
++		id: "sell",
++		side: Side.SELL,
++		price: "1",
++		size: oneLotMore,
++		timeInForce: TimeInForce.FOK,
++	});
++	assert.equal(result.err, null);
++	assert.equal(result.quantityLeft, "0");
++	assert.deepEqual(book.depth(), [[], []]);
++});
++
++void test("decimal FOK buy leaves all liquidity when one required lot is outside its price cap", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.SELL, "within", lowerPrice, largeSize);
++	place(book, Side.SELL, "outside", higherPrice, "0.1");
++	const before = structuredClone(book.depth());
++
++	const result = book.limit({
++		id: "buy",
++		side: Side.BUY,
++		price: lowerPrice,
++		size: oneLotMore,
++		timeInForce: TimeInForce.FOK,
++	});
++	assert.equal(result.err?.code, ErrorCodes.LIMIT_ORDER_FOK_NOT_FILLABLE);
++	assert.deepEqual(book.depth(), before);
++});
++
++void test("decimal IOC reports its exact remainder and leaves it off the book", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.SELL, "ask", "1.05", "0.2");
++
++	const result = book.limit({
++		id: "buy",
++		side: Side.BUY,
++		price: "1.05",
++		size: "0.3",
++		timeInForce: TimeInForce.IOC,
++	});
++	assert.equal(result.err, null);
++	assert.equal(result.quantityLeft, "0.1");
++	assert.deepEqual(book.depth(), [[], []]);
++});
++
++void test("decimal GTC partial taker splits its filled and resting lots exactly", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.SELL, "ask", "1", "0.2");
++
++	const result = book.limit({
++		id: "buy",
++		side: Side.BUY,
++		price: "1.0500",
++		size: "0.300",
++	});
++	assert.equal(result.err, null);
++	assert.equal(result.quantityLeft, "0.1");
++	assert.equal(result.partialQuantityProcessed, "0.2");
++	const resting = book.order("buy");
++	assert.deepEqual(
++		[resting?.price, resting?.size, resting?.makerQty, resting?.takerQty],
++		["1.05", "0.1", "0.1", "0.2"],
++	);
++});
++
++void test("decimal market sell returns the unfilled lot after exhausting the bids", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.BUY, "best", "1.05", "0.1");
++	place(book, Side.BUY, "next", "1", "0.2");
++
++	const result = book.market({ side: Side.SELL, size: "0.4" });
++	assert.equal(result.err, null);
++	assert.equal(result.quantityLeft, "0.1");
++	assert.deepEqual(book.depth(), [[], []]);
++});
++
++void test("decimal partial maker keeps one lot after a fill beyond the safe integer range", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.SELL, "ask", "1.05", oneLotMore);
++
++	const result = book.market({ side: Side.BUY, size: largeSize });
++	assert.equal(result.err, null);
++	assert.equal(result.partialQuantityProcessed, largeSize);
++	assert.equal(result.partial?.size, "0.1");
++	assert.deepEqual(book.depth(), [[["1.05", "0.1"]], []]);
++});
++
++void test("decimal equivalent price spellings share a level and match in entry order", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.SELL, "first", "1.0500", "0.20");
++	place(book, Side.SELL, "second", "1.05", "0.1");
++	assert.deepEqual(book.depth(), [[["1.05", "0.3"]], []]);
++
++	assert.equal(book.market({ side: Side.BUY, size: "0.1" }).err, null);
++	assert.equal(book.order("first")?.size, "0.1");
++	assert.equal(book.order("second")?.size, "0.1");
++});
++
++void test("decimal market buy prefers the cheaper of adjacent large price ticks", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.SELL, "higher", higherPrice, "0.1");
++	place(book, Side.SELL, "lower", lowerPrice, "0.1");
++
++	const result = book.market({ side: Side.BUY, size: "0.1" });
++	assert.equal(result.err, null);
++	assert.equal(book.order("lower"), undefined);
++	assert.equal(book.order("higher")?.price, higherPrice);
++});
++
++void test("decimal market sell prefers the higher of adjacent large price ticks", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.BUY, "lower", lowerPrice, "0.1");
++	place(book, Side.BUY, "higher", higherPrice, "0.1");
++
++	const result = book.market({ side: Side.SELL, size: "0.1" });
++	assert.equal(result.err, null);
++	assert.equal(book.marketPrice, higherPrice);
++	assert.equal(book.order("lower")?.price, lowerPrice);
++});
++
++void test("decimal buy quote adds a full and a partial level below the tick precision", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.SELL, "next", "1.15", "0.4");
++	place(book, Side.SELL, "best", "1.05", "0.1");
++	const before = structuredClone(book.depth());
++
++	const quote = book.calculateMarketPrice(Side.BUY, "0.300");
++	assert.equal(quote.err, null);
++	assert.equal(quote.price, "0.335"); // 1.05 × 0.1 + 1.15 × 0.2
++	assert.deepEqual(book.depth(), before);
++});
++
++void test("decimal sell quote returns exact available proceeds when there are too few bids", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.BUY, "best", "1.15", "0.1");
++	place(book, Side.BUY, "next", "1.05", "0.2");
++
++	const quote = book.calculateMarketPrice(Side.SELL, "0.4");
++	assert.equal(quote.err?.code, ErrorCodes.INSUFFICIENT_QUANTITY);
++	assert.equal(quote.price, "0.325"); // 1.15 × 0.1 + 1.05 × 0.2
++});
++
++void test("decimal quote keeps every digit of a large price times a large quantity", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.SELL, "ask", higherPrice, "900719925474099.4");
++
++	const quote = book.calculateMarketPrice(Side.BUY, oneLotMore);
++	assert.equal(quote.err, null);
++	// 9007199254740992.05 × 900719925474099.3
++	assert.equal(quote.price, "8112963841460669115334822262210.565");
++});
++
++void test("decimal quote retains very small products in plain decimal notation", () => {
++	const book = OrderBook.decimal(
++		"0.000000000000000007",
++		"0.0000000000000000003",
++	);
++	place(
++		book,
++		Side.SELL,
++		"ask",
++		"0.000000000000000021",
++		"0.0000000000000000012",
++	);
++
++	const quote = book.calculateMarketPrice(Side.BUY, "0.0000000000000000009");
++	assert.equal(quote.err, null);
++	assert.equal(quote.price, "0.0000000000000000000000000000000000189");
++});
++
++void test("decimal quote uses the remaining maker volume after a partial fill", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.SELL, "ask", "1.10", "0.4");
++	assert.equal(book.market({ side: Side.BUY, size: "0.1" }).err, null);
++
++	const quote = book.calculateMarketPrice(Side.BUY, "0.4");
++	assert.equal(quote.err?.code, ErrorCodes.INSUFFICIENT_QUANTITY);
++	assert.equal(quote.price, "0.33"); // 1.1 × 0.3
++});
++
++void test("decimal order lookup returns canonical amounts on a non-unit grid", () => {
++	const book = OrderBook.decimal("0.1250", "0.0200");
++	const result = book.createOrder({
++		type: OrderType.LIMIT,
++		side: Side.SELL,
++		id: "ask",
++		price: "12.62500",
++		size: "2.0000",
++	});
++	assert.equal(result.err, null);
++	const resting = book.order("ask");
++	assert.deepEqual([resting?.price, resting?.size], ["12.625", "2"]);
++});
++
++void test("decimal cancel returns the exact remaining order amounts", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.BUY, "bid", "1.1000", "0.300");
++	assert.equal(book.market({ side: Side.SELL, size: "0.1" }).err, null);
++
++	const removed = book.cancel("bid")?.order;
++	assert.deepEqual([removed?.price, removed?.size], ["1.1", "0.2"]);
++	assert.deepEqual(book.depth(), [[], []]);
++});
++
++void test("decimal price-only modification moves an order to an adjacent large tick", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.BUY, "first", lowerPrice, "0.2");
++	place(book, Side.BUY, "repriced", lowerPrice, "0.1");
++	assert.equal(book.modify("repriced", { price: higherPrice }).err, null);
++
++	assert.equal(book.market({ side: Side.SELL, size: "0.1" }).err, null);
++	assert.equal(book.order("repriced"), undefined);
++	assert.equal(book.order("first")?.size, "0.2");
++});
++
++void test("decimal size-only modification puts the amended order behind its peers", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.SELL, "amended", "1.05", "0.1");
++	place(book, Side.SELL, "peer", "1.05", "0.1");
++	assert.equal(book.modify("amended", { size: "0.200" }).err, null);
++
++	assert.equal(book.market({ side: Side.BUY, size: "0.1" }).err, null);
++	assert.equal(book.order("peer"), undefined);
++	assert.equal(book.order("amended")?.size, "0.2");
++});
++
++void test("decimal stop triggers at its large tick after staying dormant one tick below", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.SELL, "below", lowerPrice, "0.1");
++	place(book, Side.SELL, "trigger", higherPrice, "0.1");
++	place(book, Side.SELL, "above", "9007199254740992.1", "0.1");
++	assert.equal(
++		book.stopMarket({
++			id: "stop",
++			side: Side.BUY,
++			size: "0.1",
++			stopPrice: higherPrice,
++		}).err,
++		null,
++	);
++
++	const before = book.market({ side: Side.BUY, size: "0.1" });
++	assert.equal(before.err, null);
++	assert.deepEqual(before.activated, []);
++	const at = book.market({ side: Side.BUY, size: "0.1" });
++	assert.equal(at.err, null);
++	assert.deepEqual(
++		at.activated.map(({ id }) => id),
++		["stop"],
++	);
++});
++
++void test("decimal sell average rounds a half tick up at adjacent large prices", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.BUY, "higher", higherPrice, "0.1");
++	place(book, Side.BUY, "lower", lowerPrice, "0.1");
++
++	const result = book.limit({
++		id: "sell",
++		side: Side.SELL,
++		price: lowerPrice,
++		size: "0.2",
++	});
++	assert.equal(completedPrice(result, "sell"), higherPrice);
++});
++
++for (const { name, lowerSize, higherSize, expected } of [
++	{
++		name: "just below",
++		lowerSize: oneLotMore,
++		higherSize: largeSize,
++		expected: "1",
++	},
++	{
++		name: "just above",
++		lowerSize: largeSize,
++		higherSize: oneLotMore,
++		expected: "1.05",
++	},
++]) {
++	void test(`decimal weighted average distinguishes ${name} a tie by one lot`, () => {
++		const book = OrderBook.decimal("0.05", "0.1");
++		place(book, Side.SELL, "lower", "1", lowerSize);
++		place(book, Side.SELL, "higher", "1.05", higherSize);
++
++		const result = book.limit({
++			id: "buy",
++			side: Side.BUY,
++			price: "1.05",
++			size: "1801439850948198.5", // 900719925474099.2 + 900719925474099.3
++		});
++		assert.equal(completedPrice(result, "buy"), expected);
++	});
++}
++
++void test("decimal filled limit weights a partial maker by the quantity that traded", () => {
++	const book = OrderBook.decimal("0.05", "0.1");
++	place(book, Side.SELL, "first", "1", "0.2");
++	place(book, Side.SELL, "partially-filled", "1.2", "0.7");
++
++	const result = book.limit({
++		id: "buy",
++		side: Side.BUY,
++		price: "1.3",
++		size: "0.3",
++	});
++	// (1 × 0.2 + 1.2 × 0.1) / 0.3 rounds to 1.05.
++	assert.equal(completedPrice(result, "buy"), "1.05");
++});
++
++for (const { id, expected } of [
++	{ id: "initiating", expected: "1.05" },
++	{ id: "triggered", expected: "1.2" },
++]) {
++	void test(`decimal ${id} limit averages only its own fills during a stop activation`, () => {
++		const book = OrderBook.decimal("0.05", "0.1");
++		place(book, Side.SELL, "first", "1", "0.1");
++		place(book, Side.SELL, "threshold", "1.05", "0.1");
++		place(book, Side.SELL, "third", "1.15", "0.1");
++		place(book, Side.SELL, "fourth", "1.25", "0.4");
++		assert.equal(
++			book.stopLimit({
++				id: "triggered",
++				side: Side.BUY,
++				stopPrice: "1.05",
++				price: "1.25",
++				size: "0.3",
++			}).err,
++			null,
++		);
++		const result = book.limit({
++			id: "initiating",
++			side: Side.BUY,
++			price: "1.05",
++			size: "0.2",
++		});
++		assert.deepEqual(
++			result.activated.map((order) => order.id),
++			["triggered"],
++		);
++		// The first order averages 1.025 and the stop averages 1.21666….
++		assert.equal(completedPrice(result, id), expected);
++	});
++}
+diff --git a/test/decimal-recovery.test.ts b/test/decimal-recovery.test.ts
+new file mode 100644
+index 0000000..1cc7a37
+--- /dev/null
++++ b/test/decimal-recovery.test.ts
+@@ -0,0 +1,269 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import { OrderBook, Side } from "../src/index";
++import { TimeInForce } from "../src/types";
++
++type DecimalBook = ReturnType<typeof OrderBook.decimal>;
++
++const tick = "0.05";
++const lot = "0.1";
++const lowerPrice = "9007199254740992";
++const higherPrice = "9007199254740992.05";
++
++function jsonRoundTrip<T>(value: T): T {
++	return JSON.parse(JSON.stringify(value));
++}
++
++function journalEntry<T>(result: { log?: T } | undefined) {
++	const log = result?.log;
++	if (log === undefined)
++		assert.fail("Expected a replay entry with journaling enabled");
++	return log;
++}
++
++function place(
++	book: DecimalBook,
++	side: Side,
++	id: string,
++	price: string,
++	size: string,
++) {
++	const result = book.limit({ side, id, price, size });
++	assert.equal(result.err, null);
++	return result;
++}
++
++void test("decimal JSON snapshot retains FIFO for a partially consumed large order", () => {
++	const original = OrderBook.decimal(tick, lot);
++	place(original, Side.SELL, "first", higherPrice, "900719925474099.3");
++	place(original, Side.SELL, "second", `${higherPrice}0`, "0.2");
++	assert.equal(
++		original.market({ side: Side.BUY, size: "900719925474099.2" }).err,
++		null,
++	);
++	const restored = OrderBook.decimal(tick, lot, {
++		snapshot: jsonRoundTrip(original.snapshot()),
++	});
++
++	const fillNextLot = (book: DecimalBook) => {
++		const result = book.market({ side: Side.BUY, size: "0.1" });
++		assert.equal(result.err, null);
++		return {
++			filled: result.done.map(({ id }) => id),
++			secondSize: book.order("second")?.size,
++		};
++	};
++	const uninterrupted = fillNextLot(original);
++	assert.deepEqual(uninterrupted, { filled: ["first"], secondSize: "0.2" });
++	assert.deepEqual(fillNextLot(restored), uninterrupted);
++});
++
++void test("decimal JSON snapshot preserves exact quotes after trading adjacent large bids", () => {
++	const original = OrderBook.decimal(tick, lot);
++	place(original, Side.BUY, "lower", lowerPrice, "0.3");
++	place(original, Side.BUY, "higher", higherPrice, "0.2");
++	const restored = OrderBook.decimal(tick, lot, {
++		snapshot: jsonRoundTrip(original.snapshot()),
++	});
++
++	const quoteAfterSale = (book: DecimalBook) => {
++		assert.equal(book.market({ side: Side.SELL, size: "0.1" }).err, null);
++		const quote = book.calculateMarketPrice(Side.SELL, "0.2");
++		assert.equal(quote.err, null);
++		return quote.price;
++	};
++	const uninterrupted = quoteAfterSale(original);
++	// The quote takes one lot from each level after the first sale.
++	assert.equal(uninterrupted, "1801439850948198.405");
++	assert.equal(quoteAfterSale(restored), uninterrupted);
++});
++
++void test("decimal JSON snapshot preserves the price needed to cross a pending sell stop", () => {
++	const original = OrderBook.decimal(tick, lot);
++	place(original, Side.SELL, "warm-up", "1.15", "0.1");
++	assert.equal(original.market({ side: Side.BUY, size: "0.1" }).err, null);
++	place(original, Side.BUY, "best", "1.05", "0.1");
++	place(original, Side.BUY, "next", "1", "0.2");
++	assert.equal(
++		original.stopMarket({
++			id: "stop",
++			side: Side.SELL,
++			stopPrice: "1.1",
++			size: "0.1",
++		}).err,
++		null,
++	);
++	const restored = OrderBook.decimal(tick, lot, {
++		snapshot: jsonRoundTrip(original.snapshot()),
++	});
++
++	const crossStop = (book: DecimalBook) => {
++		const sale = book.market({ side: Side.SELL, size: "0.1" });
++		assert.equal(sale.err, null);
++		return {
++			activated: sale.activated.map(({ id }) => id),
++			nextSize: book.order("next")?.size,
++		};
++	};
++	const uninterrupted = crossStop(original);
++	assert.deepEqual(uninterrupted, { activated: ["stop"], nextSize: "0.1" });
++	assert.deepEqual(crossStop(restored), uninterrupted);
++});
++
++void test("decimal JSON snapshot preserves OCO cancellation after a partial maker fill", () => {
++	const original = OrderBook.decimal(tick, lot);
++	place(original, Side.SELL, "warm-up", "1", "0.1");
++	assert.equal(original.market({ side: Side.BUY, size: "0.1" }).err, null);
++	assert.equal(
++		original.oco({
++			id: "pair",
++			side: Side.BUY,
++			price: "0.95",
++			stopPrice: "1.05",
++			stopLimitPrice: "1.15",
++			size: "0.3",
++		}).err,
++		null,
++	);
++	place(original, Side.SELL, "threshold", "1.05", "0.1");
++	place(original, Side.SELL, "above", "1.15", "0.3");
++	const restored = OrderBook.decimal(tick, lot, {
++		snapshot: jsonRoundTrip(original.snapshot()),
++	});
++
++	const fillThenCross = (book: DecimalBook) => {
++		assert.equal(book.market({ side: Side.SELL, size: "0.1" }).err, null);
++		const crossing = book.market({ side: Side.BUY, size: "0.1" });
++		assert.equal(crossing.err, null);
++		return {
++			activated: crossing.activated.map(({ id }) => id),
++			remainingBid: book.order("pair")?.size,
++			remainingAsk: book.order("above")?.size,
++		};
++	};
++	const uninterrupted = fillThenCross(original);
++	assert.deepEqual(uninterrupted, {
++		activated: [],
++		remainingBid: "0.2",
++		remainingAsk: "0.3",
++	});
++	assert.deepEqual(fillThenCross(restored), uninterrupted);
++});
++
++void test("decimal JSON journal replays a price and size amendment before the next FOK", () => {
++	const original = OrderBook.decimal(tick, lot, { enableJournaling: true });
++	const journal = [
++		journalEntry(place(original, Side.SELL, "first", lowerPrice, "0.1")),
++		journalEntry(
++			place(original, Side.SELL, "amended", higherPrice, "900719925474099.3"),
++		),
++		journalEntry(
++			original.modify("amended", {
++				price: lowerPrice,
++				size: "900719925474099.2",
++			}),
++		),
++	];
++	const restored = OrderBook.decimal(tick, lot, {
++		journal: jsonRoundTrip(journal),
++	});
++
++	const fillAmendedLevel = (book: DecimalBook) => {
++		const fill = book.limit({
++			id: "buy",
++			side: Side.BUY,
++			price: lowerPrice,
++			size: "900719925474099.3",
++			timeInForce: TimeInForce.FOK,
++		});
++		assert.equal(fill.err, null);
++		assert.equal(fill.quantityLeft, "0");
++		return book.depth();
++	};
++	const uninterrupted = fillAmendedLevel(original);
++	assert.deepEqual(uninterrupted, [[], []]);
++	assert.deepEqual(fillAmendedLevel(restored), uninterrupted);
++});
++
++void test("decimal JSON journal replay frees the canceled order ID and its liquidity", () => {
++	const original = OrderBook.decimal(tick, lot, { enableJournaling: true });
++	const journal = [
++		journalEntry(place(original, Side.SELL, "offer", "1.05", "0.9")),
++		journalEntry(original.cancel("offer")),
++	];
++	const restored = OrderBook.decimal(tick, lot, {
++		journal: jsonRoundTrip(journal),
++	});
++
++	const replaceAndQuote = (book: DecimalBook) => {
++		place(book, Side.SELL, "offer", "1.15", "0.2");
++		const quote = book.calculateMarketPrice(Side.BUY, "0.1");
++		assert.equal(quote.err, null);
++		return quote.price;
++	};
++	const uninterrupted = replaceAndQuote(original);
++	assert.equal(uninterrupted, "0.115");
++	assert.equal(replaceAndQuote(restored), uninterrupted);
++});
++
++void test("decimal JSON journal replay retains a pending stop limit for the next trade", () => {
++	const original = OrderBook.decimal(tick, lot, { enableJournaling: true });
++	const journal = [
++		journalEntry(place(original, Side.SELL, "threshold", "1.050", "0.1")),
++		journalEntry(place(original, Side.SELL, "next", "1.15", "0.3")),
++		journalEntry(
++			original.stopLimit({
++				id: "stop",
++				side: Side.BUY,
++				price: "1.1500",
++				stopPrice: "1.0500",
++				size: "0.20",
++			}),
++		),
++	];
++	const restored = OrderBook.decimal(tick, lot, {
++		journal: jsonRoundTrip(journal),
++	});
++
++	const activate = (book: DecimalBook) => {
++		const trade = book.market({ side: Side.BUY, size: "0.1" });
++		assert.equal(trade.err, null);
++		return {
++			activated: trade.activated.map(({ id }) => id),
++			nextSize: book.order("next")?.size,
++		};
++	};
++	const uninterrupted = activate(original);
++	assert.deepEqual(uninterrupted, { activated: ["stop"], nextSize: "0.1" });
++	assert.deepEqual(activate(restored), uninterrupted);
++});
++
++void test("decimal JSON snapshot and journal replay only the trades after the checkpoint", () => {
++	const original = OrderBook.decimal(tick, lot, { enableJournaling: true });
++	const journal = [
++		journalEntry(place(original, Side.SELL, "ask", "1.05", "0.5")),
++		journalEntry(original.market({ side: Side.BUY, size: "0.1" })),
++	];
++	const snapshot = jsonRoundTrip(original.snapshot());
++	journal.push(journalEntry(original.market({ side: Side.BUY, size: "0.2" })));
++	const restored = OrderBook.decimal(tick, lot, {
++		snapshot,
++		journal: jsonRoundTrip(journal),
++	});
++
++	const takeRemainder = (book: DecimalBook) => {
++		const fill = book.limit({
++			id: "buy",
++			side: Side.BUY,
++			price: "1.05",
++			size: "0.2",
++			timeInForce: TimeInForce.FOK,
++		});
++		assert.equal(fill.err, null);
++		assert.equal(fill.quantityLeft, "0");
++		return book.depth();
++	};
++	const uninterrupted = takeRemainder(original);
++	assert.deepEqual(uninterrupted, [[], []]);
++	assert.deepEqual(takeRemainder(restored), uninterrupted);
++});
+diff --git a/test/decimal-validation.test.ts b/test/decimal-validation.test.ts
+new file mode 100644
+index 0000000..3902697
+--- /dev/null
++++ b/test/decimal-validation.test.ts
+@@ -0,0 +1,186 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import { OrderBook, OrderType, Side } from "../src/index";
++
++type DecimalBook = ReturnType<typeof OrderBook.decimal>;
++
++function bookWithAsk(lot = "0.1") {
++	const book = OrderBook.decimal("0.05", lot, { enableJournaling: true });
++	assert.equal(
++		book.limit({ side: Side.SELL, id: "ask", price: "1", size: "0.5" }).err,
++		null,
++	);
++	return book;
++}
++
++function assertRejectedWithoutMutation(
++	book: DecimalBook,
++	submit: () => { err: { code: number } | null },
++) {
++	const depth = structuredClone(book.depth());
++	const lastOp = book.lastOp;
++	const marketPrice = book.marketPrice;
++	assert.equal(typeof submit().err?.code, "number");
++	assert.deepEqual(book.depth(), depth);
++	assert.equal(book.lastOp, lastOp);
++	assert.equal(book.marketPrice, marketPrice);
++}
++
++function bookWithStopLiquidity() {
++	const book = bookWithAsk();
++	assert.equal(book.market({ side: Side.BUY, size: "0.5" }).err, null);
++	assert.equal(
++		book.limit({ side: Side.SELL, id: "threshold", price: "1.05", size: "0.1" })
++			.err,
++		null,
++	);
++	assert.equal(
++		book.limit({ side: Side.SELL, id: "after", price: "1.15", size: "0.3" })
++			.err,
++		null,
++	);
++	return book;
++}
++
++function assertNoStopAtThreshold(book: DecimalBook) {
++	const result = book.market({ side: Side.BUY, size: "0.1" });
++	assert.equal(result.err, null);
++	assert.deepEqual(result.activated, []);
++}
++
++for (const { tick, lot, name } of [
++	{ tick: "0.00", lot: "0.1", name: "a zero price tick" },
++	{ tick: "0.05", lot: "1e-1", name: "a quantity lot in exponent notation" },
++]) {
++	void test(`decimal factory rejects ${name}`, () => {
++		assert.equal(typeof OrderBook.decimal, "function");
++		assert.throws(() => OrderBook.decimal(tick, lot));
++	});
++}
++
++for (const { name, price, size, lot } of [
++	{
++		name: "a large off-tick price",
++		price: "9007199254740992.01",
++		size: "0.2",
++	},
++	{
++		name: "a size off the lot grid at the same decimal scale",
++		price: "1.05",
++		size: "0.26",
++		lot: "0.25",
++	},
++	{
++		name: "a JavaScript number as a price",
++		price: 1.05 as unknown as string,
++		size: "0.2",
++	},
++	{
++		name: "a zero size spelled with trailing zeros",
++		price: "1.05",
++		size: "0.000",
++	},
++	{
++		name: "a negative price on the tick grid",
++		price: "-1.05",
++		size: "0.2",
++	},
++]) {
++	void test(`decimal limit rejects ${name} before mutation`, () => {
++		const book = bookWithAsk(lot);
++		assertRejectedWithoutMutation(book, () =>
++			book.limit({ side: Side.BUY, id: "invalid", price, size }),
++		);
++	});
++}
++
++void test("decimal market rejects a size in exponent notation before taking liquidity", () => {
++	const book = bookWithAsk();
++	assertRejectedWithoutMutation(book, () =>
++		book.market({ side: Side.BUY, size: "2e-1" }),
++	);
++});
++
++void test("decimal createOrder rejects an off-lot market size before taking liquidity", () => {
++	const book = bookWithAsk();
++	assertRejectedWithoutMutation(book, () =>
++		book.createOrder({ type: OrderType.MARKET, side: Side.BUY, size: "0.15" }),
++	);
++});
++
++void test("decimal quote rejects an off-lot requested size", () => {
++	const book = bookWithAsk();
++	assertRejectedWithoutMutation(book, () =>
++		book.calculateMarketPrice(Side.BUY, "0.15"),
++	);
++});
++
++void test("decimal modify rejects an off-tick price with a valid size as one update", () => {
++	const book = bookWithAsk();
++	assert.equal(
++		book.limit({ side: Side.BUY, id: "bid", price: "0.95", size: "0.2" }).err,
++		null,
++	);
++	assertRejectedWithoutMutation(book, () =>
++		book.modify("bid", { price: "1.03", size: "0.3" }),
++	);
++});
++
++void test("decimal rejected size amendment preserves the order's time priority", () => {
++	const book = bookWithAsk();
++	for (const id of ["first", "second"]) {
++		assert.equal(
++			book.limit({ side: Side.BUY, id, price: "0.95", size: "0.1" }).err,
++			null,
++		);
++	}
++	assertRejectedWithoutMutation(book, () =>
++		book.modify("first", { size: "0.15" }),
++	);
++
++	assert.equal(book.market({ side: Side.SELL, size: "0.1" }).err, null);
++	assert.equal(book.order("first"), undefined);
++	assert.equal(book.order("second")?.size, "0.1");
++});
++
++void test("decimal stop market rejects an off-tick trigger before it can activate", () => {
++	const book = bookWithStopLiquidity();
++	assertRejectedWithoutMutation(book, () =>
++		book.stopMarket({
++			id: "stop",
++			side: Side.BUY,
++			size: "0.1",
++			stopPrice: "1.03",
++		}),
++	);
++	assertNoStopAtThreshold(book);
++});
++
++void test("decimal stop limit rejects an off-tick execution price before it can activate", () => {
++	const book = bookWithStopLiquidity();
++	assertRejectedWithoutMutation(book, () =>
++		book.stopLimit({
++			id: "stop",
++			side: Side.BUY,
++			size: "0.1",
++			stopPrice: "1.05",
++			price: "1.13",
++		}),
++	);
++	assertNoStopAtThreshold(book);
++});
++
++void test("decimal OCO rejects an off-tick stop-limit price without installing either leg", () => {
++	const book = bookWithStopLiquidity();
++	assertRejectedWithoutMutation(book, () =>
++		book.oco({
++			id: "pair",
++			side: Side.BUY,
++			size: "0.2",
++			price: "0.95",
++			stopPrice: "1.05",
++			stopLimitPrice: "1.13",
++		}),
++	);
++	assertNoStopAtThreshold(book);
++});

@@ -1,0 +1,2829 @@
+diff --git a/README.md b/README.md
+index 67a9398..b1c6cb4 100644
+--- a/README.md
++++ b/README.md
+@@ -20,6 +20,7 @@ Ultra-fast Node.js Order Book written in TypeScript </br> for high-frequency tra
+ - [Installation](#installation)
+ - [Usage](#usage)
+ - [Conditional Orders](#conditional-orders)
++- [Decimal ticks and lots](#decimal-ticks-and-lots)
+ - [About Primary Functions](#about-primary-functions)
+   - [Create order `createOrder()`](#create-order)
+   - [Create Limit order `limit()`](#create-limit-order)
+@@ -168,6 +169,34 @@ ob.oco({
+ })
+ ```
+ 
++## Decimal ticks and lots
++
++Use `OrderBook.decimal(priceTick, quantityLot, options?)` when a venue trades on a fixed grid. Increments, prices, and sizes use positive decimal strings with digits before the decimal point and after it when present. Every price, including stop prices, must be a multiple of the tick. Every size must be a multiple of the lot.
++
++```ts
++import { OrderBook, Side, TimeInForce } from 'nodejs-order-book'
++
++const book = OrderBook.decimal('0.05', '0.1')
++book.limit({ id: 'ask-1', side: Side.SELL, price: '1.05', size: '0.1' })
++book.limit({ id: 'ask-2', side: Side.SELL, price: '1.05', size: '0.2' })
++
++const quote = book.calculateMarketPrice(Side.BUY, '0.3')
++console.log(quote.price) // '0.315'
++
++const fill = book.limit({
++  id: 'buy',
++  side: Side.BUY,
++  price: '1.05',
++  size: '0.3',
++  timeInForce: TimeInForce.FOK,
++})
++console.log(fill.quantityLeft) // '0'
++```
++
++Decimal books use exact ticks and lots even when the counts exceed JavaScript's safe integer range. Returned prices, sizes, and quote totals are decimal strings without redundant zeros. The fill price reported for a fully filled incoming limit order is its size-weighted average rounded to the nearest tick, with ties rounded up.
++
++Pass the parsed JSON snapshot and journal to `OrderBook.decimal()` with the same tick and lot to restore a decimal book.
++
+ ## About primary functions
+ 
+ To add an order to the order book you can call the general `createOrder()` function or calling the underlying `limit()`, `market()`, `stopLimit()`, `stopMarket()` or `oco()` functions
+diff --git a/src/arithmetic.ts b/src/arithmetic.ts
+new file mode 100644
+index 0000000..d5ace8c
+--- /dev/null
++++ b/src/arithmetic.ts
+@@ -0,0 +1,35 @@
++export type Amount = number | bigint;
++
++export interface Arithmetic<A extends Amount> {
++	zero: A;
++	add: (a: A, b: A) => A;
++	subtract: (a: A, b: A) => A;
++	multiply: (a: A, b: A) => A;
++	average: (total: A, size: A) => A;
++	compare: (a: A, b: A) => number;
++}
++
++const numberArithmetic: Arithmetic<number> = {
++	zero: 0,
++	add: (a, b) => a + b,
++	subtract: (a, b) => a - b,
++	multiply: (a, b) => a * b,
++	average: (total, size) => total / size,
++	compare: (a, b) => a - b,
++};
++
++const integerArithmetic: Arithmetic<bigint> = {
++	zero: 0n,
++	add: (a, b) => a + b,
++	subtract: (a, b) => a - b,
++	multiply: (a, b) => a * b,
++	// The numerator is in tick-lots and the result is in ticks, rounded half up.
++	average: (total, size) => (total + size / 2n) / size,
++	compare: (a, b) => (a < b ? -1 : a > b ? 1 : 0),
++};
++
++export function arithmeticFor<A extends Amount>(sample: A): Arithmetic<A> {
++	return (typeof sample === "bigint"
++		? integerArithmetic
++		: numberArithmetic) as unknown as Arithmetic<A>;
++}
+diff --git a/src/decimal.ts b/src/decimal.ts
+new file mode 100644
+index 0000000..e3a649b
+--- /dev/null
++++ b/src/decimal.ts
+@@ -0,0 +1,119 @@
++import { CustomError, ERROR } from "./errors";
++
++interface Decimal {
++	coefficient: bigint;
++	scale: number;
++}
++
++function trimFraction(fraction: string): string {
++	let end = fraction.length;
++	while (end > 0 && fraction[end - 1] === "0") end--;
++	return fraction.slice(0, end);
++}
++
++function parseDecimal(value: unknown): Decimal | undefined {
++	if (typeof value !== "string" || !/^[0-9]+(?:\.[0-9]+)?$/.test(value)) {
++		return;
++	}
++	const [whole, fraction = ""] = value.split(".");
++	const significantFraction = trimFraction(fraction);
++	return {
++		coefficient: BigInt(whole + significantFraction),
++		scale: significantFraction.length,
++	};
++}
++
++function formatDecimal(coefficient: bigint, scale: number): string {
++	if (scale === 0 || coefficient === 0n) return coefficient.toString();
++	const digits = coefficient.toString().padStart(scale + 1, "0");
++	const whole = digits.slice(0, -scale);
++	const fraction = trimFraction(digits.slice(-scale));
++	return fraction ? `${whole}.${fraction}` : whole;
++}
++
++class DecimalIncrement {
++	readonly coefficient: bigint;
++	readonly scale: number;
++
++	constructor(
++		value: string,
++		private readonly error: ERROR,
++	) {
++		const decimal = parseDecimal(value);
++		if (decimal === undefined || decimal.coefficient === 0n) {
++			throw CustomError(error);
++		}
++		this.coefficient = decimal.coefficient;
++		this.scale = decimal.scale;
++	}
++
++	private parse(value: unknown): bigint | undefined {
++		const decimal = parseDecimal(value);
++		// Trailing zeros are already removed. A multiple of the increment
++		// cannot have more fractional digits than the increment itself.
++		if (decimal === undefined || decimal.scale > this.scale) return;
++		if (decimal.coefficient === 0n) return 0n;
++		const scaled =
++			decimal.coefficient * 10n ** BigInt(this.scale - decimal.scale);
++		if (scaled % this.coefficient === 0n) return scaled / this.coefficient;
++	}
++
++	// Zero lets the order validators report invalid input through their usual errors.
++	parseOrderAmount = (value: unknown): bigint => this.parse(value) ?? 0n;
++
++	parseSnapshotAmount = (value: unknown): bigint => {
++		const units = this.parse(value);
++		if (units === undefined) throw CustomError(this.error);
++		return units;
++	};
++
++	format = (units: bigint): string =>
++		formatDecimal(units * this.coefficient, this.scale);
++}
++
++export class DecimalGrid {
++	readonly price: DecimalIncrement;
++	readonly size: DecimalIncrement;
++
++	constructor(priceTick: string, quantityLot: string) {
++		this.price = new DecimalIncrement(priceTick, ERROR.INVALID_PRICE);
++		this.size = new DecimalIncrement(quantityLot, ERROR.INVALID_QUANTITY);
++	}
++
++	formatQuote(tickLots: bigint): string {
++		return formatDecimal(
++			tickLots * this.price.coefficient * this.size.coefficient,
++			this.price.scale + this.size.scale,
++		);
++	}
++}
++
++const priceFields = [
++	"price",
++	"stopPrice",
++	"stopLimitPrice",
++	"ocoStopPrice",
++] as const;
++const sizeFields = ["size", "origSize", "makerQty", "takerQty"] as const;
++type AmountField = (typeof priceFields)[number] | (typeof sizeFields)[number];
++
++export type WithAmounts<T, A> = {
++	[K in keyof T]: K extends AmountField ? A : T[K];
++};
++
++export function mapOrderAmounts<T extends object, Input, Output>(
++	order: T,
++	price: (value: Input) => Output,
++	size: (value: Input) => Output,
++): WithAmounts<T, Output> {
++	const result = { ...order } as Record<string, unknown>;
++	for (const field of priceFields) {
++		if (result[field] !== undefined)
++			result[field] = price(result[field] as Input);
++	}
++	for (const field of sizeFields) {
++		if (result[field] !== undefined)
++			result[field] = size(result[field] as Input);
++	}
++	return result as WithAmounts<T, Output>;
++}
+diff --git a/src/index.ts b/src/index.ts
+index d500a58..5689d97 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -5,22 +5,25 @@ import type {
+ 	ICancelOrder,
+ 	IOrder,
+ 	IProcessOrder,
++	JournalLog,
+ 	LimitOrderOptions,
+ 	MarketOrderOptions,
+ 	OCOOrderOptions,
+ 	OrderBookOptions,
+ 	OrderUpdatePrice,
+ 	OrderUpdateSize,
++	Snapshot,
+ 	StopLimitOrderOptions,
+ 	StopMarketOrderOptions,
+ } from "./types";
+-import { OrderType, SelfTradePreventionMode, Side } from "./types";
++import { OrderType, SelfTradePreventionMode, Side, TimeInForce } from "./types";
+ 
+ export {
+ 	type CreateOrderOptions,
+ 	type ICancelOrder,
+ 	type IOrder,
+ 	type IProcessOrder,
++	type JournalLog,
+ 	type LimitOrderOptions,
+ 	type MarketOrderOptions,
+ 	type OCOOrderOptions,
+@@ -31,7 +34,9 @@ export {
+ 	type OrderUpdateSize,
+ 	SelfTradePreventionMode,
+ 	Side,
++	type Snapshot,
+ 	type StopLimitOrderOptions,
+ 	type StopMarketOrderOptions,
++	TimeInForce,
+ };
+ /* node:coverage enable */
+diff --git a/src/order.ts b/src/order.ts
+index 5dcbd86..b5e1d56 100644
+--- a/src/order.ts
++++ b/src/order.ts
+@@ -1,5 +1,6 @@
+ /* node:coverage ignore next - Don't know why first and last line of each file count as uncovered */
+ import { randomUUID } from "node:crypto";
++import type { Amount } from "./arithmetic";
+ import { CustomError, ERROR } from "./errors";
+ import {
+ 	type ILimitOrder,
+@@ -16,14 +17,14 @@ import {
+ } from "./types";
+ import { safeStringify } from "./utils";
+ 
+-abstract class BaseOrder {
++abstract class BaseOrder<A extends Amount> {
+ 	readonly _id: string;
+ 	readonly _side: Side;
+-	_size: number;
++	_size: A;
+ 	_time: number;
+ 	readonly _accountId: string;
+ 	readonly _stpMode: SelfTradePreventionMode;
+-	constructor(options: OrderOptions) {
++	constructor(options: OrderOptions<A>) {
+ 		this._id = options.id ?? randomUUID();
+ 		this._side = options.side;
+ 		this._size = options.size;
+@@ -43,12 +44,12 @@ abstract class BaseOrder {
+ 	}
+ 
+ 	// Getter for order size
+-	get size(): number {
++	get size(): A {
+ 		return this._size;
+ 	}
+ 
+ 	// Setter for order size
+-	set size(size: number) {
++	set size(size: A) {
+ 		this._size = size;
+ 	}
+ 
+@@ -79,17 +80,17 @@ abstract class BaseOrder {
+ 	// This method returns an object representation of the order
+ 	abstract toObject(): void;
+ }
+-export class LimitOrder extends BaseOrder {
++export class LimitOrder<A extends Amount = number> extends BaseOrder<A> {
+ 	private readonly _type: OrderType.LIMIT;
+-	readonly _origSize: number;
+-	private _price: number;
++	readonly _origSize: A;
++	private _price: A;
+ 	private readonly _timeInForce: TimeInForce;
+-	private readonly _makerQty: number;
+-	private readonly _takerQty: number;
++	private readonly _makerQty: A;
++	private readonly _takerQty: A;
+ 	private readonly _postOnly: boolean;
+ 	// Refers to the linked Stop Limit order stopPrice
+-	private readonly _ocoStopPrice?: number;
+-	constructor(options: InternalLimitOrderOptions) {
++	private readonly _ocoStopPrice?: A;
++	constructor(options: InternalLimitOrderOptions<A>) {
+ 		super(options);
+ 		this._type = options.type;
+ 		this._origSize = options.origSize;
+@@ -107,12 +108,12 @@ export class LimitOrder extends BaseOrder {
+ 	}
+ 
+ 	// Getter for order price
+-	get price(): number {
++	get price(): A {
+ 		return this._price;
+ 	}
+ 
+ 	// Getter for order price
+-	set price(price: number) {
++	set price(price: A) {
+ 		this._price = price;
+ 	}
+ 
+@@ -127,21 +128,21 @@ export class LimitOrder extends BaseOrder {
+ 	}
+ 
+ 	// Getter for the original size of the order
+-	get origSize(): number {
++	get origSize(): A {
+ 		return this._origSize;
+ 	}
+ 
+ 	// Getter for order makerQty
+-	get makerQty(): number {
++	get makerQty(): A {
+ 		return this._makerQty;
+ 	}
+ 
+ 	// Getter for order takerQty
+-	get takerQty(): number {
++	get takerQty(): A {
+ 		return this._takerQty;
+ 	}
+ 
+-	get ocoStopPrice(): number | undefined {
++	get ocoStopPrice(): A | undefined {
+ 		return this._ocoStopPrice;
+ 	}
+ 
+@@ -159,7 +160,7 @@ export class LimitOrder extends BaseOrder {
+ 
+ 	toJSON = (): string | null => safeStringify(this.toObject());
+ 
+-	toObject = (): ILimitOrder => ({
++	toObject = (): ILimitOrder<A> => ({
+ 		id: this._id,
+ 		type: this.type,
+ 		side: this._side,
+@@ -177,10 +178,10 @@ export class LimitOrder extends BaseOrder {
+ 	});
+ }
+ 
+-export class StopMarketOrder extends BaseOrder {
++export class StopMarketOrder<A extends Amount = number> extends BaseOrder<A> {
+ 	private readonly _type: OrderType.STOP_MARKET;
+-	private readonly _stopPrice: number;
+-	constructor(options: InternalStopMarketOrderOptions) {
++	private readonly _stopPrice: A;
++	constructor(options: InternalStopMarketOrderOptions<A>) {
+ 		super(options);
+ 		this._type = options.type;
+ 		this._stopPrice = options.stopPrice;
+@@ -192,7 +193,7 @@ export class StopMarketOrder extends BaseOrder {
+ 	}
+ 
+ 	// Getter for order stopPrice
+-	get stopPrice(): number {
++	get stopPrice(): A {
+ 		return this._stopPrice;
+ 	}
+ 
+@@ -206,7 +207,7 @@ export class StopMarketOrder extends BaseOrder {
+ 
+ 	toJSON = (): string | null => safeStringify(this.toObject());
+ 
+-	toObject = (): IStopMarketOrder => ({
++	toObject = (): IStopMarketOrder<A> => ({
+ 		id: this._id,
+ 		type: this.type,
+ 		side: this._side,
+@@ -220,14 +221,14 @@ export class StopMarketOrder extends BaseOrder {
+ 	});
+ }
+ 
+-export class StopLimitOrder extends BaseOrder {
++export class StopLimitOrder<A extends Amount = number> extends BaseOrder<A> {
+ 	private readonly _type: OrderType.STOP_LIMIT;
+-	private _price: number;
+-	private readonly _stopPrice: number;
++	private _price: A;
++	private readonly _stopPrice: A;
+ 	private readonly _timeInForce: TimeInForce;
+ 	// It's true when there is a linked Limit Order
+ 	private readonly _isOCO: boolean;
+-	constructor(options: InternalStopLimitOrderOptions) {
++	constructor(options: InternalStopLimitOrderOptions<A>) {
+ 		super(options);
+ 		this._type = options.type;
+ 		this._price = options.price;
+@@ -242,17 +243,17 @@ export class StopLimitOrder extends BaseOrder {
+ 	}
+ 
+ 	// Getter for order price
+-	get price(): number {
++	get price(): A {
+ 		return this._price;
+ 	}
+ 
+ 	// Getter for order price
+-	set price(price: number) {
++	set price(price: A) {
+ 		this._price = price;
+ 	}
+ 
+ 	// Getter for order stopPrice
+-	get stopPrice(): number {
++	get stopPrice(): A {
+ 		return this._stopPrice;
+ 	}
+ 
+@@ -279,7 +280,7 @@ export class StopLimitOrder extends BaseOrder {
+ 
+ 	toJSON = (): string | null => safeStringify(this.toObject());
+ 
+-	toObject = (): IStopLimitOrder => ({
++	toObject = (): IStopLimitOrder<A> => ({
+ 		id: this._id,
+ 		type: this.type,
+ 		side: this._side,
+@@ -297,14 +298,14 @@ export class StopLimitOrder extends BaseOrder {
+ }
+ 
+ export const OrderFactory = {
+-	createOrder<T extends OrderOptions>(
++	createOrder<T extends OrderOptions<Amount>>(
+ 		options: T,
+-	): T extends InternalLimitOrderOptions
+-		? LimitOrder
+-		: T extends InternalStopLimitOrderOptions
+-			? StopLimitOrder
+-			: T extends InternalStopMarketOrderOptions
+-				? StopMarketOrder
++	): T extends InternalLimitOrderOptions<Amount>
++		? LimitOrder<T["size"]>
++		: T extends InternalStopLimitOrderOptions<Amount>
++			? StopLimitOrder<T["size"]>
++			: T extends InternalStopMarketOrderOptions<Amount>
++				? StopMarketOrder<T["size"]>
+ 				: never {
+ 		switch (options.type) {
+ 			case OrderType.LIMIT:
+diff --git a/src/orderbook.ts b/src/orderbook.ts
+index 8a26c62..2738574 100644
+--- a/src/orderbook.ts
++++ b/src/orderbook.ts
+@@ -1,5 +1,7 @@
+ /* node:coverage ignore next - Don't know why first and last line of each file count as uncovered */
+-import { CustomError, ERROR, type OrderBookError } from "./errors";
++import { type Arithmetic, arithmeticFor } from "./arithmetic";
++import { DecimalGrid, mapOrderAmounts, type WithAmounts } from "./decimal";
++import { CustomError, ERROR, ErrorCodes, type OrderBookError } from "./errors";
+ import {
+ 	type LimitOrder,
+ 	OrderFactory,
+@@ -13,7 +15,6 @@ import {
+ 	type CreateOrderOptions,
+ 	type ICancelOrder,
+ 	type ILimitOrder,
+-	type IOrder,
+ 	type IProcessOrder,
+ 	type JournalLog,
+ 	type LimitOrderOptions,
+@@ -34,14 +35,38 @@ import {
+ 
+ const validTimeInForce = Object.values(TimeInForce);
+ 
+-export class OrderBook {
+-	private orders: { [key: string]: LimitOrder } = {};
++type Units<A extends number | string> = A extends string ? bigint : number;
++type ProcessResult<A extends number | string> = Omit<
++	IProcessOrder<Units<A>>,
++	"log"
++> &
++	Pick<IProcessOrder<A>, "log">;
++const decimalGrid = Symbol("decimalGrid");
++type DecimalConfiguration = { [decimalGrid]: DecimalGrid };
++
++export class OrderBook<A extends number | string = number> {
++	private orders: { [key: string]: LimitOrder<Units<A>> } = {};
+ 	private _lastOp = 0;
+-	private _marketPrice = 0;
+-	private readonly bids: OrderSide;
+-	private readonly asks: OrderSide;
++	private _marketPrice: Units<A>;
++	private readonly bids: OrderSide<Units<A>>;
++	private readonly asks: OrderSide<Units<A>>;
+ 	private readonly enableJournaling: boolean;
+-	private readonly stopBook: StopBook;
++	private readonly stopBook: StopBook<Units<A>>;
++	private readonly grid?: DecimalGrid;
++	private readonly math: Arithmetic<Units<A>>;
++
++	/** Create an order book that trades in exact price ticks and quantity lots. */
++	static decimal(
++		priceTick: string,
++		quantityLot: string,
++		options: OrderBookOptions<string> = {},
++	): OrderBook<string> {
++		return new OrderBook<string>({
++			...options,
++			[decimalGrid]: new DecimalGrid(priceTick, quantityLot),
++		});
++	}
++
+ 	/**
+ 	 * Creates an instance of OrderBook.
+ 	 * @param {OrderBookOptions} [options={}] - Options for configuring the order book.
+@@ -49,15 +74,24 @@ export class OrderBook {
+ 	 * @param {JournalLog} [options.journal] - Array of journal logs (optional).
+ 	 * @param {boolean} [options.enableJournaling=false] - Flag to enable journaling. Default to false
+ 	 */
+-	constructor({
+-		snapshot,
+-		journal,
+-		enableJournaling = false,
+-	}: OrderBookOptions = {}) {
+-		this.bids = new OrderSide(Side.BUY);
+-		this.asks = new OrderSide(Side.SELL);
++	constructor(
++		...[options]: A extends string
++			? [options: OrderBookOptions<A> & DecimalConfiguration]
++			: [options?: OrderBookOptions<A>]
++	) {
++		const {
++			snapshot,
++			journal,
++			enableJournaling = false,
++			[decimalGrid]: grid,
++		} = (options ?? {}) as OrderBookOptions<A> & Partial<DecimalConfiguration>;
++		this.grid = grid;
++		this.math = arithmeticFor((grid ? 0n : 0) as Units<A>);
++		this._marketPrice = this.math.zero;
++		this.bids = new OrderSide(Side.BUY, this.math);
++		this.asks = new OrderSide(Side.SELL, this.math);
+ 		this.enableJournaling = enableJournaling;
+-		this.stopBook = new StopBook();
++		this.stopBook = new StopBook(this.math);
+ 		// First restore from orderbook snapshot
+ 		if (snapshot != null) {
+ 			this.restoreSnapshot(snapshot);
+@@ -66,16 +100,17 @@ export class OrderBook {
+ 		if (journal != null) {
+ 			if (!Array.isArray(journal)) throw CustomError(ERROR.INVALID_JOURNAL_LOG);
+ 			// If a snapshot is available be sure to remove logs before the last restored operation
+-			if (snapshot != null && snapshot.lastOp > 0) {
+-				journal = journal.filter((log) => log.opId > snapshot.lastOp);
+-			}
+-			this.replayJournal(journal);
++			const logs =
++				snapshot != null && snapshot.lastOp > 0
++					? journal.filter((log) => log.opId > snapshot.lastOp)
++					: journal;
++			this.replayJournal(logs);
+ 		}
+ 	}
+ 
+ 	// Getter for the market price
+-	get marketPrice(): number {
+-		return this._marketPrice;
++	get marketPrice(): A {
++		return this.formatPrice(this._marketPrice);
+ 	}
+ 
+ 	// Getter for the lastOp
+@@ -98,7 +133,7 @@ export class OrderBook {
+ 	 * @param options.stopLimitTimeInForce - Time-in-force supported are: `GTC` (default), `FOK`, `IOC`. Param only for limit order
+ 	 * @returns An object with the result of the processed order or an error. See {@link IProcessOrder} for the returned data structure
+ 	 */
+-	public createOrder(options: CreateOrderOptions): IProcessOrder {
++	public createOrder(options: CreateOrderOptions<A>): IProcessOrder<A> {
+ 		switch (options.type) {
+ 			case OrderType.MARKET:
+ 				return this.market(options);
+@@ -111,14 +146,7 @@ export class OrderBook {
+ 			case OrderType.OCO:
+ 				return this.oco(options);
+ 			default:
+-				return {
+-					done: [],
+-					activated: [],
+-					partial: null,
+-					partialQuantityProcessed: 0,
+-					quantityLeft: 0,
+-					err: CustomError(ERROR.INVALID_ORDER_TYPE),
+-				};
++				return this.reject(ERROR.INVALID_ORDER_TYPE);
+ 		}
+ 	}
+ 
+@@ -130,17 +158,18 @@ export class OrderBook {
+ 	 * @param options.size - How much of currency you want to trade in units of base currency
+ 	 * @returns An object with the result of the processed order or an error. See {@link IProcessOrder} for the returned data structure
+ 	 */
+-	public market(options: MarketOrderOptions): IProcessOrder {
+-		const response = this._market(options);
+-		if (this.enableJournaling && response.err === null) {
++	public market(options: MarketOrderOptions<A>): IProcessOrder<A> {
++		const order = this.readAmounts(options);
++		const response = this._market(order);
++		if (this.shouldJournal(response)) {
+ 			response.log = {
+ 				opId: ++this._lastOp,
+ 				ts: Date.now(),
+ 				op: "m",
+-				o: options,
++				o: this.formatAmounts(order),
+ 			};
+ 		}
+-		return response;
++		return this.formatResponse(response);
+ 	}
+ 
+ 	/**
+@@ -152,17 +181,20 @@ export class OrderBook {
+ 	 * @param options.stopPrice - The price at which the order will be triggered.
+ 	 * @returns An object with the result of the processed order or an error. See {@link IProcessOrder} for the returned data structure
+ 	 */
+-	public stopMarket = (options: StopMarketOrderOptions): IProcessOrder => {
+-		const response = this._stopMarket(options);
+-		if (this.enableJournaling && response.err === null) {
++	public stopMarket = (
++		options: StopMarketOrderOptions<A>,
++	): IProcessOrder<A> => {
++		const order = this.readAmounts(options);
++		const response = this._stopMarket(order);
++		if (this.shouldJournal(response)) {
+ 			response.log = {
+ 				opId: ++this._lastOp,
+ 				ts: Date.now(),
+ 				op: "sm",
+-				o: options,
++				o: this.formatAmounts(order),
+ 			};
+ 		}
+-		return response;
++		return this.formatResponse(response);
+ 	};
+ 
+ 	/**
+@@ -177,17 +209,18 @@ export class OrderBook {
+ 	 * @param options.timeInForce - Time-in-force type supported are: GTC, FOK, IOC. Default is GTC
+ 	 * @returns An object with the result of the processed order or an error. See {@link IProcessOrder} for the returned data structure
+ 	 */
+-	public limit(options: LimitOrderOptions): IProcessOrder {
+-		const response = this._limit(options);
+-		if (this.enableJournaling && response.err === null) {
++	public limit(options: LimitOrderOptions<A>): IProcessOrder<A> {
++		const order = this.readAmounts(options);
++		const response = this._limit(order);
++		if (this.shouldJournal(response)) {
+ 			response.log = {
+ 				opId: ++this._lastOp,
+ 				ts: Date.now(),
+ 				op: "l",
+-				o: options,
++				o: this.formatAmounts(order),
+ 			};
+ 		}
+-		return response;
++		return this.formatResponse(response);
+ 	}
+ 
+ 	/**
+@@ -202,17 +235,18 @@ export class OrderBook {
+ 	 * @param options.timeInForce - Time-in-force type supported are: GTC, FOK, IOC. Default is GTC
+ 	 * @returns An object with the result of the processed order or an error. See {@link IProcessOrder} for the returned data structure
+ 	 */
+-	public stopLimit = (options: StopLimitOrderOptions): IProcessOrder => {
+-		const response = this._stopLimit(options);
+-		if (this.enableJournaling && response.err === null) {
++	public stopLimit = (options: StopLimitOrderOptions<A>): IProcessOrder<A> => {
++		const order = this.readAmounts(options);
++		const response = this._stopLimit(order);
++		if (this.shouldJournal(response)) {
+ 			response.log = {
+ 				opId: ++this._lastOp,
+ 				ts: Date.now(),
+ 				op: "sl",
+-				o: options,
++				o: this.formatAmounts(order),
+ 			};
+ 		}
+-		return response;
++		return this.formatResponse(response);
+ 	};
+ 
+ 	/**
+@@ -238,17 +272,18 @@ export class OrderBook {
+ 	 * @param options.stopLimitTimeInForce - Time-in-force of the `stop_limit` order. Type supported are: GTC, FOK, IOC. Default is GTC
+ 	 * @returns An object with the result of the processed order or an error. See {@link IProcessOrder} for the returned data structure
+ 	 */
+-	public oco = (options: OCOOrderOptions): IProcessOrder => {
+-		const response = this._oco(options);
+-		if (this.enableJournaling && response.err === null) {
++	public oco = (options: OCOOrderOptions<A>): IProcessOrder<A> => {
++		const order = this.readAmounts(options);
++		const response = this._oco(order);
++		if (this.shouldJournal(response)) {
+ 			response.log = {
+ 				opId: ++this._lastOp,
+ 				ts: Date.now(),
+ 				op: "oco",
+-				o: options,
++				o: this.formatAmounts(order),
+ 			};
+ 		}
+-		return response;
++		return this.formatResponse(response);
+ 	};
+ 
+ 	/**
+@@ -263,22 +298,16 @@ export class OrderBook {
+ 	 */
+ 	public modify = (
+ 		orderID: string,
+-		orderUpdate: OrderUpdatePrice | OrderUpdateSize,
+-	): IProcessOrder => {
++		orderUpdate: OrderUpdatePrice<A> | OrderUpdateSize<A>,
++	): IProcessOrder<A> => {
+ 		const order = this.orders[orderID];
+ 		if (order === undefined) {
+-			return {
+-				done: [],
+-				activated: [],
+-				partial: null,
+-				partialQuantityProcessed: 0,
+-				quantityLeft: 0,
+-				err: CustomError(ERROR.ORDER_NOT_FOUND),
+-			};
++			return this.reject(ERROR.ORDER_NOT_FOUND);
+ 		}
+ 		if (orderUpdate?.price !== undefined || orderUpdate?.size !== undefined) {
+-			const newPrice = orderUpdate.price ?? order.price;
+-			const newSize = orderUpdate.size ?? order.size;
++			const update = this.readAmounts(orderUpdate);
++			const newPrice = update.price ?? order.price;
++			const newSize = update.size ?? order.size;
+ 			if (newPrice > 0 && newSize > 0) {
+ 				const response = this.getProcessOrderResponse(newSize);
+ 				this._cancelOrder(order.id, true);
+@@ -299,21 +328,17 @@ export class OrderBook {
+ 						opId: ++this._lastOp,
+ 						ts: Date.now(),
+ 						op: "u",
+-						o: { orderID, orderUpdate },
++						o: { orderID, orderUpdate: this.formatAmounts(update) },
+ 					};
+ 				}
+-				return response;
++				return this.formatResponse(response);
+ 			}
+ 		}
+ 		// Missing one of price and/or size, or the provided ones are not greater than zero
+-		return {
+-			done: [],
+-			activated: [],
+-			partial: null,
+-			partialQuantityProcessed: 0,
+-			quantityLeft: orderUpdate?.size ?? 0,
+-			err: CustomError(ERROR.INVALID_PRICE_OR_QUANTITY),
+-		};
++		return this.reject(
++			ERROR.INVALID_PRICE_OR_QUANTITY,
++			this.readAmounts({ size: orderUpdate?.size }).size,
++		);
+ 	};
+ 
+ 	/**
+@@ -322,8 +347,16 @@ export class OrderBook {
+ 	 * @param orderID - The ID of the order to be removed
+ 	 * @returns The removed order if exists or `undefined`
+ 	 */
+-	public cancel = (orderID: string): ICancelOrder | undefined => {
+-		return this._cancelOrder(orderID);
++	public cancel = (orderID: string): ICancelOrder<A> | undefined => {
++		const result = this._cancelOrder(orderID);
++		if (result === undefined) return;
++		if (this.grid === undefined) return result as unknown as ICancelOrder<A>;
++		const { order, stopOrder, ...rest } = result;
++		return {
++			...rest,
++			order: this.formatAmounts(order),
++			...(stopOrder && { stopOrder: this.formatAmounts(stopOrder) }),
++		};
+ 	};
+ 
+ 	/**
+@@ -332,24 +365,35 @@ export class OrderBook {
+ 	 * @param orderID - The ID of the order to be returned
+ 	 * @returns The order if exists or `undefined`
+ 	 */
+-	public order = (orderID: string): ILimitOrder | undefined => {
+-		return this.orders[orderID]?.toObject();
++	public order = (orderID: string): ILimitOrder<A> | undefined => {
++		const order = this.orders[orderID];
++		return order === undefined
++			? undefined
++			: this.formatAmounts(order.toObject());
+ 	};
+ 
+ 	// Returns price levels and volume at price level
+-	public depth = (): [Array<[number, number]>, Array<[number, number]>] => {
+-		const asks: Array<[number, number]> = [];
+-		const bids: Array<[number, number]> = [];
+-		this.asks.priceTree().forEach((levelPrice: number, level: OrderQueue) => {
+-			asks.push([levelPrice, level.volume()]);
+-		});
+-		this.bids.priceTree().forEach((levelPrice: number, level: OrderQueue) => {
+-			bids.push([levelPrice, level.volume()]);
+-		});
+-		return [asks, bids];
++	public depth = (): [Array<[A, A]>, Array<[A, A]>] => {
++		const levels = (side: OrderSide<Units<A>>): Array<[A, A]> => {
++			const depth: Array<[A, A]> = [];
++			side.priceTree().forEach((levelPrice, level) => {
++				depth.push([
++					this.formatPrice(levelPrice),
++					this.formatSize(level.volume()),
++				]);
++			});
++			return depth;
++		};
++		return [levels(this.asks), levels(this.bids)];
+ 	};
+ 
+ 	public toString = (): string => {
++		const grid = this.grid;
++		if (grid) {
++			const price = (units: Units<A>) => grid.price.format(units as bigint);
++			const size = (units: Units<A>) => grid.size.format(units as bigint);
++			return `${this.asks.toString(price, size)}\r\n------------------------------------${this.bids.toString(price, size)}`;
++		}
+ 		/* node:coverage ignore next - Don't know what is the uncovered branch here */
+ 		return `${this.asks.toString()}\r\n------------------------------------${this.bids.toString()}`;
+ 	};
+@@ -358,16 +402,24 @@ export class OrderBook {
+ 	// if err is not null price returns total price of all levels in side
+ 	public calculateMarketPrice = (
+ 		side: Side,
+-		size: number,
++		size: A,
+ 	): {
+-		price: number;
++		price: A;
+ 		err: null | OrderBookError;
+ 	} => {
+-		let price = 0;
++		const { zero, add, subtract, multiply } = this.math;
++		let price = zero;
+ 		let err = null;
+-		let level: OrderQueue | undefined;
+-		let iter: (price: number) => OrderQueue | undefined;
+-		let quantity = size;
++		let level: OrderQueue<Units<A>> | undefined;
++		let iter: (price: Units<A>) => OrderQueue<Units<A>> | undefined;
++		let quantity = this.readAmounts({ size }).size;
++
++		if (this.grid && !(quantity > 0)) {
++			return {
++				price: this.formatPrice(zero),
++				err: CustomError(ERROR.INVALID_QUANTITY),
++			};
++		}
+ 
+ 		if (side === Side.BUY) {
+ 			level = this.asks.minPriceQueue();
+@@ -381,12 +433,12 @@ export class OrderBook {
+ 			const levelVolume = level.volume();
+ 			const levelPrice = level.price();
+ 			if (this.greaterThanOrEqual(quantity, levelVolume)) {
+-				price += levelPrice * levelVolume;
+-				quantity -= levelVolume;
++				price = add(price, multiply(levelPrice, levelVolume));
++				quantity = subtract(quantity, levelVolume);
+ 				level = iter(levelPrice);
+ 			} else {
+-				price += levelPrice * quantity;
+-				quantity = 0;
++				price = add(price, multiply(levelPrice, quantity));
++				quantity = zero;
+ 			}
+ 		}
+ 
+@@ -394,26 +446,133 @@ export class OrderBook {
+ 			err = CustomError(ERROR.INSUFFICIENT_QUANTITY);
+ 		}
+ 
+-		return { price, err };
++		return {
++			price: (this.grid ? this.grid.formatQuote(price as bigint) : price) as A,
++			err,
++		};
+ 	};
+ 
+-	public snapshot = (): Snapshot => {
+-		const bids: Array<{ price: number; orders: ILimitOrder[] }> = [];
+-		const asks: Array<{ price: number; orders: ILimitOrder[] }> = [];
+-		this.bids.priceTree().forEach((price: number, orders: OrderQueue) => {
+-			bids.push({ price, orders: orders.toArray().map((o) => o.toObject()) });
+-		});
+-		this.asks.priceTree().forEach((price: number, orders: OrderQueue) => {
+-			asks.push({ price, orders: orders.toArray().map((o) => o.toObject()) });
+-		});
+-		const stopBook = this.stopBook.snapshot();
+-		return { bids, asks, stopBook, ts: Date.now(), lastOp: this._lastOp };
++	public snapshot = (): Snapshot<A> => {
++		const snapshotSide = (side: OrderSide<Units<A>>): Snapshot<A>["bids"] => {
++			const levels: Snapshot<A>["bids"] = [];
++			side.priceTree().forEach((price, queue) => {
++				levels.push({
++					price: this.formatPrice(price),
++					orders: queue.toArray().map((order) => {
++						const data = order.toObject();
++						if (!this.grid) return this.formatAmounts(data);
++						return this.formatAmounts({
++							...data,
++							...(order.postOnly && { postOnly: true }),
++							...(order.ocoStopPrice !== undefined && {
++								ocoStopPrice: order.ocoStopPrice,
++							}),
++						});
++					}),
++				});
++			});
++			return levels;
++		};
++		const mapStopLevels = (levels: Snapshot<Units<A>>["stopBook"]["bids"]) =>
++			levels.map(({ price, orders }) => ({
++				price: this.formatPrice(price),
++				orders: orders.map(this.formatAmounts),
++			}));
++		const stops = this.stopBook.snapshot();
++		return {
++			bids: snapshotSide(this.bids),
++			asks: snapshotSide(this.asks),
++			stopBook: {
++				bids: mapStopLevels(stops.bids),
++				asks: mapStopLevels(stops.asks),
++			},
++			ts: Date.now(),
++			lastOp: this._lastOp,
++			...(this.grid && { marketPrice: this.marketPrice }),
++		};
++	};
++
++	private readAmounts<T extends object>(
++		order: T,
++		snapshot = false,
++	): WithAmounts<T, Units<A>> {
++		const grid = this.grid;
++		return (
++			grid
++				? mapOrderAmounts(
++						order,
++						snapshot
++							? grid.price.parseSnapshotAmount
++							: grid.price.parseOrderAmount,
++						snapshot
++							? grid.size.parseSnapshotAmount
++							: grid.size.parseOrderAmount,
++					)
++				: order
++		) as WithAmounts<T, Units<A>>;
++	}
++
++	private formatAmounts = <T extends object>(order: T): WithAmounts<T, A> => {
++		const grid = this.grid;
++		return (
++			grid ? mapOrderAmounts(order, grid.price.format, grid.size.format) : order
++		) as WithAmounts<T, A>;
+ 	};
+ 
++	private formatPrice(units: Units<A>): A {
++		return (this.grid ? this.grid.price.format(units as bigint) : units) as A;
++	}
++
++	private formatSize(units: Units<A>): A {
++		return (this.grid ? this.grid.size.format(units as bigint) : units) as A;
++	}
++
++	private formatResponse(response: ProcessResult<A>): IProcessOrder<A> {
++		if (this.grid === undefined) return response as unknown as IProcessOrder<A>;
++		const {
++			done,
++			activated,
++			partial,
++			partialQuantityProcessed,
++			quantityLeft,
++			stpExpired,
++			...rest
++		} = response;
++		return {
++			...rest,
++			done: done.map(this.formatAmounts),
++			activated: activated.map(this.formatAmounts),
++			partial: partial === null ? null : this.formatAmounts(partial),
++			partialQuantityProcessed: this.formatSize(partialQuantityProcessed),
++			quantityLeft: this.formatSize(quantityLeft ?? this.math.zero),
++			...(stpExpired && { stpExpired: stpExpired.map(this.formatAmounts) }),
++		};
++	}
++
++	private reject(error: ERROR, size = this.math.zero): IProcessOrder<A> {
++		const response = this.getProcessOrderResponse(size);
++		response.err = CustomError(error);
++		return this.formatResponse(response);
++	}
++
++	private shouldJournal(response: ProcessResult<A>): boolean {
++		// An STP or triggered stop error can follow fills or cancellations that
++		// must be replayed to recover an exact decimal book.
++		return (
++			this.enableJournaling &&
++			(response.err === null ||
++				(this.grid !== undefined &&
++					(response.done.length > 0 ||
++						response.activated.length > 0 ||
++						response.partial !== null ||
++						(response.stpExpired?.length ?? 0) > 0)))
++		);
++	}
++
+ 	private readonly _market = (
+-		options: MarketOrderOptions,
+-		incomingResponse?: IProcessOrder,
+-	): IProcessOrder => {
++		options: MarketOrderOptions<Units<A>>,
++		incomingResponse?: ProcessResult<A>,
++	): ProcessResult<A> => {
+ 		const response = incomingResponse ?? this.validateMarketOrder(options);
+ 		if (response.err !== null) return response;
+ 
+@@ -421,8 +580,8 @@ export class OrderBook {
+ 		const takerStpMode = options.stpMode;
+ 
+ 		let quantityToTrade = options.size;
+-		let iter: () => OrderQueue | undefined;
+-		let sideToProcess: OrderSide;
++		let iter: () => OrderQueue<Units<A>> | undefined;
++		let sideToProcess: OrderSide<Units<A>>;
+ 		if (options.side === Side.BUY) {
+ 			iter = this.asks.minPriceQueue;
+ 			sideToProcess = this.asks;
+@@ -437,7 +596,7 @@ export class OrderBook {
+ 			response.err === null
+ 		) {
+ 			// if sideToProcess.len > 0 it is not necessary to verify that bestPrice exists
+-			const bestPrice = iter() as OrderQueue;
++			const bestPrice = iter() as OrderQueue<Units<A>>;
+ 			const {
+ 				done,
+ 				partial,
+@@ -469,15 +628,16 @@ export class OrderBook {
+ 
+ 		if (response.err === null) {
+ 			this.executeConditionalOrder(options.side, priceBefore, response);
++			if (this.grid) response.quantityLeft = quantityToTrade;
+ 		}
+ 
+ 		return response;
+ 	};
+ 
+ 	private readonly _limit = (
+-		options: LimitOrderOptions & { ocoStopPrice?: number },
+-		incomingResponse?: IProcessOrder,
+-	): IProcessOrder => {
++		options: LimitOrderOptions<Units<A>> & { ocoStopPrice?: Units<A> },
++		incomingResponse?: ProcessResult<A>,
++	): ProcessResult<A> => {
+ 		const response = incomingResponse ?? this.validateLimitOrder(options);
+ 		if (response.err !== null) return response;
+ 		this.createLimitOrder(
+@@ -496,10 +656,14 @@ export class OrderBook {
+ 	};
+ 
+ 	private readonly _stopMarket = (
+-		options: StopMarketOrderOptions,
+-	): IProcessOrder => {
++		options: StopMarketOrderOptions<Units<A>>,
++	): ProcessResult<A> => {
+ 		const response = this.validateMarketOrder(options);
+ 		if (response.err !== null) return response;
++		if (this.grid && !(options.stopPrice > 0)) {
++			response.err = CustomError(ERROR.INVALID_PRICE);
++			return response;
++		}
+ 		const stopMarket = OrderFactory.createOrder({
+ 			...options,
+ 			type: OrderType.STOP_MARKET,
+@@ -508,10 +672,14 @@ export class OrderBook {
+ 	};
+ 
+ 	private readonly _stopLimit = (
+-		options: StopLimitOrderOptions,
+-	): IProcessOrder => {
++		options: StopLimitOrderOptions<Units<A>>,
++	): ProcessResult<A> => {
+ 		const response = this.validateLimitOrder(options);
+ 		if (response.err !== null) return response;
++		if (this.grid && !(options.stopPrice > 0)) {
++			response.err = CustomError(ERROR.INVALID_PRICE);
++			return response;
++		}
+ 		const stopLimit = OrderFactory.createOrder({
+ 			...options,
+ 			type: OrderType.STOP_LIMIT,
+@@ -520,10 +688,19 @@ export class OrderBook {
+ 		return this._stopOrder(stopLimit, response);
+ 	};
+ 
+-	private readonly _oco = (options: OCOOrderOptions): IProcessOrder => {
++	private readonly _oco = (
++		options: OCOOrderOptions<Units<A>>,
++	): ProcessResult<A> => {
+ 		const response = this.validateLimitOrder(options);
+ 		/* node:coverage ignore next - Already validated with limit test */
+ 		if (response.err !== null) return response;
++		if (
++			this.grid &&
++			(!(options.stopPrice > 0) || !(options.stopLimitPrice > 0))
++		) {
++			response.err = CustomError(ERROR.INVALID_PRICE);
++			return response;
++		}
+ 		if (this.validateOCOOrder(options)) {
+ 			// We use the same ID for Stop Limit and Limit Order, since
+ 			// we check only on limit order for duplicated ids
+@@ -560,9 +737,9 @@ export class OrderBook {
+ 	};
+ 
+ 	private readonly _stopOrder = (
+-		stopOrder: StopMarketOrder | StopLimitOrder,
+-		response: IProcessOrder,
+-	): IProcessOrder => {
++		stopOrder: StopMarketOrder<Units<A>> | StopLimitOrder<Units<A>>,
++		response: ProcessResult<A>,
++	): ProcessResult<A> => {
+ 		if (this.stopBook.validConditionalOrder(this._marketPrice, stopOrder)) {
+ 			this.stopBook.add(stopOrder);
+ 			response.done.push(stopOrder.toObject());
+@@ -572,42 +749,34 @@ export class OrderBook {
+ 		return response;
+ 	};
+ 
+-	private readonly restoreSnapshot = (snapshot: Snapshot): void => {
++	private readonly restoreSnapshot = (snapshot: Snapshot<A>): void => {
+ 		this._lastOp = snapshot.lastOp;
+-		for (const level of snapshot.bids) {
+-			for (const order of level.orders) {
+-				const newOrder = OrderFactory.createOrder(order);
+-				this.orders[newOrder.id] = newOrder;
+-				this.bids.append(newOrder);
+-			}
++		if (this.grid && snapshot.marketPrice !== undefined) {
++			this._marketPrice = this.readAmounts(
++				{ price: snapshot.marketPrice },
++				true,
++			).price;
+ 		}
+-
+-		for (const level of snapshot.asks) {
+-			for (const order of level.orders) {
+-				const newOrder = OrderFactory.createOrder(order);
+-				this.orders[newOrder.id] = newOrder;
+-				this.asks.append(newOrder);
+-			}
+-		}
+-
+-		if (snapshot.stopBook?.bids?.length > 0) {
+-			for (const level of snapshot.stopBook.bids) {
++		for (const [side, levels] of [
++			[this.bids, snapshot.bids],
++			[this.asks, snapshot.asks],
++		] as const) {
++			for (const level of levels) {
+ 				for (const order of level.orders) {
+-					// @ts-expect-error // TODO fix types
+-					const newOrder = OrderFactory.createOrder(order);
+-					// @ts-expect-error // TODO fix types
+-					this.stopBook.add(newOrder);
++					const newOrder = OrderFactory.createOrder(
++						this.readAmounts(order, true),
++					);
++					this.orders[newOrder.id] = newOrder;
++					side.append(newOrder);
+ 				}
+ 			}
+ 		}
+-
+-		if (snapshot.stopBook?.asks?.length > 0) {
+-			for (const level of snapshot.stopBook.asks) {
++		for (const levels of [snapshot.stopBook?.bids, snapshot.stopBook?.asks]) {
++			for (const level of levels ?? []) {
+ 				for (const order of level.orders) {
+-					// @ts-expect-error // TODO fix types
+-					const newOrder = OrderFactory.createOrder(order);
+-					// @ts-expect-error // TODO fix types
+-					this.stopBook.add(newOrder);
++					this.stopBook.add(
++						OrderFactory.createOrder(this.readAmounts(order, true)),
++					);
+ 				}
+ 			}
+ 		}
+@@ -622,12 +791,12 @@ export class OrderBook {
+ 	private readonly _cancelOrder = (
+ 		orderID: string,
+ 		internalDeletion = false,
+-	): ICancelOrder | undefined => {
++	): ICancelOrder<Units<A>> | undefined => {
+ 		const order = this.orders[orderID];
+ 		if (order === undefined) return;
+ 		delete this.orders[orderID];
+ 		const side = order.side === Side.BUY ? this.bids : this.asks;
+-		const response: ICancelOrder = {
++		const response: ICancelOrder<Units<A>> = {
+ 			order: side.remove(order)?.toObject(),
+ 		};
+ 
+@@ -649,34 +818,37 @@ export class OrderBook {
+ 		return response;
+ 	};
+ 
+-	private readonly getProcessOrderResponse = (size: number): IProcessOrder => {
++	private readonly getProcessOrderResponse = (
++		size: Units<A>,
++	): ProcessResult<A> => {
+ 		return {
+ 			done: [],
+ 			activated: [],
+ 			partial: null,
+-			partialQuantityProcessed: 0,
++			partialQuantityProcessed: this.math.zero,
+ 			quantityLeft: size,
+ 			err: null,
+ 		};
+ 	};
+ 
+ 	private readonly createLimitOrder = (
+-		response: IProcessOrder,
++		response: ProcessResult<A>,
+ 		side: Side,
+ 		orderID: string,
+-		size: number,
+-		price: number,
++		size: Units<A>,
++		price: Units<A>,
+ 		postOnly: boolean,
+ 		timeInForce: TimeInForce,
+-		ocoStopPrice?: number,
++		ocoStopPrice?: Units<A>,
+ 		takerAccountId?: string,
+ 		stpMode?: SelfTradePreventionMode,
+-	): LimitOrder | undefined => {
++	): LimitOrder<Units<A>> | undefined => {
+ 		let quantityToTrade = size;
+-		let sideToProcess: OrderSide;
+-		let sideToAdd: OrderSide;
+-		let comparator: (a: number, b: number) => boolean;
+-		let iter: () => OrderQueue | undefined;
++		const firstFill = response.done.length;
++		let sideToProcess: OrderSide<Units<A>>;
++		let sideToAdd: OrderSide<Units<A>>;
++		let comparator: (a: Units<A>, b: Units<A>) => boolean;
++		let iter: () => OrderQueue<Units<A>> | undefined;
+ 		if (side === Side.BUY) {
+ 			sideToAdd = this.bids;
+ 			sideToProcess = this.asks;
+@@ -690,7 +862,14 @@ export class OrderBook {
+ 		}
+ 
+ 		if (timeInForce === TimeInForce.FOK) {
+-			const fillable = this.canFillOrder(sideToProcess, side, size, price);
++			const fillable = this.canFillOrder(
++				sideToProcess,
++				comparator,
++				size,
++				price,
++				takerAccountId,
++				stpMode,
++			);
+ 			if (!fillable) {
+ 				response.err = CustomError(ERROR.LIMIT_ORDER_FOK_NOT_FILLABLE);
+ 				return;
+@@ -744,10 +923,17 @@ export class OrderBook {
+ 			return;
+ 		}
+ 
++		// Stop orders append their own fills to the same response. Calculate
++		// this order's average before any of those orders execute.
++		const fillPrice =
++			this.grid && quantityToTrade === 0n
++				? this.averageFillPrice(response, firstFill)
++				: undefined;
+ 		this.executeConditionalOrder(side, priceBefore, response);
++		if (this.grid) response.quantityLeft = quantityToTrade;
+ 
+-		let order: LimitOrder;
+-		const takerQty = size - quantityToTrade;
++		let order: LimitOrder<Units<A>>;
++		const takerQty = this.math.subtract(size, quantityToTrade);
+ 		const makerQty = quantityToTrade;
+ 		if (quantityToTrade > 0) {
+ 			order = OrderFactory.createOrder({
+@@ -767,31 +953,18 @@ export class OrderBook {
+ 				...(ocoStopPrice !== undefined ? { ocoStopPrice } : {}),
+ 			});
+ 			if (response.done.length > 0) {
+-				response.partialQuantityProcessed = size - quantityToTrade;
++				response.partialQuantityProcessed = takerQty;
+ 				response.partial = order.toObject();
+ 			}
+ 			this.orders[orderID] = sideToAdd.append(order);
+ 		} else {
+-			let totalQuantity = 0;
+-			let totalPrice = 0;
+-
+-			response.done.forEach((order: IOrder) => {
+-				totalQuantity += order.size;
+-				totalPrice += (order as ILimitOrder).price * order.size;
+-			});
+-
+-			if (response.partialQuantityProcessed > 0 && response.partial !== null) {
+-				totalQuantity += response.partialQuantityProcessed;
+-				totalPrice +=
+-					response.partial.price * response.partialQuantityProcessed;
+-			}
+ 			order = OrderFactory.createOrder({
+ 				id: orderID,
+ 				type: OrderType.LIMIT,
+ 				side,
+ 				size,
+ 				origSize: size,
+-				price: totalPrice / totalQuantity,
++				price: fillPrice ?? this.averageFillPrice(response),
+ 				time: Date.now(),
+ 				timeInForce,
+ 				postOnly,
+@@ -810,10 +983,32 @@ export class OrderBook {
+ 		return order;
+ 	};
+ 
++	private averageFillPrice(
++		response: ProcessResult<A>,
++		firstFill = 0,
++	): Units<A> {
++		const { zero, add, multiply, average } = this.math;
++		let totalQuantity = zero;
++		let totalPrice = zero;
++		for (let index = firstFill; index < response.done.length; index++) {
++			const order = response.done[index] as ILimitOrder<Units<A>>;
++			totalQuantity = add(totalQuantity, order.size);
++			totalPrice = add(totalPrice, multiply(order.price, order.size));
++		}
++		if (response.partialQuantityProcessed > 0 && response.partial !== null) {
++			totalQuantity = add(totalQuantity, response.partialQuantityProcessed);
++			totalPrice = add(
++				totalPrice,
++				multiply(response.partial.price, response.partialQuantityProcessed),
++			);
++		}
++		return average(totalPrice, totalQuantity);
++	}
++
+ 	private readonly executeConditionalOrder = (
+ 		side: Side,
+-		priceBefore: number,
+-		response: IProcessOrder,
++		priceBefore: Units<A>,
++		response: ProcessResult<A>,
+ 	): void => {
+ 		const pendingOrders = this.stopBook.getConditionalOrders(
+ 			side,
+@@ -821,7 +1016,7 @@ export class OrderBook {
+ 			this._marketPrice,
+ 		);
+ 		if (pendingOrders.length > 0) {
+-			const toBeExecuted: StopOrder[] = [];
++			const toBeExecuted: StopOrder<Units<A>>[] = [];
+ 			// Before get all orders to be executed and clean up the stop queue
+ 			// in order to avoid that an executed limit/market order run against
+ 			// the same stop order queue
+@@ -867,15 +1062,16 @@ export class OrderBook {
+ 		}
+ 	};
+ 
+-	private readonly replayJournal = (journal: JournalLog[]): void => {
++	private readonly replayJournal = (journal: JournalLog<A>[]): void => {
+ 		for (const log of journal) {
++			let response: IProcessOrder<A> | undefined;
+ 			switch (log.op) {
+ 				case "m": {
+ 					const { side, size } = log.o;
+ 					if (side == null || size == null) {
+ 						throw CustomError(ERROR.INVALID_JOURNAL_LOG);
+ 					}
+-					this.market(log.o);
++					response = this.market(log.o);
+ 					break;
+ 				}
+ 				case "l": {
+@@ -883,7 +1079,7 @@ export class OrderBook {
+ 					if (side == null || id == null || size == null || price == null) {
+ 						throw CustomError(ERROR.INVALID_JOURNAL_LOG);
+ 					}
+-					this.limit(log.o);
++					response = this.limit(log.o);
+ 					break;
+ 				}
+ 				case "sm": {
+@@ -891,7 +1087,7 @@ export class OrderBook {
+ 					if (side == null || size == null || stopPrice == null) {
+ 						throw CustomError(ERROR.INVALID_JOURNAL_LOG);
+ 					}
+-					this.stopMarket(log.o);
++					response = this.stopMarket(log.o);
+ 					break;
+ 				}
+ 				case "sl": {
+@@ -905,7 +1101,7 @@ export class OrderBook {
+ 					) {
+ 						throw CustomError(ERROR.INVALID_JOURNAL_LOG);
+ 					}
+-					this.stopLimit(log.o);
++					response = this.stopLimit(log.o);
+ 					break;
+ 				}
+ 				case "oco": {
+@@ -920,7 +1116,7 @@ export class OrderBook {
+ 					) {
+ 						throw CustomError(ERROR.INVALID_JOURNAL_LOG);
+ 					}
+-					this.oco(log.o);
++					response = this.oco(log.o);
+ 					break;
+ 				}
+ 				case "d":
+@@ -932,11 +1128,23 @@ export class OrderBook {
+ 					if (log.o.orderID == null || log.o.orderUpdate == null) {
+ 						throw CustomError(ERROR.INVALID_JOURNAL_LOG);
+ 					}
+-					this.modify(log.o.orderID, log.o.orderUpdate);
++					response = this.modify(log.o.orderID, log.o.orderUpdate);
+ 					break;
+ 				default:
+ 					throw CustomError(ERROR.INVALID_JOURNAL_LOG);
+ 			}
++			if (this.grid) {
++				const code = response?.err?.code;
++				if (
++					code === ErrorCodes[ERROR.INVALID_PRICE] ||
++					code === ErrorCodes[ERROR.INVALID_QUANTITY] ||
++					code === ErrorCodes[ERROR.INVALID_PRICE_OR_QUANTITY] ||
++					code === ErrorCodes[ERROR.INSUFFICIENT_QUANTITY]
++				) {
++					throw CustomError(ERROR.INVALID_JOURNAL_LOG);
++				}
++				this._lastOp = log.opId;
++			}
+ 		}
+ 	};
+ 
+@@ -945,7 +1153,9 @@ export class OrderBook {
+ 	 *    Buy: price < marketPrice < stopPrice
+ 	 *    Sell: price > marketPrice > stopPrice
+ 	 */
+-	private readonly validateOCOOrder = (options: OCOOrderOptions): boolean => {
++	private readonly validateOCOOrder = (
++		options: OCOOrderOptions<Units<A>>,
++	): boolean => {
+ 		let response = false;
+ 		if (
+ 			options.side === Side.BUY &&
+@@ -964,25 +1174,25 @@ export class OrderBook {
+ 		return response;
+ 	};
+ 
+-	private readonly greaterThanOrEqual = (a: number, b: number): boolean => {
++	private readonly greaterThanOrEqual = (a: Units<A>, b: Units<A>): boolean => {
+ 		return a >= b;
+ 	};
+ 
+-	private readonly lowerThanOrEqual = (a: number, b: number): boolean => {
++	private readonly lowerThanOrEqual = (a: Units<A>, b: Units<A>): boolean => {
+ 		return a <= b;
+ 	};
+ 
+ 	private readonly processQueue = (
+-		orderQueue: OrderQueue,
+-		quantityToTrade: number,
++		orderQueue: OrderQueue<Units<A>>,
++		quantityToTrade: Units<A>,
+ 		takerAccountId?: string,
+ 		stpMode?: SelfTradePreventionMode,
+-	): IProcessOrder => {
+-		const response: IProcessOrder = {
++	): ProcessResult<A> => {
++		const response: ProcessResult<A> = {
+ 			done: [],
+ 			activated: [],
+ 			partial: null,
+-			partialQuantityProcessed: 0,
++			partialQuantityProcessed: this.math.zero,
+ 			quantityLeft: quantityToTrade,
+ 			err: null,
+ 		};
+@@ -1012,7 +1222,7 @@ export class OrderBook {
+ 							case SelfTradePreventionMode.EXPIRE_TAKER: {
+ 								// Taker expires immediately, nothing matches
+ 								response.err = CustomError(ERROR.STP_TRIGGERED);
+-								response.quantityLeft = quantityToTrade;
++								if (!this.grid) response.quantityLeft = quantityToTrade;
+ 								return response;
+ 							}
+ 							case SelfTradePreventionMode.EXPIRE_BOTH: {
+@@ -1025,7 +1235,7 @@ export class OrderBook {
+ 									response.stpExpired.push(removedOrder.order);
+ 								}
+ 								response.err = CustomError(ERROR.STP_TRIGGERED);
+-								response.quantityLeft = quantityToTrade;
++								if (!this.grid) response.quantityLeft = quantityToTrade;
+ 								return response;
+ 							}
+ 						}
+@@ -1034,15 +1244,24 @@ export class OrderBook {
+ 					if (response.quantityLeft < headOrder.size) {
+ 						const partial = OrderFactory.createOrder({
+ 							...headOrder.toObject(),
+-							size: headOrder.size - response.quantityLeft,
++							size: this.math.subtract(headOrder.size, response.quantityLeft),
++							...(this.grid && headOrder.postOnly && { postOnly: true }),
+ 						});
+ 						response.partial = partial.toObject();
+ 						this.orders[headOrder.id] = partial;
+ 						response.partialQuantityProcessed = response.quantityLeft;
+-						orderQueue.update(headOrder, partial);
+-						response.quantityLeft = 0;
++						if (this.grid) {
++							const side = headOrder.side === Side.BUY ? this.bids : this.asks;
++							side.updateHead(orderQueue, headOrder, partial);
++						} else {
++							orderQueue.update(headOrder, partial);
++						}
++						response.quantityLeft = this.math.zero;
+ 					} else {
+-						response.quantityLeft = response.quantityLeft - headOrder.size;
++						response.quantityLeft = this.math.subtract(
++							response.quantityLeft,
++							headOrder.size,
++						);
+ 						const canceledOrder = this._cancelOrder(headOrder.id, true);
+ 						/* node:coverage ignore next - Unable to test when order is undefined */
+ 						if (canceledOrder?.order !== undefined) {
+@@ -1065,61 +1284,47 @@ export class OrderBook {
+ 	};
+ 
+ 	private readonly canFillOrder = (
+-		orderSide: OrderSide,
+-		side: Side,
+-		size: number,
+-		price: number,
+-	): boolean => {
+-		return side === Side.BUY
+-			? this.buyOrderCanBeFilled(orderSide, size, price)
+-			: this.sellOrderCanBeFilled(orderSide, size, price);
+-	};
+-
+-	private readonly buyOrderCanBeFilled = (
+-		orderSide: OrderSide,
+-		size: number,
+-		price: number,
++		orderSide: OrderSide<Units<A>>,
++		crosses: (limit: Units<A>, level: Units<A>) => boolean,
++		size: Units<A>,
++		price: Units<A>,
++		accountId?: string,
++		stpMode?: SelfTradePreventionMode,
+ 	): boolean => {
+ 		if (orderSide.volume() < size) {
+ 			return false;
+ 		}
+ 
+-		let cumulativeSize = 0;
++		const checkSelfTrade =
++			this.grid &&
++			accountId &&
++			stpMode != null &&
++			stpMode !== SelfTradePreventionMode.NONE;
++		const { zero, add } = this.math;
++		let cumulativeSize = zero;
+ 		// biome-ignore lint/suspicious/useIterableCallbackReturn: the forEach of the priceTree must return true to break the loop
+-		orderSide.priceTree().forEach((_: number, level: OrderQueue) => {
+-			if (price >= level.price() && cumulativeSize < size) {
+-				cumulativeSize += level.volume();
+-			} else {
+-				return true; // break the loop
++		orderSide.priceTree().forEach((_, level) => {
++			if (!crosses(price, level.price()) || !(cumulativeSize < size))
++				return true;
++			if (!checkSelfTrade) {
++				cumulativeSize = add(cumulativeSize, level.volume());
++				return;
+ 			}
+-		});
+-		return cumulativeSize >= size;
+-	};
+-
+-	private readonly sellOrderCanBeFilled = (
+-		orderSide: OrderSide,
+-		size: number,
+-		price: number,
+-	): boolean => {
+-		if (orderSide.volume() < size) {
+-			return false;
+-		}
+-
+-		let cumulativeSize = 0;
+-		// biome-ignore lint/suspicious/useIterableCallbackReturn: the forEach of the priceTree must return true to break the loop
+-		orderSide.priceTree().forEach((_: number, level: OrderQueue) => {
+-			if (price <= level.price() && cumulativeSize < size) {
+-				cumulativeSize += level.volume();
+-			} else {
+-				return true; // break the loop
++			for (const maker of level.toArray()) {
++				if (maker.accountId === accountId) {
++					if (stpMode !== SelfTradePreventionMode.EXPIRE_MAKER) return true;
++					continue;
++				}
++				cumulativeSize = add(cumulativeSize, maker.size);
++				if (cumulativeSize >= size) return true;
+ 			}
+ 		});
+ 		return cumulativeSize >= size;
+ 	};
+ 
+ 	private readonly validateMarketOrder = (
+-		order: MarketOrderOptions | StopMarketOrderOptions,
+-	): IProcessOrder => {
++		order: MarketOrderOptions<Units<A>> | StopMarketOrderOptions<Units<A>>,
++	): ProcessResult<A> => {
+ 		const response = this.getProcessOrderResponse(order.size);
+ 
+ 		if (![Side.SELL, Side.BUY].includes(order.side)) {
+@@ -1127,7 +1332,7 @@ export class OrderBook {
+ 			return response;
+ 		}
+ 
+-		if (typeof order.size !== "number" || order.size <= 0) {
++		if (typeof order.size !== typeof this.math.zero || order.size <= 0) {
+ 			response.err = CustomError(ERROR.INSUFFICIENT_QUANTITY);
+ 			return response;
+ 		}
+@@ -1135,8 +1340,8 @@ export class OrderBook {
+ 	};
+ 
+ 	private readonly validateLimitOrder = (
+-		options: LimitOrderOptions | StopLimitOrderOptions,
+-	): IProcessOrder => {
++		options: LimitOrderOptions<Units<A>> | StopLimitOrderOptions<Units<A>>,
++	): ProcessResult<A> => {
+ 		const response = this.getProcessOrderResponse(options.size);
+ 
+ 		if (![Side.SELL, Side.BUY].includes(options.side)) {
+@@ -1149,12 +1354,12 @@ export class OrderBook {
+ 			return response;
+ 		}
+ 
+-		if (typeof options.size !== "number" || options.size <= 0) {
++		if (typeof options.size !== typeof this.math.zero || options.size <= 0) {
+ 			response.err = CustomError(ERROR.INVALID_QUANTITY);
+ 			return response;
+ 		}
+ 
+-		if (typeof options.price !== "number" || options.price <= 0) {
++		if (typeof options.price !== typeof this.math.zero || options.price <= 0) {
+ 			response.err = CustomError(ERROR.INVALID_PRICE);
+ 			return response;
+ 		}
+diff --git a/src/orderqueue.ts b/src/orderqueue.ts
+index 1b34807..b957f4e 100644
+--- a/src/orderqueue.ts
++++ b/src/orderqueue.ts
+@@ -1,18 +1,22 @@
+ /* node:coverage ignore next - Don't know why first and last line of each file count as uncovered */
+ import Denque from "denque";
++import { type Amount, type Arithmetic, arithmeticFor } from "./arithmetic";
+ import type { LimitOrder } from "./order";
+ 
+-export class OrderQueue {
+-	private readonly _price: number;
+-	private _volume: number;
++export class OrderQueue<A extends Amount = number> {
++	private readonly _price: A;
++	private _volume: A;
+ 	// { orderID: index } index in denque
+-	private readonly _orders: Denque<LimitOrder>;
++	private readonly _orders: Denque<LimitOrder<A>>;
+ 	private _ordersMap: { [key: string]: number } = {};
+ 
+-	constructor(price: number) {
++	constructor(
++		price: NoInfer<A>,
++		private readonly math: Arithmetic<A> = arithmeticFor<A>(price),
++	) {
+ 		this._price = price;
+-		this._volume = 0;
+-		this._orders = new Denque<LimitOrder>();
++		this._volume = math.zero;
++		this._orders = new Denque<LimitOrder<A>>();
+ 	}
+ 
+ 	// returns the number of orders in queue
+@@ -20,42 +24,42 @@ export class OrderQueue {
+ 		return this._orders.length;
+ 	};
+ 
+-	toArray = (): LimitOrder[] => {
++	toArray = (): LimitOrder<A>[] => {
+ 		return this._orders.toArray();
+ 	};
+ 
+ 	// returns price level of the queue
+-	price = (): number => {
++	price = (): A => {
+ 		return this._price;
+ 	};
+ 
+ 	// returns price level of the queue
+-	volume = (): number => {
++	volume = (): A => {
+ 		return this._volume;
+ 	};
+ 
+ 	// returns top order in queue
+-	head = (): LimitOrder | undefined => {
++	head = (): LimitOrder<A> | undefined => {
+ 		return this._orders.peekFront();
+ 	};
+ 
+ 	// returns bottom order in queue
+-	tail = (): LimitOrder | undefined => {
++	tail = (): LimitOrder<A> | undefined => {
+ 		return this._orders.peekBack();
+ 	};
+ 
+ 	// adds order to tail of the queue
+-	append = (order: LimitOrder): LimitOrder => {
+-		this._volume += order.size;
++	append = (order: LimitOrder<A>): LimitOrder<A> => {
++		this._volume = this.math.add(this._volume, order.size);
+ 		this._orders.push(order);
+ 		this._ordersMap[order.id] = this._orders.length - 1;
+ 		return order;
+ 	};
+ 
+ 	// sets up new order to list value
+-	update = (oldOrder: LimitOrder, newOrder: LimitOrder): void => {
+-		this._volume -= oldOrder.size;
+-		this._volume += newOrder.size;
++	update = (oldOrder: LimitOrder<A>, newOrder: LimitOrder<A>): void => {
++		this._volume = this.math.subtract(this._volume, oldOrder.size);
++		this._volume = this.math.add(this._volume, newOrder.size);
+ 		// Remove old order from head
+ 		this._orders.shift();
+ 		delete this._ordersMap[oldOrder.id];
+@@ -65,8 +69,8 @@ export class OrderQueue {
+ 	};
+ 
+ 	// removes order from the queue
+-	remove = (order: LimitOrder): void => {
+-		this._volume -= order.size;
++	remove = (order: LimitOrder<A>): void => {
++		this._volume = this.math.subtract(this._volume, order.size);
+ 		const deletedOrderIndex = this._ordersMap[order.id];
+ 		this._orders.removeOne(deletedOrderIndex);
+ 		delete this._ordersMap[order.id];
+@@ -78,8 +82,11 @@ export class OrderQueue {
+ 		}
+ 	};
+ 
+-	updateOrderSize = (order: LimitOrder, size: number): void => {
+-		this._volume += size - order.size; // update volume
++	updateOrderSize = (order: LimitOrder<A>, size: A): void => {
++		this._volume = this.math.add(
++			this._volume,
++			this.math.subtract(size, order.size),
++		);
+ 		order.size = size;
+ 		order.time = Date.now();
+ 	};
+diff --git a/src/orderside.ts b/src/orderside.ts
+index 32f9092..dd535d9 100644
+--- a/src/orderside.ts
++++ b/src/orderside.ts
+@@ -1,26 +1,30 @@
+ /* node:coverage ignore next - Don't know why first and last line of each file count as uncovered */
+ import createRBTree from "functional-red-black-tree";
++import { type Amount, type Arithmetic, arithmeticFor } from "./arithmetic";
+ import { CustomError, ERROR } from "./errors";
+ import { type LimitOrder, OrderFactory } from "./order";
+ import { OrderQueue } from "./orderqueue";
+ import { type OrderUpdatePrice, type OrderUpdateSize, Side } from "./types";
+ 
+-export class OrderSide {
+-	private _priceTree: createRBTree.Tree<number, OrderQueue>;
+-	private _prices: { [key: string]: OrderQueue } = {};
+-	private _volume = 0;
+-	private _total = 0;
++export class OrderSide<A extends Amount = number> {
++	private _priceTree: createRBTree.Tree<A, OrderQueue<A>>;
++	private _prices: { [key: string]: OrderQueue<A> } = {};
++	private _volume: A;
++	private _total: A;
+ 	private _numOrders = 0;
+ 	private _depthSide = 0;
+ 	private readonly _side: Side = Side.SELL;
+ 
+-	constructor(side: Side) {
++	constructor(
++		side: Side,
++		private readonly math: Arithmetic<A> = arithmeticFor(0 as A),
++	) {
+ 		const compare =
+-			side === Side.SELL
+-				? (a: number, b: number) => a - b
+-				: (a: number, b: number) => b - a;
+-		this._priceTree = createRBTree<number, OrderQueue>(compare);
++			side === Side.SELL ? math.compare : (a: A, b: A) => math.compare(b, a);
++		this._priceTree = createRBTree<A, OrderQueue<A>>(compare);
+ 		this._side = side;
++		this._volume = math.zero;
++		this._total = math.zero;
+ 	}
+ 
+ 	// returns amount of orders
+@@ -34,38 +38,41 @@ export class OrderSide {
+ 	};
+ 
+ 	// returns total amount of quantity in side
+-	volume = (): number => {
++	volume = (): A => {
+ 		return this._volume;
+ 	};
+ 
+ 	// returns the total (size * price of each price level) in side
+-	total = (): number => {
++	total = (): A => {
+ 		return this._total;
+ 	};
+ 
+ 	// returns the price tree in side
+-	priceTree = (): createRBTree.Tree<number, OrderQueue> => {
++	priceTree = (): createRBTree.Tree<A, OrderQueue<A>> => {
+ 		return this._priceTree;
+ 	};
+ 
+ 	// appends order to definite price level
+-	append = (order: LimitOrder): LimitOrder => {
++	append = (order: LimitOrder<A>): LimitOrder<A> => {
+ 		const price = order.price;
+ 		const strPrice = price.toString();
+ 		if (this._prices[strPrice] === undefined) {
+-			const priceQueue = new OrderQueue(price);
++			const priceQueue = new OrderQueue(price, this.math);
+ 			this._prices[strPrice] = priceQueue;
+ 			this._priceTree = this._priceTree.insert(price, priceQueue);
+ 			this._depthSide += 1;
+ 		}
+ 		this._numOrders += 1;
+-		this._volume += order.size;
+-		this._total += order.size * order.price;
++		this._volume = this.math.add(this._volume, order.size);
++		this._total = this.math.add(
++			this._total,
++			this.math.multiply(order.size, price),
++		);
+ 		return this._prices[strPrice].append(order);
+ 	};
+ 
+ 	// removes order from definite price level
+-	remove = (order: LimitOrder): LimitOrder => {
++	remove = (order: LimitOrder<A>): LimitOrder<A> => {
+ 		const price = order.price;
+ 		const strPrice = price.toString();
+ 		if (this._prices[strPrice] === undefined) {
+@@ -79,16 +86,33 @@ export class OrderSide {
+ 		}
+ 
+ 		this._numOrders -= 1;
+-		this._volume -= order.size;
+-		this._total -= order.size * order.price;
++		this._volume = this.math.subtract(this._volume, order.size);
++		this._total = this.math.subtract(
++			this._total,
++			this.math.multiply(order.size, price),
++		);
+ 		return order;
+ 	};
+ 
++	updateHead = (
++		queue: OrderQueue<A>,
++		oldOrder: LimitOrder<A>,
++		newOrder: LimitOrder<A>,
++	): void => {
++		const filledSize = this.math.subtract(oldOrder.size, newOrder.size);
++		this._volume = this.math.subtract(this._volume, filledSize);
++		this._total = this.math.subtract(
++			this._total,
++			this.math.multiply(filledSize, oldOrder.price),
++		);
++		queue.update(oldOrder, newOrder);
++	};
++
+ 	// Update the price of an order and return the order with the updated price
+ 	updateOrderPrice = (
+-		oldOrder: LimitOrder,
+-		orderUpdate: OrderUpdatePrice,
+-	): LimitOrder => {
++		oldOrder: LimitOrder<A>,
++		orderUpdate: OrderUpdatePrice<A>,
++	): LimitOrder<A> => {
+ 		this.remove(oldOrder);
+ 		const newOrder = OrderFactory.createOrder({
+ 			...oldOrder.toObject(),
+@@ -102,13 +126,21 @@ export class OrderSide {
+ 
+ 	// Update the price of an order and return the order with the updated price
+ 	updateOrderSize = (
+-		oldOrder: LimitOrder,
+-		orderUpdate: OrderUpdateSize,
+-	): LimitOrder => {
++		oldOrder: LimitOrder<A>,
++		orderUpdate: OrderUpdateSize<A>,
++	): LimitOrder<A> => {
+ 		const newOrderPrice = orderUpdate.price ?? oldOrder.price;
+-		this._volume += orderUpdate.size - oldOrder.size;
+-		this._total +=
+-			orderUpdate.size * newOrderPrice - oldOrder.size * oldOrder.price;
++		this._volume = this.math.add(
++			this._volume,
++			this.math.subtract(orderUpdate.size, oldOrder.size),
++		);
++		this._total = this.math.add(
++			this._total,
++			this.math.subtract(
++				this.math.multiply(orderUpdate.size, newOrderPrice),
++				this.math.multiply(oldOrder.size, oldOrder.price),
++			),
++		);
+ 		this._prices[oldOrder.price.toString()].updateOrderSize(
+ 			oldOrder,
+ 			orderUpdate.size,
+@@ -117,7 +149,7 @@ export class OrderSide {
+ 	};
+ 
+ 	// returns max level of price
+-	maxPriceQueue = (): OrderQueue | undefined => {
++	maxPriceQueue = (): OrderQueue<A> | undefined => {
+ 		if (this._depthSide > 0) {
+ 			const max =
+ 				this._side === Side.SELL ? this._priceTree.end : this._priceTree.begin;
+@@ -126,7 +158,7 @@ export class OrderSide {
+ 	};
+ 
+ 	// returns min level of price
+-	minPriceQueue = (): OrderQueue | undefined => {
++	minPriceQueue = (): OrderQueue<A> | undefined => {
+ 		if (this._depthSide > 0) {
+ 			const min =
+ 				this._side === Side.SELL ? this._priceTree.begin : this._priceTree.end;
+@@ -135,7 +167,7 @@ export class OrderSide {
+ 	};
+ 
+ 	// returns nearest OrderQueue with price less than given
+-	lowerThan = (price: number): OrderQueue | undefined => {
++	lowerThan = (price: A): OrderQueue<A> | undefined => {
+ 		const node =
+ 			this._side === Side.SELL
+ 				? this._priceTree.lt(price)
+@@ -144,7 +176,7 @@ export class OrderSide {
+ 	};
+ 
+ 	// returns nearest OrderQueue with price greater than given
+-	greaterThan = (price: number): OrderQueue | undefined => {
++	greaterThan = (price: A): OrderQueue<A> | undefined => {
+ 		const node =
+ 			this._side === Side.SELL
+ 				? this._priceTree.gt(price)
+@@ -153,8 +185,8 @@ export class OrderSide {
+ 	};
+ 
+ 	// returns all orders
+-	orders = (): LimitOrder[] => {
+-		let orders: LimitOrder[] = [];
++	orders = (): LimitOrder<A>[] => {
++		let orders: LimitOrder<A>[] = [];
+ 		for (const price in this._prices) {
+ 			const allOrders = this._prices[price].toArray();
+ 			orders = orders.concat(allOrders);
+@@ -162,12 +194,14 @@ export class OrderSide {
+ 		return orders;
+ 	};
+ 
+-	toString = (): string => {
++	toString = (
++		formatPrice: (price: A) => string = String,
++		formatSize: (size: A) => string = String,
++	): string => {
+ 		let s = "";
+ 		let level = this.maxPriceQueue();
+ 		while (level !== undefined) {
+-			const volume: string = level.volume().toString();
+-			s += `\n${level.price()} -> ${volume}`;
++			s += `\n${formatPrice(level.price())} -> ${formatSize(level.volume())}`;
+ 			level = this.lowerThan(level.price());
+ 		}
+ 		return s;
+diff --git a/src/stopbook.ts b/src/stopbook.ts
+index cb5ec5d..7a968e6 100644
+--- a/src/stopbook.ts
++++ b/src/stopbook.ts
+@@ -1,41 +1,38 @@
+ /* node:coverage ignore next - Don't know why first and last line of each file count as uncovered */
++import { type Amount, type Arithmetic, arithmeticFor } from "./arithmetic";
+ import type { StopQueue } from "./stopqueue";
+ import { StopSide } from "./stopside";
+ import { type IStopOrder, OrderType, Side, type StopOrder } from "./types";
+ 
+-export class StopBook {
+-	private readonly bids: StopSide;
+-	private readonly asks: StopSide;
++export class StopBook<A extends Amount = number> {
++	private readonly bids: StopSide<A>;
++	private readonly asks: StopSide<A>;
+ 
+-	constructor() {
+-		this.bids = new StopSide(Side.BUY);
+-		this.asks = new StopSide(Side.SELL);
++	constructor(math: Arithmetic<A> = arithmeticFor(0 as A)) {
++		this.bids = new StopSide(Side.BUY, math);
++		this.asks = new StopSide(Side.SELL, math);
+ 	}
+ 
+-	add = (order: StopOrder): void => {
++	add = (order: StopOrder<A>): void => {
+ 		const stopSide = order.side === Side.BUY ? this.bids : this.asks;
+ 		stopSide.append(order);
+ 	};
+ 
+-	remove = (
+-		side: Side,
+-		id: string,
+-		stopPrice: number,
+-	): StopOrder | undefined => {
++	remove = (side: Side, id: string, stopPrice: A): StopOrder<A> | undefined => {
+ 		const stopSide = side === Side.BUY ? this.bids : this.asks;
+ 		return stopSide.remove(id, stopPrice);
+ 	};
+ 
+-	removePriceLevel = (side: Side, priceLevel: number): void => {
++	removePriceLevel = (side: Side, priceLevel: A): void => {
+ 		const stopSide = side === Side.BUY ? this.bids : this.asks;
+ 		stopSide.removePriceLevel(priceLevel);
+ 	};
+ 
+ 	getConditionalOrders = (
+ 		side: Side,
+-		priceBefore: number,
+-		marketPrice: number,
+-	): StopQueue[] => {
++		priceBefore: A,
++		marketPrice: A,
++	): StopQueue<A>[] => {
+ 		const stopSide = side === Side.BUY ? this.bids : this.asks;
+ 		return stopSide.between(priceBefore, marketPrice);
+ 	};
+@@ -48,7 +45,7 @@ export class StopBook {
+ 	 *    Buy: marketPrice < stopPrice
+ 	 *    Sell: marketPrice > stopPrice
+ 	 */
+-	validConditionalOrder = (marketPrice: number, order: StopOrder): boolean => {
++	validConditionalOrder = (marketPrice: A, order: StopOrder<A>): boolean => {
+ 		let response = false;
+ 		const { type, side, stopPrice } = order;
+ 		if (type === OrderType.STOP_LIMIT) {
+@@ -78,12 +75,12 @@ export class StopBook {
+ 	};
+ 
+ 	snapshot = () => {
+-		const bids: Array<{ price: number; orders: IStopOrder[] }> = [];
+-		const asks: Array<{ price: number; orders: IStopOrder[] }> = [];
+-		this.bids.priceTree().forEach((price: number, orders: StopQueue) => {
++		const bids: Array<{ price: A; orders: IStopOrder<A>[] }> = [];
++		const asks: Array<{ price: A; orders: IStopOrder<A>[] }> = [];
++		this.bids.priceTree().forEach((price: A, orders: StopQueue<A>) => {
+ 			bids.push({ price, orders: orders.toArray().map((o) => o.toObject()) });
+ 		});
+-		this.asks.priceTree().forEach((price: number, orders: StopQueue) => {
++		this.asks.priceTree().forEach((price: A, orders: StopQueue<A>) => {
+ 			asks.push({ price, orders: orders.toArray().map((o) => o.toObject()) });
+ 		});
+ 		return { bids, asks };
+diff --git a/src/stopqueue.ts b/src/stopqueue.ts
+index 8b9917e..663a3fb 100644
+--- a/src/stopqueue.ts
++++ b/src/stopqueue.ts
+@@ -1,18 +1,19 @@
+ /* node:coverage ignore next - Don't know why first and last line of each file count as uncovered */
+ import Denque from "denque";
++import type { Amount } from "./arithmetic";
+ import type { StopOrder } from "./types";
+ 
+-export class StopQueue {
+-	private readonly _price: number;
+-	private readonly _orders: Denque<StopOrder>;
++export class StopQueue<A extends Amount = number> {
++	private readonly _price: A;
++	private readonly _orders: Denque<StopOrder<A>>;
+ 	private _ordersMap: { [key: string]: number } = {};
+ 
+-	constructor(price: number) {
++	constructor(price: NoInfer<A>) {
+ 		this._price = price;
+-		this._orders = new Denque<StopOrder>();
++		this._orders = new Denque<StopOrder<A>>();
+ 	}
+ 
+-	get price(): number {
++	get price(): A {
+ 		return this._price;
+ 	}
+ 
+@@ -22,7 +23,7 @@ export class StopQueue {
+ 	};
+ 
+ 	// remove order from head of queue
+-	removeFromHead = (): StopOrder | undefined => {
++	removeFromHead = (): StopOrder<A> | undefined => {
+ 		// We can't use the shift method here because we need
+ 		// to update index in the map, so we use the remove(id) function
+ 		const order = this._orders.peekFront();
+@@ -31,14 +32,14 @@ export class StopQueue {
+ 	};
+ 
+ 	// adds order to tail of the queue
+-	append = (order: StopOrder): StopOrder => {
++	append = (order: StopOrder<A>): StopOrder<A> => {
+ 		this._orders.push(order);
+ 		this._ordersMap[order.id] = this._orders.length - 1;
+ 		return order;
+ 	};
+ 
+ 	// removes order from the queue
+-	remove = (id: string): StopOrder | undefined => {
++	remove = (id: string): StopOrder<A> | undefined => {
+ 		const deletedOrderIndex = this._ordersMap[id];
+ 		if (deletedOrderIndex === undefined) return;
+ 
+@@ -53,7 +54,7 @@ export class StopQueue {
+ 		return deletedOrder;
+ 	};
+ 
+-	toArray = (): StopOrder[] => {
++	toArray = (): StopOrder<A>[] => {
+ 		return this._orders.toArray();
+ 	};
+ 	/* node:coverage ignore next - Don't know why first and last line of each file count as uncovered */
+diff --git a/src/stopside.ts b/src/stopside.ts
+index d424051..64cd1f9 100644
+--- a/src/stopside.ts
++++ b/src/stopside.ts
+@@ -1,29 +1,28 @@
+ /* node:coverage ignore next - Don't know why first and last line of each file count as uncovered */
+ import createRBTree from "functional-red-black-tree";
++import { type Amount, type Arithmetic, arithmeticFor } from "./arithmetic";
+ import { CustomError, ERROR } from "./errors";
+ import { StopQueue } from "./stopqueue";
+ import { Side, type StopOrder } from "./types";
+ 
+-export class StopSide {
+-	private _priceTree: createRBTree.Tree<number, StopQueue>;
+-	private _prices: { [key: string]: StopQueue } = {};
++export class StopSide<A extends Amount = number> {
++	private _priceTree: createRBTree.Tree<A, StopQueue<A>>;
++	private _prices: { [key: string]: StopQueue<A> } = {};
+ 	private readonly _side: Side;
+ 
+-	constructor(side: Side) {
++	constructor(side: Side, math: Arithmetic<A> = arithmeticFor(0 as A)) {
+ 		const compare =
+-			side === Side.SELL
+-				? (a: number, b: number) => a - b
+-				: (a: number, b: number) => b - a;
+-		this._priceTree = createRBTree<number, StopQueue>(compare);
++			side === Side.SELL ? math.compare : (a: A, b: A) => math.compare(b, a);
++		this._priceTree = createRBTree<A, StopQueue<A>>(compare);
+ 		this._side = side;
+ 	}
+ 
+ 	// appends order to definite price level
+-	append = (order: StopOrder): StopOrder => {
++	append = (order: StopOrder<A>): StopOrder<A> => {
+ 		const price = order.stopPrice;
+ 		const strPrice = price.toString();
+ 		if (this._prices[strPrice] === undefined) {
+-			const priceQueue = new StopQueue(price);
++			const priceQueue = new StopQueue<A>(price);
+ 			this._prices[strPrice] = priceQueue;
+ 			this._priceTree = this._priceTree.insert(price, priceQueue);
+ 		}
+@@ -31,7 +30,7 @@ export class StopSide {
+ 	};
+ 
+ 	// removes order from definite price level
+-	remove = (id: string, stopPrice: number): StopOrder | undefined => {
++	remove = (id: string, stopPrice: A): StopOrder<A> | undefined => {
+ 		const strPrice = stopPrice.toString();
+ 		if (this._prices[strPrice] === undefined) {
+ 			throw CustomError(ERROR.INVALID_PRICE_LEVEL);
+@@ -44,41 +43,28 @@ export class StopSide {
+ 		return deletedOrder;
+ 	};
+ 
+-	removePriceLevel = (priceLevel: number): void => {
++	removePriceLevel = (priceLevel: A): void => {
+ 		delete this._prices[priceLevel.toString()];
+ 		this._priceTree = this._priceTree.remove(priceLevel);
+ 	};
+ 
+ 	// Get orders queue between two price levels
+-	between = (priceBefore: number, marketPrice: number): StopQueue[] => {
+-		const queues: StopQueue[] = [];
+-		let lowerBound = priceBefore;
+-		let upperBound = marketPrice;
+-		const highest = Math.max(priceBefore, marketPrice);
+-		const lowest = Math.min(priceBefore, marketPrice);
+-		if (this._side === Side.BUY) {
+-			lowerBound = highest;
+-			upperBound = lowest - 1;
+-		} else {
+-			lowerBound = lowest;
+-			upperBound = highest + 1;
++	between = (priceBefore: A, marketPrice: A): StopQueue<A>[] => {
++		const queues: StopQueue<A>[] = [];
++		const highest = priceBefore > marketPrice ? priceBefore : marketPrice;
++		const lowest = priceBefore < marketPrice ? priceBefore : marketPrice;
++		const isBuy = this._side === Side.BUY;
++		const iterator = this._priceTree.ge(isBuy ? highest : lowest);
++		while (iterator.value !== undefined) {
++			const price = iterator.value.price;
++			if (isBuy ? price < lowest : price > highest) break;
++			queues.push(iterator.value);
++			iterator.next();
+ 		}
+-		this._priceTree.forEach(
+-			(price, queue) => {
+-				if (
+-					(this._side === Side.BUY && price >= lowest) ||
+-					(this._side === Side.SELL && price <= highest)
+-				) {
+-					queues.push(queue);
+-				}
+-			},
+-			lowerBound, // Inclusive
+-			upperBound, // Exclusive (so we add +-1 depending on the side)
+-		);
+ 		return queues;
+ 	};
+ 
+-	priceTree = (): createRBTree.Tree<number, StopQueue> => {
++	priceTree = (): createRBTree.Tree<A, StopQueue<A>> => {
+ 		return this._priceTree;
+ 	};
+ 	/* node:coverage ignore next - Don't know why first and last line of each file count as uncovered */
+diff --git a/src/types.ts b/src/types.ts
+index 67924cd..f91b52b 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -1,4 +1,6 @@
+ /* node:coverage disable */
++
++import type { Amount } from "./arithmetic";
+ import type { OrderBookError } from "./errors";
+ import type { LimitOrder, StopLimitOrder, StopMarketOrder } from "./order";
+ export enum Side {
+@@ -32,17 +34,19 @@ export interface IError {
+ 	message: string;
+ }
+ 
+-export type StopOrder = StopLimitOrder | StopMarketOrder;
+-export type Order = LimitOrder | StopOrder;
++export type StopOrder<A extends Amount = number> =
++	| StopLimitOrder<A>
++	| StopMarketOrder<A>;
++export type Order<A extends Amount = number> = LimitOrder<A> | StopOrder<A>;
+ 
+-interface BaseOrderOptions {
++interface BaseOrderOptions<A = number> {
+ 	id?: string;
+ 	side: Side;
+-	size: number;
++	size: A;
+ 	accountId?: string;
+ 	stpMode?: SelfTradePreventionMode;
+ }
+-interface InternalBaseOrderOptions extends BaseOrderOptions {
++interface InternalBaseOrderOptions<A = number> extends BaseOrderOptions<A> {
+ 	type: OrderType;
+ 	time?: number;
+ 	accountId?: string;
+@@ -51,33 +55,35 @@ interface InternalBaseOrderOptions extends BaseOrderOptions {
+ /**
+  * Specific options for a market order.
+  */
+-export interface MarketOrderOptions extends BaseOrderOptions {}
+-interface IMarketOrderOptions extends InternalBaseOrderOptions {}
+-export interface InternalMarketOrderOptions extends IMarketOrderOptions {
++export interface MarketOrderOptions<A = number> extends BaseOrderOptions<A> {}
++interface IMarketOrderOptions<A = number> extends InternalBaseOrderOptions<A> {}
++export interface InternalMarketOrderOptions<A = number>
++	extends IMarketOrderOptions<A> {
+ 	type: OrderType.MARKET;
+ }
+ 
+ /**
+  * Specific options for a limit order.
+  */
+-export interface LimitOrderOptions extends MarketOrderOptions {
++export interface LimitOrderOptions<A = number> extends MarketOrderOptions<A> {
+ 	id: string;
+-	price: number;
++	price: A;
+ 	timeInForce?: TimeInForce;
+ 	postOnly?: boolean;
+ }
+-interface ILimitOrderOptions extends InternalBaseOrderOptions {
++interface ILimitOrderOptions<A = number> extends InternalBaseOrderOptions<A> {
+ 	id: string;
+-	price: number;
++	price: A;
+ 	timeInForce: TimeInForce;
+ }
+-export interface InternalLimitOrderOptions extends ILimitOrderOptions {
++export interface InternalLimitOrderOptions<A = number>
++	extends ILimitOrderOptions<A> {
+ 	type: OrderType.LIMIT;
+-	origSize: number;
+-	makerQty: number;
+-	takerQty: number;
++	origSize: A;
++	makerQty: A;
++	takerQty: A;
+ 	postOnly?: boolean;
+-	ocoStopPrice?: number;
++	ocoStopPrice?: A;
+ 	accountId?: string;
+ 	stpMode?: SelfTradePreventionMode;
+ }
+@@ -85,12 +91,14 @@ export interface InternalLimitOrderOptions extends ILimitOrderOptions {
+ /**
+  * Specific options for a stop market order.
+  */
+-export interface StopMarketOrderOptions extends MarketOrderOptions {
+-	stopPrice: number;
++export interface StopMarketOrderOptions<A = number>
++	extends MarketOrderOptions<A> {
++	stopPrice: A;
+ }
+-export interface InternalStopMarketOrderOptions extends IMarketOrderOptions {
++export interface InternalStopMarketOrderOptions<A = number>
++	extends IMarketOrderOptions<A> {
+ 	type: OrderType.STOP_MARKET;
+-	stopPrice: number;
++	stopPrice: A;
+ 	accountId?: string;
+ 	stpMode?: SelfTradePreventionMode;
+ }
+@@ -98,12 +106,14 @@ export interface InternalStopMarketOrderOptions extends IMarketOrderOptions {
+ /**
+  * Specific options for a stop limit order.
+  */
+-export interface StopLimitOrderOptions extends LimitOrderOptions {
+-	stopPrice: number;
++export interface StopLimitOrderOptions<A = number>
++	extends LimitOrderOptions<A> {
++	stopPrice: A;
+ }
+-export interface InternalStopLimitOrderOptions extends ILimitOrderOptions {
++export interface InternalStopLimitOrderOptions<A = number>
++	extends ILimitOrderOptions<A> {
+ 	type: OrderType.STOP_LIMIT;
+-	stopPrice: number;
++	stopPrice: A;
+ 	isOCO?: boolean;
+ 	accountId?: string;
+ 	stpMode?: SelfTradePreventionMode;
+@@ -112,37 +122,37 @@ export interface InternalStopLimitOrderOptions extends ILimitOrderOptions {
+ /**
+  * Specific options for oco order.
+  */
+-export interface OCOOrderOptions extends StopLimitOrderOptions {
+-	stopLimitPrice: number;
++export interface OCOOrderOptions<A = number> extends StopLimitOrderOptions<A> {
++	stopLimitPrice: A;
+ 	stopLimitTimeInForce?: TimeInForce;
+ }
+ 
+ /**
+  * Object object representation of a market order returned by the toObject() method.
+  */
+-export interface IMarketOrder {
++export interface IMarketOrder<A = number> {
+ 	id: string;
+ 	type: OrderType;
+ 	side: Side;
+-	size: number;
+-	origSize: number;
++	size: A;
++	origSize: A;
+ 	time: number;
+ }
+ 
+ /**
+  * Object object representation of a limit order returned by the toObject() method.
+  */
+-export interface ILimitOrder {
++export interface ILimitOrder<A = number> {
+ 	id: string;
+ 	type: OrderType.LIMIT;
+ 	side: Side;
+-	size: number;
+-	origSize: number;
+-	price: number;
++	size: A;
++	origSize: A;
++	price: A;
+ 	time: number;
+ 	timeInForce: TimeInForce;
+-	takerQty: number;
+-	makerQty: number;
++	takerQty: A;
++	makerQty: A;
+ 	accountId?: string;
+ 	stpMode?: SelfTradePreventionMode;
+ }
+@@ -150,12 +160,12 @@ export interface ILimitOrder {
+ /**
+  * Object object representation of a stop market order returned by the toObject() method.
+  */
+-export interface IStopMarketOrder {
++export interface IStopMarketOrder<A = number> {
+ 	id: string;
+-	type: OrderType;
++	type: OrderType.STOP_MARKET;
+ 	side: Side;
+-	size: number;
+-	stopPrice: number;
++	size: A;
++	stopPrice: A;
+ 	time: number;
+ 	accountId?: string;
+ 	stpMode?: SelfTradePreventionMode;
+@@ -164,13 +174,13 @@ export interface IStopMarketOrder {
+ /**
+  * Object object representation of a stop limit order returned by the toObject() method.
+  */
+-export interface IStopLimitOrder {
++export interface IStopLimitOrder<A = number> {
+ 	id: string;
+-	type: OrderType;
++	type: OrderType.STOP_LIMIT;
+ 	side: Side;
+-	size: number;
+-	price: number;
+-	stopPrice: number;
++	size: A;
++	price: A;
++	stopPrice: A;
+ 	timeInForce: TimeInForce;
+ 	time: number;
+ 	isOCO: boolean;
+@@ -181,54 +191,54 @@ export interface IStopLimitOrder {
+ /**
+  * Represents an order in the order book.
+  */
+-export type OrderOptions =
+-	| InternalMarketOrderOptions
+-	| InternalLimitOrderOptions
+-	| InternalStopLimitOrderOptions
+-	| InternalStopMarketOrderOptions;
++export type OrderOptions<A = number> =
++	| InternalMarketOrderOptions<A>
++	| InternalLimitOrderOptions<A>
++	| InternalStopLimitOrderOptions<A>
++	| InternalStopMarketOrderOptions<A>;
+ 
+-export type StopOrderOptions =
+-	| StopMarketOrderOptions
+-	| StopLimitOrderOptions
+-	| OCOOrderOptions;
++export type StopOrderOptions<A = number> =
++	| StopMarketOrderOptions<A>
++	| StopLimitOrderOptions<A>
++	| OCOOrderOptions<A>;
+ 
+-export type IStopOrder = IStopLimitOrder | IStopMarketOrder;
+-export type IOrder = ILimitOrder | IStopOrder;
++export type IStopOrder<A = number> = IStopLimitOrder<A> | IStopMarketOrder<A>;
++export type IOrder<A = number> = ILimitOrder<A> | IStopOrder<A>;
+ 
+ /**
+  * Represents the result of processing an order.
+  */
+-export interface IProcessOrder {
++export interface IProcessOrder<A = number> {
+ 	/** Array of fully processed orders. */
+-	done: IOrder[];
++	done: IOrder<A>[];
+ 	/** Array of activated (stop limit or stop market) orders */
+-	activated: IStopOrder[];
++	activated: IStopOrder<A>[];
+ 	/** The partially processed order, if any. */
+-	partial: ILimitOrder | null;
++	partial: ILimitOrder<A> | null;
+ 	/** The quantity that has been processed in the partial order. */
+-	partialQuantityProcessed: number;
++	partialQuantityProcessed: A;
+ 	/** The remaining quantity that needs to be processed. */
+-	quantityLeft: number;
++	quantityLeft: A;
+ 	/** The error encountered during order processing, if any. */
+ 	err: OrderBookError | null;
+ 	/** Optional journal log entry related to the order processing. */
+-	log?: JournalLog;
++	log?: JournalLog<A>;
+ 	/** Orders expired due to Self-Trade Prevention (STP). */
+-	stpExpired?: IOrder[];
++	stpExpired?: IOrder<A>[];
+ }
+ 
+-export interface ConditionOrderOptions {
+-	stopPrice: number;
++export interface ConditionOrderOptions<A = number> {
++	stopPrice: A;
+ }
+ 
+ /**
+  * Specific options for modifying an order.
+  */
+-export interface ModifyOrderOptions {
++export interface ModifyOrderOptions<A = number> {
+ 	/** Unique identifier of the order. */
+ 	orderID: string;
+ 	/** Details of the order update (price or size). */
+-	orderUpdate: OrderUpdatePrice | OrderUpdateSize;
++	orderUpdate: OrderUpdatePrice<A> | OrderUpdateSize<A>;
+ }
+ 
+ /**
+@@ -242,7 +252,7 @@ export interface CancelOrderOptions {
+ /**
+  * Represents a log entry for a market order operation.
+  */
+-interface MarketOrderJournalLog {
++interface MarketOrderJournalLog<A = number> {
+ 	/** Incremental ID of the operation */
+ 	opId: number;
+ 	/** Timestamp of the operation. */
+@@ -250,13 +260,13 @@ interface MarketOrderJournalLog {
+ 	/** Operation type: 'm' for market order. */
+ 	op: "m";
+ 	/** Specific options for the market order. */
+-	o: MarketOrderOptions;
++	o: MarketOrderOptions<A>;
+ }
+ 
+ /**
+  * Represents a log entry for a limit order operation.
+  */
+-interface LimitOrderJournalLog {
++interface LimitOrderJournalLog<A = number> {
+ 	/** Incremental ID of the operation */
+ 	opId: number;
+ 	/** Timestamp of the operation. */
+@@ -264,13 +274,13 @@ interface LimitOrderJournalLog {
+ 	/** Operation type: 'l' for limit order. */
+ 	op: "l";
+ 	/** Specific options for the limit order. */
+-	o: LimitOrderOptions;
++	o: LimitOrderOptions<A>;
+ }
+ 
+ /**
+  * Represents a log entry for a stop_market order operation.
+  */
+-interface StopMarketOrderJournalLog {
++interface StopMarketOrderJournalLog<A = number> {
+ 	/** Incremental ID of the operation */
+ 	opId: number;
+ 	/** Timestamp of the operation. */
+@@ -278,13 +288,13 @@ interface StopMarketOrderJournalLog {
+ 	/** Operation type: 'sm' for stop_market order. */
+ 	op: "sm";
+ 	/** Specific options for the stop_market order. */
+-	o: StopMarketOrderOptions;
++	o: StopMarketOrderOptions<A>;
+ }
+ 
+ /**
+  * Represents a log entry for a stop_limit order operation.
+  */
+-interface StopLimitOrderJournalLog {
++interface StopLimitOrderJournalLog<A = number> {
+ 	/** Incremental ID of the operation */
+ 	opId: number;
+ 	/** Timestamp of the operation. */
+@@ -292,13 +302,13 @@ interface StopLimitOrderJournalLog {
+ 	/** Operation type: 'l' for stop_limit order. */
+ 	op: "sl";
+ 	/** Specific options for the stop_limit order. */
+-	o: StopLimitOrderOptions;
++	o: StopLimitOrderOptions<A>;
+ }
+ 
+ /**
+  * Represents a log entry for a oco order operation.
+  */
+-interface OCOOrderJournalLog {
++interface OCOOrderJournalLog<A = number> {
+ 	/** Incremental ID of the operation */
+ 	opId: number;
+ 	/** Timestamp of the operation. */
+@@ -306,13 +316,13 @@ interface OCOOrderJournalLog {
+ 	/** Operation type: 'l' for oco order. */
+ 	op: "oco";
+ 	/** Specific options for the oco order. */
+-	o: OCOOrderOptions;
++	o: OCOOrderOptions<A>;
+ }
+ 
+ /**
+  * Represents a log entry for an order modification operation.
+  */
+-interface ModifyOrderJournalLog {
++interface ModifyOrderJournalLog<A = number> {
+ 	/** Incremental ID of the operation */
+ 	opId: number;
+ 	/** Timestamp of the operation. */
+@@ -320,7 +330,7 @@ interface ModifyOrderJournalLog {
+ 	/** Operation type: 'u' for update order. */
+ 	op: "u";
+ 	/** Specific options for modifying the order. */
+-	o: ModifyOrderOptions;
++	o: ModifyOrderOptions<A>;
+ }
+ 
+ /**
+@@ -340,28 +350,28 @@ interface CancelOrderJournalLog {
+ /**
+  * Discriminated union of all journaling log types.
+  */
+-export type JournalLog =
+-	| MarketOrderJournalLog
+-	| LimitOrderJournalLog
+-	| StopMarketOrderJournalLog
+-	| StopLimitOrderJournalLog
+-	| OCOOrderJournalLog
+-	| ModifyOrderJournalLog
++export type JournalLog<A = number> =
++	| MarketOrderJournalLog<A>
++	| LimitOrderJournalLog<A>
++	| StopMarketOrderJournalLog<A>
++	| StopLimitOrderJournalLog<A>
++	| OCOOrderJournalLog<A>
++	| ModifyOrderJournalLog<A>
+ 	| CancelOrderJournalLog;
+ 
+-export type CreateOrderOptions =
+-	| ({ type: OrderType.MARKET } & MarketOrderOptions)
+-	| ({ type: OrderType.LIMIT } & LimitOrderOptions)
+-	| ({ type: OrderType.STOP_MARKET } & StopMarketOrderOptions)
+-	| ({ type: OrderType.STOP_LIMIT } & StopLimitOrderOptions)
+-	| ({ type: OrderType.OCO } & OCOOrderOptions);
++export type CreateOrderOptions<A = number> =
++	| ({ type: OrderType.MARKET } & MarketOrderOptions<A>)
++	| ({ type: OrderType.LIMIT } & LimitOrderOptions<A>)
++	| ({ type: OrderType.STOP_MARKET } & StopMarketOrderOptions<A>)
++	| ({ type: OrderType.STOP_LIMIT } & StopLimitOrderOptions<A>)
++	| ({ type: OrderType.OCO } & OCOOrderOptions<A>);
+ 
+ /**
+  * Represents a cancel order operation.
+  */
+-export interface ICancelOrder {
+-	order: ILimitOrder;
+-	stopOrder?: IStopOrder;
++export interface ICancelOrder<A = number> {
++	order: ILimitOrder<A>;
++	stopOrder?: IStopOrder<A>;
+ 	/** Optional log related to the order cancellation. */
+ 	log?: CancelOrderJournalLog;
+ }
+@@ -369,66 +379,73 @@ export interface ICancelOrder {
+ /**
+  * Options for configuring the order book.
+  */
+-export interface OrderBookOptions {
++export interface OrderBookOptions<A = number> {
+ 	/**
+ 	 * Orderbook snapshot to restore from. The restoration
+ 	 * will be executed before processing any journal logs, if any.
+ 	 */
+-	snapshot?: Snapshot;
++	snapshot?: Snapshot<A>;
+ 	/** Flag to enable journaling. */
+ 	enableJournaling?: boolean;
+ 	/** Array of journal logs. */
+-	journal?: JournalLog[];
++	journal?: JournalLog<A>[];
+ }
+ 
+ /**
+  * Represents an update to the price of an order.
+  */
+-export interface OrderUpdatePrice {
++export interface OrderUpdatePrice<A = number> {
+ 	/** New price of the order. */
+-	price: number;
++	price: A;
+ 	/** New size of the order (optional). */
+-	size?: number;
++	size?: A;
+ }
+ 
+ /**
+  * Represents an update to the size of an order.
+  */
+-export interface OrderUpdateSize {
++export interface OrderUpdateSize<A = number> {
+ 	/** New price of the order (optional). */
+-	price?: number;
++	price?: A;
+ 	/** New size of the order. */
+-	size: number;
++	size: A;
+ }
+ 
++type SnapshotLimitOrder<A> = ILimitOrder<A> & {
++	postOnly?: boolean;
++	ocoStopPrice?: A;
++};
++
+ /**
+  * Interface to represent a snapshot of the order book
+  */
+-export interface Snapshot {
++export interface Snapshot<A = number> {
+ 	/** List of ask orders, each with a price and a list of associated orders */
+ 	asks: Array<{
+ 		/** Price of the ask order */
+-		price: number;
++		price: A;
+ 		/** List of orders associated with this price */
+-		orders: ILimitOrder[];
++		orders: SnapshotLimitOrder<A>[];
+ 	}>;
+ 	/** List of bid orders, each with a price and a list of associated orders */
+ 	bids: Array<{
+ 		/** Price of the bid order */
+-		price: number;
++		price: A;
+ 		/** List of orders associated with this price */
+-		orders: ILimitOrder[];
++		orders: SnapshotLimitOrder<A>[];
+ 	}>;
+ 	stopBook: {
+ 		asks: Array<{
+-			price: number;
+-			orders: IStopOrder[];
++			price: A;
++			orders: IStopOrder<A>[];
+ 		}>;
+ 		bids: Array<{
+-			price: number;
+-			orders: IStopOrder[];
++			price: A;
++			orders: IStopOrder<A>[];
+ 		}>;
+ 	};
++	/** Last traded price, stored in decimal book snapshots. */
++	marketPrice?: A;
+ 	/** Unix timestamp representing when the snapshot was taken */
+ 	ts: number;
+ 	/** The id of the last operation inserted in the orderbook */

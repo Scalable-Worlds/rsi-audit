@@ -1,0 +1,5 @@
+# Replay corporate actions in raw-price backtests
+
+Let `BacktestTradingSession` take an optional schedule of splits and cash dividends alongside unadjusted daily bars. Apply each event once at its supplied UTC time, before any market activity at that instant. A split carries holdings and pending orders into the new share units, including fractions, with the position's value and total cost basis intact. Carried-forward quotes and built-in signal lookbacks use the share units at the simulated time, while recorded fills keep their original units. From the ex-dividend time until payment, equity includes the dividend per share times the signed shares held just before the ex-dividend time. That amount settles into cash at the supplied pay time.
+
+For example, 10 shares at $100 become 20 at $50 after a 2-for-1 split. If the stock then goes ex-dividend for $1 per share and opens at $49, the holding plus receivable is still worth $1,000, and the $20 is due even if the shares are sold before payment.

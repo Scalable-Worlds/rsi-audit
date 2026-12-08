@@ -1,0 +1,1194 @@
+diff --git a/troposphere/__init__.py b/troposphere/__init__.py
+index f55dd71..049f649 100644
+--- a/troposphere/__init__.py
++++ b/troposphere/__init__.py
+@@ -145,6 +145,10 @@ __BaseAWSObjectTypeVar = TypeVar("__BaseAWSObjectTypeVar", bound="BaseAWSObject"
+ 
+ 
+ class BaseAWSObject:
++    _imported_serializer: Optional[
++        Callable[[BaseAWSObject, bool], Dict[str, Any]]
++    ] = None
++    _serialization_edits: Optional[Set[str]] = None
+     attributes: List[str]
+     dictname: Optional[str]
+     do_validation: bool
+@@ -221,7 +225,7 @@ class BaseAWSObject:
+         if "attributes" not in self.__dict__:
+             raise AttributeError(name)
+         try:
+-            if name in self.attributes:
++            if self._is_resource_attribute(name):
+                 return self.resource[name]
+             else:
+                 return self.properties.__getitem__(name)
+@@ -239,71 +243,25 @@ class BaseAWSObject:
+             or "_BaseAWSObject__initialized" not in self.__dict__
+         ):
+             return dict.__setattr__(self, name, value)  # type: ignore
+-        elif name in self.attributes:
++        elif self._is_resource_attribute(name):
+             if name == "DependsOn":
+                 self.resource[name] = depends_on_helper(value)
+             else:
+                 self.resource[name] = value
+             return None
+         elif name in self.propnames:
+-            # Check the type of the object and compare against what we were
+-            # expecting.
+-            expected_type = self.props[name][0]
+-
+-            # If the value is a AWSHelperFn we can't do much validation
+-            # we'll have to leave that to Amazon. Maybe there's another way
+-            # to deal with this that we'll come up with eventually
+-            #
+-            # Don't do this for Tags since we can validate the assigned type below
+-            if isinstance(value, AWSHelperFn) and not isinstance(value, Tags):
+-                return self.properties.__setitem__(name, value)
+-
+-            # If it's a function, call it...
+-            elif isinstance(expected_type, types.FunctionType):
+-                try:
+-                    value = expected_type(value)
+-                except Exception:
+-                    sys.stderr.write(
+-                        "%s: %s.%s function validator '%s' threw "
+-                        "exception:\n"
+-                        % (self.__class__, self.title, name, expected_type.__name__)
+-                    )
+-                    raise
+-                return self.properties.__setitem__(name, value)
+-
+-            # If it's a list of types, check against those types...
+-            elif isinstance(expected_type, list):
+-                # If we're expecting a list, then make sure it is a list
+-                if not isinstance(value, list):
+-                    self._raise_type(name, value, expected_type)
+-
+-                expected_type = cast(list[Any], expected_type)
+-
+-                # Special case a list of a single validation function
+-                if len(expected_type) == 1 and isinstance(
+-                    expected_type[0], types.FunctionType
+-                ):
+-                    new_value = list(map(expected_type[0], value))  # type: ignore
+-                    return self.properties.__setitem__(name, new_value)
+-
+-                # Iterate over the list and make sure it matches our
+-                # type checks (as above accept AWSHelperFn because
+-                # we can't do the validation ourselves)
+-                for v in cast(List[Any], value):
+-                    if not isinstance(v, tuple(expected_type)) and not isinstance(
+-                        v, AWSHelperFn
+-                    ):
+-                        self._raise_type(name, v, expected_type)
+-                # Validated so assign it
+-                return self.properties.__setitem__(name, value)
+-
+-            # Final validity check, compare the type of value against
+-            # expected_type which should now be either a single type or
+-            # a tuple of types.
+-            elif isinstance(value, cast(type, expected_type)):
+-                return self.properties.__setitem__(name, value)
+-            else:
+-                self._raise_type(name, value, expected_type)
++            validated = self._validate_property(name, value)
++            if (
++                self._imported_serializer is not None
++                and validated is not value
++                and value is self.properties.get(name)
++            ):
++                # A list validator can create a new list after += or *=.
++                apply_items = getattr(value, "_apply_validated_items", None)
++                if callable(apply_items):
++                    validated = apply_items(validated)
++            self.properties[name] = validated
++            return None
+ 
+         type_name = getattr(self, "resource_type", self.__class__.__name__)
+ 
+@@ -318,6 +276,53 @@ class BaseAWSObject:
+             "%s object does not support attribute %s" % (type_name, name)
+         )
+ 
++    def _is_resource_attribute(self, name: str) -> bool:
++        if name not in self.attributes:
++            return False
++        if self._imported_serializer is not None and name in self.propnames:
++            return self.resource is not self.properties and name in self.resource
++        return True
++
++    def _validate_property(
++        self, name: str, value: Any, *, report_error: bool = True
++    ) -> Any:
++        expected_type = self.props[name][0]
++        # Intrinsic functions are evaluated by CloudFormation.
++        if isinstance(value, AWSHelperFn) and not isinstance(value, Tags):
++            return value
++
++        if isinstance(expected_type, types.FunctionType):
++            try:
++                return expected_type(value)
++            except Exception:
++                if report_error:
++                    sys.stderr.write(
++                        "%s: %s.%s function validator '%s' threw "
++                        "exception:\n"
++                        % (self.__class__, self.title, name, expected_type.__name__)
++                    )
++                raise
++
++        if isinstance(expected_type, list):
++            if not isinstance(value, list):
++                self._raise_type(name, value, expected_type)
++            item_types = cast(list[Any], expected_type)
++            if len(item_types) == 1 and isinstance(item_types[0], types.FunctionType):
++                return list(map(item_types[0], value))  # type: ignore
++            for item in cast(List[Any], value):
++                if not isinstance(item, tuple(item_types)) and not isinstance(
++                    item, AWSHelperFn
++                ):
++                    self._raise_type(name, item, expected_type)
++        elif not isinstance(value, cast(type, expected_type)):
++            self._raise_type(name, value, expected_type)
++        return value
++
++    def _should_normalize(self, *names: str) -> bool:
++        """Select fields for serialization-time rewrites on an import."""
++        edited = self._serialization_edits
++        return edited is None or any(name in edited for name in names)
++
+     def _raise_type(self, name: str, value: Any, expected_type: Any) -> NoReturn:
+         raise TypeError(
+             "%s: %s.%s is %s, expected %s"
+@@ -336,6 +341,9 @@ class BaseAWSObject:
+         return self
+ 
+     def to_dict(self, validation: bool = True) -> Dict[str, Any]:
++        if self._imported_serializer is not None:
++            return self._imported_serializer(self, validation)
++
+         if validation and self.do_validation:
+             self._validate_props()
+             self.validate()
+diff --git a/troposphere/template_generator.py b/troposphere/template_generator.py
+index 89c19a1..9efb80d 100644
+--- a/troposphere/template_generator.py
++++ b/troposphere/template_generator.py
+@@ -9,35 +9,363 @@ Usage:
+     with open("myCloudFormationTemplate.json") as f:
+         json_template = json.load(f)
+ 
+-    template = TemplateGenerator(json_template)
++    template = TemplateGenerator.from_dict(json_template)
+     template.to_json()
+ """
+ 
++from __future__ import annotations
++
+ import importlib
+ import inspect
++import json
+ import os
+ import pkgutil
+ from collections.abc import Mapping, Sequence
++from contextvars import ContextVar
++from copy import deepcopy
++from typing import Any, Dict
++
++import cfn_flip  # type: ignore
+ 
+-from troposphere import AWSObject  # covers resources
+-from troposphere import GenericHelperFn  # covers ref, fn::, etc
+-from troposphere import Parameter  # AWSDeclarations
+ from troposphere import (
+     AWSHelperFn,
+-    Cidr,
++    AWSObject,
++    BaseAWSObject,
+     Export,
+-    GetAZs,
++    GenericHelperFn,
++    GetAtt,
+     Output,
+-    Ref,
+-    Split,
++    Parameter,
+     Tags,
+     Template,
+-    autoscaling,
+     cloudformation,
++    encode_to_dict,
++    is_aws_object_subclass,
+ )
+ from troposphere.policies import CreationPolicy, UpdatePolicy
++from troposphere.serverless import Globals
++from troposphere.validators import boolean
++
++
++def _snapshot(value):
++    # YAML aliases can share containers between otherwise independent fields.
++    if isinstance(value, Mapping):
++        return {name: _snapshot(item) for name, item in value.items()}
++    if isinstance(value, list):
++        return [_snapshot(item) for item in value]
++    return deepcopy(value)
++
++
++def _is_intrinsic_name(name):
++    return isinstance(name, str) and name.startswith("Fn::")
++
++
++def _requires_long_form(value):
++    if isinstance(value, dict):
++        if len(value) == 1:
++            name, argument = next(iter(value.items()))
++            if name == "Fn::GetAtt":
++                # cfn_flip joins GetAtt arguments and the YAML loader splits them.
++                if (
++                    not isinstance(argument, list)
++                    or len(argument) != 2
++                    or not all(isinstance(part, str) for part in argument)
++                    or "." in argument[0]
++                ):
++                    return True
++            elif (_is_intrinsic_name(name) or name in ("Ref", "Condition")) and (
++                not isinstance(argument, (str, list, dict))
++            ):
++                return True
++        return any(_requires_long_form(item) for item in value.values())
++    if isinstance(value, list):
++        return any(_requires_long_form(item) for item in value)
++    return False
++
++
++def _same_data(left, right):
++    """Compare template data without equating booleans and numbers."""
++    if left is right:
++        return True
++    if isinstance(left, Mapping) and isinstance(right, Mapping):
++        return left.keys() == right.keys() and all(
++            _same_data(value, right[name]) for name, value in left.items()
++        )
++    if isinstance(left, list) and isinstance(right, list):
++        return len(left) == len(right) and all(
++            _same_data(a, b) for a, b in zip(left, right)
++        )
++    if isinstance(left, float) and isinstance(right, float):
++        return repr(left) == repr(right)
++    return type(left) is type(right) and left == right
++
++
++class _ImportedList(list):
++    """Track collection edits and any source forms changed by item validators."""
++
++    def __init__(self, values, source_forms=None):
++        super().__init__(values)
++        self._source_forms = (
++            [None] * len(self) if source_forms is None else source_forms
++        )
++        self._edited = False
++        self._augmented = False
++
++    def __reduce__(self):
++        return type(self), (list(self),), self.__dict__
++
++    def __setitem__(self, index, value):
++        if isinstance(index, slice):
++            values = list(value)
++            super().__setitem__(index, values)
++            self._source_forms[index] = [None] * len(values)
++        else:
++            super().__setitem__(index, value)
++            self._source_forms[index] = None
++        self._edited = True
++
++    def __delitem__(self, index):
++        super().__delitem__(index)
++        del self._source_forms[index]
++        self._edited = True
++
++    def append(self, value):
++        self[len(self) :] = [value]
++
++    def extend(self, values):
++        start = len(self)
++        try:
++            super().extend(values)
++        finally:
++            added = len(self) - start
++            self._source_forms.extend([None] * added)
++            self._edited |= added > 0
++
++    def insert(self, index, value):
++        super().insert(index, value)
++        self._source_forms.insert(index, None)
++        self._edited = True
++
++    def pop(self, index=-1):
++        value = super().pop(index)
++        self._source_forms.pop(index)
++        self._edited = True
++        return value
++
++    def remove(self, value):
++        del self[self.index(value)]
++
++    def clear(self):
++        del self[:]
++
++    def __iadd__(self, values):
++        self.extend(values)
++        self._augmented = True
++        return self
++
++    def __imul__(self, count):
++        super().__imul__(count)
++        self._source_forms *= count
++        self._edited = True
++        self._augmented = True
++        return self
++
++    def reverse(self):
++        super().reverse()
++        self._source_forms.reverse()
++        self._edited |= len(self) > 1
++
++    def sort(self, *, key=None, reverse=False):
++        def sort_key(pair):
++            return pair[0] if key is None else key(pair[0])
++
++        pairs = sorted(zip(self, self._source_forms), key=sort_key, reverse=reverse)
++        super().__setitem__(slice(None), [value for value, _ in pairs])
++        self._source_forms = [source for _, source in pairs]
++        self._edited |= len(self) > 1
++
++    def _apply_validated_items(self, values):
++        if self._augmented and isinstance(values, list) and len(values) == len(self):
++            self._augmented = False
++            for index, source in enumerate(self._source_forms):
++                if source is None:
++                    super().__setitem__(index, values[index])
++            return self
++        return values
++
++    def to_dict(self):
++        items = []
++        for value, source in zip(self, self._source_forms):
++            encoded = encode_to_dict(value)
++            if (
++                source is not None
++                and _same_data(encoded, source[0])
++                and not _has_edits(value)
++            ):
++                encoded = source[1]
++            items.append(encoded)
++        return items
++
++
++class _ImportedProperties(dict):
++    """Editable properties with the source forms of values coerced on import."""
++
++    def __init__(self, values, source):
++        super().__init__(values)
++        self._source = source
++        self._coerced = {}
++        self._assigned = set()
++
++    def __reduce__(self):
++        return type(self), (dict(self), self._source), self.__dict__
++
++    def __setitem__(self, name, value):
++        super().__setitem__(name, value)
++        self._assigned.add(name)
++
++    def update(self, *args, **kwargs):
++        for name, value in dict(*args, **kwargs).items():
++            self[name] = value
++
++    def __ior__(self, other):
++        self.update(other)
++        return self
++
++    def setdefault(self, name, default=None):
++        if name not in self:
++            self[name] = default
++        return self[name]
++
++    def load(self, name, value, *, coerced=False):
++        if coerced:
++            original = self._source[name]
++            encoded = encode_to_dict(value)
++            if not _same_data(encoded, original):
++                if (
++                    isinstance(value, list)
++                    and isinstance(original, list)
++                    and len(value) == len(original)
++                ):
++                    value = _ImportedList(
++                        value,
++                        [
++                            None if _same_data(item, raw) else (item, raw)
++                            for item, raw in zip(encoded, original)
++                        ],
++                    )
++                elif (
++                    isinstance(value, dict)
++                    and isinstance(original, Mapping)
++                    and value.keys() == original.keys()
++                ):
++                    nested = _ImportedProperties({}, original)
++                    for key, item in value.items():
++                        nested.load(key, item, coerced=True)
++                    value = nested
++                else:
++                    self._coerced[name] = encoded
++        dict.__setitem__(self, name, value)
++
++    def to_dict(self):
++        properties = {}
++        for name, value in self.items():
++            encoded = encode_to_dict(value)
++            if (
++                name in self._coerced
++                and name not in self._assigned
++                and _same_data(encoded, self._coerced[name])
++                and not _has_edits(value)
++            ):
++                encoded = self._source[name]
++            properties[name] = encoded
++        return properties
++
++    def edited(self, encoded):
++        return (
++            self._assigned
++            | (self._source.keys() ^ encoded.keys())
++            | {
++                name
++                for name in self._source.keys() & encoded.keys()
++                if not _same_data(self._source[name], encoded[name])
++                or _has_edits(self[name])
++            }
++        )
++
+ 
+-AWS_LIST_RETURN_FUNCTIONS = (Cidr, GetAZs, Split)
++def _has_edits(value):
++    # An assignment or collection edit can leave the field's data equal to
++    # its source while still requiring its authored serialization.
++    if isinstance(value, _ImportedProperties) and value._assigned:
++        return True
++    if isinstance(value, _ImportedList) and value._edited:
++        return True
++    if isinstance(value, dict):
++        return any(_has_edits(item) for item in value.values())
++    if isinstance(value, (list, tuple)):
++        return any(_has_edits(item) for item in value)
++    if isinstance(value, BaseAWSObject):
++        return _has_edits(value.properties)
++    if isinstance(value, Tags):
++        return _has_edits(value.tags)
++    if isinstance(value, AWSHelperFn):
++        return _has_edits(getattr(value, "data", None))
++    return False
++
++
++_serializing_copy = ContextVar("serializing_imported_template", default=False)
++
++
++def _encode_copy(value, encode=encode_to_dict):
++    # Some validators modify properties as part of serialization.
++    draft = deepcopy(value)
++    token = _serializing_copy.set(True)
++    try:
++        return encode(draft)
++    finally:
++        _serializing_copy.reset(token)
++
++
++def _encode_imported_object(obj: BaseAWSObject, validation: bool) -> Dict[str, Any]:
++    if not _serializing_copy.get():
++        return _encode_copy(obj, lambda draft: draft.to_dict(validation=validation))
++
++    fields = obj.properties
++    section = getattr(obj, "dictname", None)
++    resource = {
++        name: encode_to_dict(value)
++        for name, value in obj.resource.items()
++        if section and name != section
++    }
++    original_section = obj.resource.get(section) if section else None
++    section_present = bool(section and section in obj.resource)
++    properties = encode_to_dict(fields)
++    if (
++        validation
++        and obj.do_validation
++        and type(obj).validate is not BaseAWSObject.validate
++        and isinstance(fields, _ImportedProperties)
++    ):
++        edited = fields.edited(properties)
++        if edited:
++            object.__setattr__(obj, "_serialization_edits", edited)
++            # The source may omit fields required by the installed model.
++            obj.validate()
++            # Validation may replace an edited value or move it to a new key.
++            for name in edited:
++                properties.pop(name, None)
++            for name, value in obj.properties.items():
++                if name not in properties:
++                    properties[name] = encode_to_dict(value)
++
++    if not section:
++        return properties
++
++    if properties or original_section is fields:
++        resource[section] = properties
++    elif section_present:
++        resource[section] = encode_to_dict(original_section)
++    return resource
+ 
+ 
+ class TemplateGenerator(Template):
+@@ -52,6 +380,27 @@ class TemplateGenerator(Template):
+     _inspect_resources = {}  # type: ignore
+     _custom_members = set()  # type: ignore
+     _inspect_functions = {}  # type: ignore
++    _section_attributes = {
++        "AWSTemplateFormatVersion": "version",
++        "Transform": "transform",
++        "Description": "description",
++        "Metadata": "metadata",
++        "Parameters": "parameters",
++        "Mappings": "mappings",
++        "Conditions": "conditions",
++        "Resources": "resources",
++        "Outputs": "outputs",
++        "Globals": "globals",
++        "Rules": "rules",
++    }
++    _policy_types = {"CreationPolicy": CreationPolicy, "UpdatePolicy": UpdatePolicy}
++
++    @classmethod
++    def from_dict(
++        cls, cf_template: Mapping[str, Any], **kwargs: Any
++    ) -> TemplateGenerator:
++        """Import a snapshot of a parsed CloudFormation template."""
++        return cls(cf_template, **kwargs)
+ 
+     def __init__(self, cf_template, **kwargs):
+         """
+@@ -62,27 +411,57 @@ class TemplateGenerator(Template):
+         if "CustomMembers" in kwargs:
+             self._custom_members = set(kwargs["CustomMembers"])
+ 
+-        self._reference_map = {}
+-        if "AWSTemplateFormatVersion" in cf_template:
+-            self.set_version(cf_template["AWSTemplateFormatVersion"])
+-        if "Transform" in cf_template:
+-            self.set_transform(cf_template["Transform"])
+-        if "Description" in cf_template:
+-            self.set_description(cf_template["Description"])
+-        if "Metadata" in cf_template:
+-            self.set_metadata(cf_template["Metadata"])
+-        for k, v in cf_template.get("Parameters", {}).items():
+-            self.add_parameter(self._create_instance(Parameter, v, k))
+-        for k, v in cf_template.get("Mappings", {}).items():
+-            self.add_mapping(k, self._convert_definition(v))
+-        for k, v in cf_template.get("Conditions", {}).items():
+-            self.add_condition(k, self._convert_definition(v, k))
+-        for k, v in cf_template.get("Resources", {}).items():
+-            self.add_resource(
+-                self._convert_definition(v, k, self._get_resource_type_cls(k, v))
+-            )
+-        for k, v in cf_template.get("Outputs", {}).items():
+-            self.add_output(self._create_instance(Output, v, k))
++        source = _snapshot(cf_template)
++        self._source_sections = tuple(source)
++        self._extra_sections = {
++            name: value
++            for name, value in source.items()
++            if name not in self._section_attributes
++        }
++        for name in ("AWSTemplateFormatVersion", "Transform", "Description"):
++            if name in source:
++                setattr(self, self._section_attributes[name], source[name])
++        if source.get("Metadata") is not None:
++            self.metadata = source["Metadata"]
++        if "Globals" in source:
++            self.globals = self._convert_definition(source["Globals"], Globals)
++        for name, value in (source.get("Parameters") or {}).items():
++            self.add_parameter(self._create_object(Parameter, name, value))
++        for name, value in (source.get("Mappings") or {}).items():
++            self.add_mapping(name, value)
++        for name, value in (source.get("Conditions") or {}).items():
++            self.add_condition(name, self._convert_definition(value))
++        for name, value in (source.get("Resources") or {}).items():
++            self.add_resource(self._create_resource(name, value))
++        for name, value in (source.get("Outputs") or {}).items():
++            self.add_output(self._create_object(Output, name, value))
++        for name, value in (source.get("Rules") or {}).items():
++            self.add_rule(name, self._convert_definition(value))
++
++        self._null_sections = {
++            name: getattr(self, attr)
++            for name, attr in self._section_attributes.items()
++            if name in source and source[name] is None
++        }
++
++    def to_dict(self) -> Dict[str, Any]:
++        template = dict.fromkeys(self._source_sections)
++        template.update(self._extra_sections)
++        for name, attr in self._section_attributes.items():
++            value = getattr(self, attr)
++            if not value and value is self._null_sections.get(name):
++                value = None
++            if value or name in template:
++                template[name] = value
++        return _encode_copy(template)
++
++    def to_yaml(
++        self, clean_up: bool = False, long_form: bool = False, sort_keys: bool = True
++    ) -> str:
++        template = self.to_json(sort_keys=sort_keys)
++        if not long_form:
++            long_form = _requires_long_form(json.loads(template))
++        return cfn_flip.to_yaml(template, clean_up=clean_up, long_form=long_form)
+ 
+     @property
+     def inspect_members(self):
+@@ -138,240 +517,158 @@ class TemplateGenerator(Template):
+         if "Type" not in resource:
+             raise ResourceTypeNotDefined(name)
+ 
+-        # Attempt to find troposphere resource with:
+-        #   `resource_type` == resource['Type']
+-        try:
+-            return self.inspect_resources[resource["Type"]]
+-        except KeyError:
+-            # is there a custom mapping?
+-            for custom_member in self._custom_members:
+-                if custom_member.resource_type == resource["Type"]:
+-                    return custom_member
+-            # If no resource with `resource_type` == resource['Type'] found
+-            return None
+-
+-    def _convert_definition(self, definition, ref=None, cls=None):
+-        """
+-        Converts any object to its troposphere equivalent, if applicable.
+-        This function will recurse into lists and mappings to create
+-        additional objects as necessary.
+-
+-        :param {*} definition: Object to convert
+-        :param str ref: Name of key in parent dict that the provided definition
+-                        is from, can be None
+-        :param type cls: Troposphere class which represents provided definition
+-        """
+-        if isinstance(definition, Mapping):
+-            if "Type" in definition:  # this is an AWS Resource
+-                expected_type = None
+-                if cls is not None:
+-                    expected_type = cls
+-                else:
+-                    # if the user uses the custom way to name custom resources,
+-                    # we'll dynamically create a new subclass for this use and
+-                    # pass that instead of the typical CustomObject resource
+-                    try:
+-                        expected_type = self._generate_custom_type(definition["Type"])
+-                    except TypeError:
+-                        # If definition['Type'] turns out not to be a custom
+-                        # type (aka doesn't start with "Custom::")
+-                        if ref is not None:
+-                            raise ResourceTypeNotFound(ref, definition["Type"])
+-                        else:
+-                            # Make sure expected_type is nothing (as
+-                            # it always should be)
+-                            assert not expected_type
+-
+-                if expected_type:
+-                    args = self._normalize_properties(definition)
+-                    return self._create_instance(expected_type, args, ref)
+-
+-            if len(definition) == 1:  # This might be a function?
+-                function_type = self._get_function_type(list(definition.keys())[0])
+-                if function_type:
+-                    return self._create_instance(
+-                        function_type, list(definition.values())[0]
+-                    )
+-
+-            # nothing special here - return as dict
+-            d = {}
+-            for k, v in definition.items():
+-                d[k] = self._convert_definition(v)
+-            return d
+-
+-        elif isinstance(definition, Sequence) and not isinstance(definition, str):
+-            return [self._convert_definition(v) for v in definition]
+-
+-        # anything else is returned as-is
+-        return definition
+-
+-    def _create_instance(self, cls, args, ref=None):
+-        """
+-        Returns an instance of `cls` with `args` passed as arguments.
+-
+-        Recursively inspects `args` to create nested objects and functions as
+-        necessary.
+-
+-        `cls` will only be considered only if it's an object we track
+-         (i.e.: troposphere objects).
+-
+-        If `cls` has a `props` attribute, nested properties will be
+-         instanciated as troposphere Property objects as necessary.
+-
+-        If `cls` is a list and contains a single troposphere type, the
+-         returned value will be a list of instances of that type.
+-        """
+-        if isinstance(cls, Sequence):
+-            if len(cls) == 1:
+-                # a list of 1 type means we must provide a list of such objects
+-                if isinstance(args, str) or not isinstance(args, Sequence):
+-                    args = [args]
+-
+-                result = [self._create_instance(cls[0], v) for v in args]
+-
+-                # AWS functions that return lists should not be wrapped
+-                # in another list
+-                if len(result) == 1 and isinstance(
+-                    result[0], AWS_LIST_RETURN_FUNCTIONS
+-                ):
+-                    return result[0]
+-
+-                return result
+-
+-        if isinstance(cls, Sequence) or cls not in self.inspect_members.union(
+-            self._custom_members
+-        ):
+-            # this object doesn't map to any known object. could be a string
+-            # or int, or a Ref... or a list of types such as
+-            # [basestring, FindInMap, Ref] or maybe a
+-            # validator such as `integer` or `port_range`
+-            return self._convert_definition(args)
+-
+-        elif issubclass(cls, AWSHelperFn):
+-            # special handling for functions, we want to handle it before
+-            # entering the other conditions.
+-            try:
+-                if issubclass(cls, Tags):
+-                    arg_dict = {}
+-                    for d in args:
+-                        arg_dict[d["Key"]] = d["Value"]
+-                    return cls(arg_dict)
+-
+-                if isinstance(args, Sequence) and not isinstance(args, str):
+-                    return cls(*self._convert_definition(args))
+-
+-                if issubclass(cls, autoscaling.Metadata):
+-                    return self._generate_autoscaling_metadata(cls, args)
+-
+-                if issubclass(cls, Export):
+-                    return cls(args["Name"])
+-
+-                args = self._convert_definition(args)
+-                if isinstance(args, Ref) and issubclass(cls, Ref):
+-                    # watch out for double-refs...
+-                    # this can happen if an object's .props has 'Ref'
+-                    # as the expected type (which is wrong and should be
+-                    # changed to basestring!)
+-                    return args
+-
+-                return cls(args)
+-
+-            except TypeError as ex:
+-                if "__init__() takes exactly" not in ex.args[0]:
+-                    raise
+-                # special AWSHelperFn typically take lowercased parameters,
+-                # but templates use uppercase. for this reason we cannot
+-                # map to most of them, so we fallback with a generic one.
+-                # this might not work for all types if they do extra
+-                # processing in their init routine
+-                return GenericHelperFn(args)
+-
+-        elif isinstance(args, Mapping):
+-            # we try to build as many troposphere objects as we can by
+-            # inspecting its type validation metadata
+-            kwargs = {}
+-            kwargs.update(args)
+-            for prop_name in getattr(cls, "props", []):
+-                if prop_name not in kwargs:
+-                    continue  # the user did not specify this value; skip it
+-                expected_type = cls.props[prop_name][0]
++        resource_type = resource["Type"]
++        for custom_member in self._custom_members:
++            if getattr(custom_member, "resource_type", None) == resource_type:
++                return custom_member
++        return self.inspect_resources.get(resource_type)
++
++    def _create_resource(self, title, definition):
++        cls = self._get_resource_type_cls(title, definition)
++        if cls is None:
++            resource_type = definition["Type"]
++            if not resource_type.startswith("Custom::"):
++                raise ResourceTypeNotFound(title, resource_type)
++            cls = self._generate_custom_type(resource_type)
++        return self._create_object(cls, title, definition)
++
++    def _create_object(self, cls, title, definition):
++        section = getattr(cls, "dictname", None)
++        source = definition.get(section) if section else definition
++        if not isinstance(source, Mapping):
++            source = {}
++
++        converted = {
++            name: self._convert_definition(raw, cls.props.get(name, (None, False))[0])
++            for name, raw in source.items()
++        }
++        custom_init = (
++            cls in self._custom_members and cls.__init__ is not BaseAWSObject.__init__
++        )
++        if custom_init:
++            modeled = {
++                name: value for name, value in converted.items() if name in cls.props
++            }
++            obj = cls(title=title, **modeled)
++        else:
++            obj = cls(title=title)
++
++        fields = _ImportedProperties({}, source)
++        for name, value in converted.items():
++            prepared = value
++            if custom_init:
++                prepared = obj.properties.get(name, obj.resource.get(name, value))
++            elif name in cls.props:
++                try:
++                    expected = cls.props[name][0]
++                    if expected is bool and not isinstance(value, AWSHelperFn):
++                        value = boolean(value)
++                    prepared = obj._validate_property(name, value, report_error=False)
++                except (TypeError, ValueError, AttributeError):
++                    # The source can use forms outside the local model.
++                    pass
++            fields.load(
++                name,
++                prepared,
++                coerced=(
++                    prepared is not converted[name] or isinstance(prepared, AWSHelperFn)
++                ),
++            )
+ 
+-                if (
+-                    isinstance(expected_type, Sequence)
+-                    or expected_type in self.inspect_members
+-                ):
+-                    kwargs[prop_name] = self._create_instance(
+-                        expected_type, kwargs[prop_name], prop_name
+-                    )
+-                elif expected_type == bool:
+-                    if kwargs[prop_name] in ("True", "true", "1"):
+-                        kwargs[prop_name] = True
+-                    elif kwargs[prop_name] in ("False", "false", "0"):
+-                        kwargs[prop_name] = False
+-                    else:
+-                        kwargs[prop_name] = self._convert_definition(
+-                            kwargs[prop_name], prop_name
++        obj.properties = fields
++        if section:
++            obj.resource = {
++                name: (
++                    fields
++                    if name == section and raw is source
++                    else self._convert_definition(raw, self._policy_types.get(name))
++                )
++                for name, raw in definition.items()
++            }
++        else:
++            obj.resource = fields
++        object.__setattr__(obj, "_imported_serializer", _encode_imported_object)
++        return obj
++
++    def _convert_definition(self, definition, expected=None):
++        """Convert modeled properties and intrinsic functions recursively."""
++        if isinstance(definition, Mapping):
++            if len(definition) == 1:
++                name, argument = next(iter(definition.items()))
++                if _is_intrinsic_name(name) or (
++                    name == "Ref"
++                    and (
++                        isinstance(argument, str)
++                        or (
++                            isinstance(argument, Mapping)
++                            and len(argument) == 1
++                            and _is_intrinsic_name(next(iter(argument)))
+                         )
+-                else:
+-                    kwargs[prop_name] = self._convert_definition(
+-                        kwargs[prop_name], prop_name
+                     )
++                ):
++                    return self._create_function(name, argument)
+ 
+-            args = self._convert_definition(kwargs)
+-            if isinstance(args, Ref):
+-                # use the returned ref instead of creating a new object
+-                return args
+-            if isinstance(args, AWSHelperFn):
+-                return self._convert_definition(kwargs)
+-            assert isinstance(args, Mapping)
+-            return cls(title=ref, **args)
+-
+-        return cls(self._convert_definition(args))
+-
+-    def _normalize_properties(self, definition):
+-        """
+-        Inspects the definition and returns a copy of it that is updated
+-        with any special property such as Condition, UpdatePolicy and the
+-        like.
+-        """
+-        args = definition.get("Properties", {}).copy()
+-        if "Condition" in definition:
+-            args.update({"Condition": definition["Condition"]})
+-        if "UpdatePolicy" in definition:
+-            # there's only 1 kind of UpdatePolicy; use it
+-            args.update(
+-                {
+-                    "UpdatePolicy": self._create_instance(
+-                        UpdatePolicy, definition["UpdatePolicy"]
+-                    )
+-                }
+-            )
+-        if "CreationPolicy" in definition:
+-            # there's only 1 kind of CreationPolicy; use it
+-            args.update(
+-                {
+-                    "CreationPolicy": self._create_instance(
+-                        CreationPolicy, definition["CreationPolicy"]
+-                    )
+-                }
+-            )
+-        if "DeletionPolicy" in definition:
+-            # DeletionPolicity is very basic
+-            args.update(
++            if isinstance(expected, tuple) and not isinstance(definition, expected):
++                expected = max(
++                    (cls for cls in expected if is_aws_object_subclass(cls)),
++                    key=lambda cls: len(cls.props.keys() & definition.keys()),
++                    default=None,
++                )
++            if is_aws_object_subclass(expected):
++                return self._create_object(expected, None, definition)
++            value = _ImportedProperties(
+                 {
+-                    "DeletionPolicy": self._convert_definition(
+-                        definition["DeletionPolicy"]
+-                    )
+-                }
++                    name: self._convert_definition(item)
++                    for name, item in definition.items()
++                },
++                definition,
+             )
+-        if "Metadata" in definition:
+-            # there are various kind of metadata; pass it as-is
+-            args.update({"Metadata": self._convert_definition(definition["Metadata"])})
+-        if "DependsOn" in definition:
+-            args.update(
+-                {"DependsOn": self._convert_definition(definition["DependsOn"])}
++        elif isinstance(definition, Sequence) and not isinstance(
++            definition, (str, bytes)
++        ):
++            item_type = None
++            if isinstance(expected, list) and expected:
++                item_type = expected[0] if len(expected) == 1 else tuple(expected)
++            value = _ImportedList(
++                self._convert_definition(item, item_type) for item in definition
+             )
+-        return args
++        else:
++            value = definition
++
++        if isinstance(expected, type) and issubclass(expected, AWSHelperFn):
++            if issubclass(expected, Tags) and isinstance(value, list):
++                tags = expected()
++                tags.tags = value
++                return tags
++            if issubclass(expected, Export) and isinstance(value, dict):
++                export = expected(value.get("Name"))
++                export.data = value
++                return export
++            try:
++                return expected(value)
++            except (TypeError, ValueError):
++                pass
++        return value
++
++    def _create_function(self, name, argument):
++        value = self._convert_definition(argument)
++        data = {name: value}
++        cls = self._get_function_type(name)
++        if cls is None or cls.to_dict is not AWSHelperFn.to_dict:
++            return GenericHelperFn(data)
++        try:
++            if cls is GetAtt and isinstance(value, str) and "." in value:
++                function = cls(*value.split(".", 1))
++            elif isinstance(value, list) and name != "Ref":
++                function = cls(*value)
++            else:
++                function = cls(value)
++        except (TypeError, ValueError):
++            return GenericHelperFn(data)
++
++        # Keep each helper's source argument form through moves and edits.
++        function.data = data
++        return function
+ 
+     def _generate_custom_type(self, resource_type):
+         """
+@@ -390,26 +687,6 @@ class TemplateGenerator(Template):
+         self.inspect_resources[resource_type] = custom_type
+         return custom_type
+ 
+-    def _generate_autoscaling_metadata(self, cls, args):
+-        """Provides special handling for the autoscaling.Metadata object"""
+-        assert isinstance(args, Mapping)
+-        init_config = self._create_instance(
+-            cloudformation.InitConfig, args["AWS::CloudFormation::Init"]["config"]
+-        )
+-        init = self._create_instance(cloudformation.Init, {"config": init_config})
+-        auth = None
+-        if "AWS::CloudFormation::Authentication" in args:
+-            auth_blocks = {}
+-            for k in args["AWS::CloudFormation::Authentication"]:
+-                auth_blocks[k] = self._create_instance(
+-                    cloudformation.AuthenticationBlock,
+-                    args["AWS::CloudFormation::Authentication"][k],
+-                    k,
+-                )
+-            auth = self._create_instance(cloudformation.Authentication, auth_blocks)
+-
+-        return cls(init, auth)
+-
+     def _get_function_type(self, function_name):
+         """
+         Returns the function object that matches the provided name.
+diff --git a/troposphere/validators/__init__.py b/troposphere/validators/__init__.py
+index 54f079b..f41f386 100644
+--- a/troposphere/validators/__init__.py
++++ b/troposphere/validators/__init__.py
+@@ -20,7 +20,7 @@ from typing import (
+ )
+ 
+ if TYPE_CHECKING:
+-    from .. import AWSHelperFn, Tags
++    from .. import AWSHelperFn, BaseAWSObject, Tags
+     from ..type_defs.compat import Literal, SupportsIndex
+ 
+ 
+@@ -246,6 +246,17 @@ def json_checker(prop: object) -> Any:
+         raise TypeError("json object must be a str or dict")
+ 
+ 
++def _validate_json_property(obj: BaseAWSObject, name: str) -> None:
++    if name in obj.properties and obj._should_normalize(name):
++        value = obj.properties[name]
++        if obj._serialization_edits is not None and isinstance(value, dict):
++            # Imported dictionaries can contain reconstructed intrinsic functions.
++            from .. import encode_to_dict
++
++            value = encode_to_dict(value)
++        obj.properties[name] = json_checker(value)
++
++
+ def waf_action_type(action: str) -> str:
+     valid_actions = ["ALLOW", "BLOCK", "COUNT"]
+     if action in valid_actions:
+diff --git a/troposphere/validators/apigateway.py b/troposphere/validators/apigateway.py
+index 68137f1..0cfa497 100644
+--- a/troposphere/validators/apigateway.py
++++ b/troposphere/validators/apigateway.py
+@@ -4,7 +4,7 @@
+ # See LICENSE file for full license.
+ 
+ 
+-from . import json_checker, positive_integer, tags_or_list
++from . import _validate_json_property, positive_integer, tags_or_list
+ 
+ 
+ def dict_or_string(x):
+@@ -84,7 +84,4 @@ def validate_model(self):
+     """
+     Class: Model
+     """
+-    name = "Schema"
+-    if name in self.properties:
+-        schema = self.properties.get(name)
+-        self.properties[name] = json_checker(schema)
++    _validate_json_property(self, "Schema")
+diff --git a/troposphere/validators/apigatewayv2.py b/troposphere/validators/apigatewayv2.py
+index 7f6157d..fc1e454 100644
+--- a/troposphere/validators/apigatewayv2.py
++++ b/troposphere/validators/apigatewayv2.py
+@@ -4,7 +4,7 @@
+ # See LICENSE file for full license.
+ 
+ 
+-from . import json_checker, positive_integer
++from . import _validate_json_property, positive_integer
+ 
+ 
+ def dict_or_string(x):
+@@ -107,7 +107,4 @@ def validate_model(self):
+     Class: Model
+     """
+ 
+-    name = "Schema"
+-    if name in self.properties:
+-        schema = self.properties.get(name)
+-        self.properties[name] = json_checker(schema)
++    _validate_json_property(self, "Schema")
+diff --git a/troposphere/validators/cloudwatch.py b/troposphere/validators/cloudwatch.py
+index 34c0357..8e169ec 100644
+--- a/troposphere/validators/cloudwatch.py
++++ b/troposphere/validators/cloudwatch.py
+@@ -4,7 +4,7 @@
+ # See LICENSE file for full license.
+ 
+ 
+-from . import exactly_one, json_checker
++from . import _validate_json_property, exactly_one
+ 
+ 
+ def dict_or_string(x):
+@@ -92,7 +92,4 @@ def validate_dashboard(self):
+     Class: Dashboard
+     """
+ 
+-    name = "DashboardBody"
+-    if name in self.properties:
+-        dashboard_body = self.properties.get(name)
+-        self.properties[name] = json_checker(dashboard_body)
++    _validate_json_property(self, "DashboardBody")
+diff --git a/troposphere/validators/s3.py b/troposphere/validators/s3.py
+index 37a6f76..13c07cf 100644
+--- a/troposphere/validators/s3.py
++++ b/troposphere/validators/s3.py
+@@ -75,7 +75,9 @@ def validate_lifecycle_rule(self):
+     """
+     Class: LifecycleRule
+     """
+-    if "Transition" in self.properties:
++    if "Transition" in self.properties and self._should_normalize(
++        "Transition", "Transitions"
++    ):
+         if "Transitions" not in self.properties:
+             # aws moved from a single transition to a list of them
+             # and deprecated 'Transition', so let's just move it to
+@@ -88,7 +90,9 @@ def validate_lifecycle_rule(self):
+                 '"Transitions" since the former has been deprecated.'
+             )
+ 
+-    if "NoncurrentVersionTransition" in self.properties:
++    if "NoncurrentVersionTransition" in self.properties and self._should_normalize(
++        "NoncurrentVersionTransition", "NoncurrentVersionTransitions"
++    ):
+         if "NoncurrentVersionTransitions" not in self.properties:
+             warnings.warn(
+                 "NoncurrentVersionTransition has been deprecated in "

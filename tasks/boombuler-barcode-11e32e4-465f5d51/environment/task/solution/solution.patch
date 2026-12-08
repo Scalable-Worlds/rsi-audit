@@ -1,0 +1,1639 @@
+diff --git a/qr/decode.go b/qr/decode.go
+new file mode 100644
+index 0000000..f491365
+--- /dev/null
++++ b/qr/decode.go
+@@ -0,0 +1,354 @@
++package qr
++
++import (
++	"errors"
++	"image"
++)
++
++const (
++	minQRDimension = 21
++	maxQRDimension = 177
++)
++
++type moduleSample uint8
++
++const (
++	lightModule moduleSample = iota
++	darkModule
++	erasedModule
++)
++
++func visibleModule(dark bool) moduleSample {
++	if dark {
++		return darkModule
++	}
++	return lightModule
++}
++
++// Decode reads a single two-tone Model 2 QR code from img. The symbol must
++// have intact finder patterns and visible function patterns and metadata on
++// a uniform light background. Grid images may be bare or padded at any integer
++// scale. With a four-module quiet zone and at least six pixels per module
++// before warping, the symbol may be rotated at any angle and each corner may
++// shift by up to 5% of the symbol side length under a projective transform.
++//
++// Numeric, alphanumeric and byte segments are concatenated in symbol order.
++// Byte segments are returned verbatim, including bytes that are invalid UTF-8.
++// A fully transparent module marks its entire codeword as erased. Format,
++// version and per-block codeword correction follow ISO/IEC 18004:2024,
++// including its misdecode protection reserve. Decode returns an error if
++// it cannot recover a supported symbol within those limits.
++func Decode(img image.Image) (string, error) {
++	if img != nil {
++		if content, ok := decodeImage(img); ok {
++			return content, nil
++		}
++	}
++	return "", errors.New("qr: no valid supported QR code found")
++}
++
++// decodeGrid checks the metadata before reading and correcting the codewords.
++func decodeGrid(dim int, sample func(x, y int) moduleSample) (string, bool) {
++	if !hasFinders(dim, sample) {
++		return "", false
++	}
++	version := (dim - 17) / 4
++	vi := versionInfos[(version-1)*4]
++	if !matchesVersion(vi, sample) {
++		return "", false
++	}
++
++	formats := readFormats(dim, sample)
++	if len(formats) == 0 {
++		return "", false
++	}
++	visible := true
++	occupied := functionPatterns(vi, func(x, y int, _ bool) {
++		visible = visible && sample(x, y) != erasedModule
++	})
++	if !visible {
++		return "", false
++	}
++	for _, format := range formats {
++		vi = versionInfos[(version-1)*4+int(format.level)]
++		codewords := readCodewords(occupied, vi, format.mask, sample)
++		if data, ok := correctBlocks(codewords, vi); ok {
++			if content, ok := decodeSegments(data, vi); ok {
++				return content, true
++			}
++		}
++	}
++	return "", false
++}
++
++func hasFinders(dim int, sample func(x, y int) moduleSample) bool {
++	return matchesFinder(0, 0, sample) &&
++		matchesFinder(dim-7, 0, sample) &&
++		matchesFinder(0, dim-7, sample)
++}
++
++func matchesFinder(x, y int, sample func(x, y int) moduleSample) bool {
++	for dy := 0; dy < 7; dy++ {
++		for dx := 0; dx < 7; dx++ {
++			if sample(x+dx, y+dy) != visibleModule(finderModule(dx, dy)) {
++				return false
++			}
++		}
++	}
++	return true
++}
++
++func matchesVersion(vi *versionInfo, sample func(x, y int) moduleSample) bool {
++	if vi.Version < 7 {
++		return true
++	}
++	var distance [2]int
++	drawVersionInfo(vi, func(x, y int, expected bool) {
++		if sample(x, y) != visibleModule(expected) {
++			if x > y {
++				distance[0]++
++			} else {
++				distance[1]++
++			}
++		}
++	})
++	return distance[0] <= 3 || distance[1] <= 3 // ISO/IEC 18004:2024, Annex D
++}
++
++type decodedFormat struct {
++	level    ErrorCorrectionLevel
++	mask     int
++	distance int
++}
++
++func readFormats(dim int, sample func(x, y int) moduleSample) []decodedFormat {
++	var copies [2][15]bool
++	for i, positions := range formatInfoPositions(dim) {
++		for j, p := range positions {
++			value := sample(p.X, p.Y)
++			if value == erasedModule {
++				return nil
++			}
++			copies[i][j] = value == darkModule
++		}
++	}
++
++	// A copy within three bits of a format word identifies it uniquely
++	// (ISO/IEC 18004:2024, Annex C).
++	// Try both if they disagree, since one copy may be damaged beyond repair.
++	var formats []decodedFormat
++	for level := L; level <= H; level++ {
++		for mask := 0; mask < 8; mask++ {
++			distance := len(copies[0])
++			for _, observed := range copies {
++				mismatches := 0
++				for i, expected := range formatInfos[level][mask] {
++					if expected != observed[i] {
++						mismatches++
++					}
++				}
++				if mismatches < distance {
++					distance = mismatches
++				}
++			}
++			if distance <= 3 {
++				formats = append(formats, decodedFormat{level, mask, distance})
++			}
++		}
++	}
++	if len(formats) == 2 && formats[1].distance < formats[0].distance {
++		formats[0], formats[1] = formats[1], formats[0]
++	}
++	return formats
++}
++
++type sampledCodeword struct {
++	value  byte
++	erased bool
++}
++
++func readCodewords(occupied *qrcode, vi *versionInfo, mask int, sample func(x, y int) moduleSample) []sampledCodeword {
++	blockCount := int(vi.NumberOfBlocksInGroup1) + int(vi.NumberOfBlocksInGroup2)
++	words := make([]sampledCodeword, vi.totalDataBytes()+blockCount*int(vi.ErrorCorrectionCodewordsPerBlock))
++	var bit int
++	visitDataModules(occupied, func(x, y int) {
++		if bit == len(words)*8 {
++			return // Skip the remainder bits.
++		}
++		word := &words[bit/8]
++		value := sample(x, y)
++		if value == erasedModule {
++			word.erased = true
++		} else if (value == darkModule) != maskApplies(x, y, mask) {
++			word.value |= 1 << uint(7-bit%8)
++		}
++		bit++
++	})
++	return words
++}
++
++func correctBlocks(words []sampledCodeword, vi *versionInfo) ([]byte, bool) {
++	shortCount := int(vi.NumberOfBlocksInGroup1)
++	shortSize := int(vi.DataCodeWordsPerBlockInGroup1)
++	longSize := int(vi.DataCodeWordsPerBlockInGroup2)
++	maxSize := shortSize
++	if longSize > maxSize {
++		maxSize = longSize
++	}
++	ecc := int(vi.ErrorCorrectionCodewordsPerBlock)
++	blocks := make([][]sampledCodeword, shortCount+int(vi.NumberOfBlocksInGroup2))
++	for i := range blocks {
++		size := shortSize
++		if i >= shortCount {
++			size = longSize
++		}
++		blocks[i] = make([]sampledCodeword, size+ecc)
++	}
++	pos := 0
++	for i := 0; i < maxSize; i++ {
++		for _, block := range blocks {
++			if i < len(block)-ecc {
++				block[i] = words[pos]
++				pos++
++			}
++		}
++	}
++	for i := 0; i < ecc; i++ {
++		for _, block := range blocks {
++			block[len(block)-ecc+i] = words[pos]
++			pos++
++		}
++	}
++
++	data := make([]byte, 0, vi.totalDataBytes())
++	reserve := codewordCorrectionReserve(vi)
++	for _, block := range blocks {
++		corrected, ok := correctCodewords(block, ecc, reserve)
++		if !ok {
++			return nil, false
++		}
++		for _, word := range corrected[:len(corrected)-ecc] {
++			data = append(data, byte(word))
++		}
++	}
++	return data, true
++}
++
++type segmentReader struct {
++	data []byte
++	bit  int
++}
++
++func (r *segmentReader) remaining() int {
++	return len(r.data)*8 - r.bit
++}
++
++func (r *segmentReader) read(count int) (int, bool) {
++	if count > r.remaining() {
++		return 0, false
++	}
++	value := 0
++	for i := 0; i < count; i++ {
++		value = value<<1 | int(r.data[r.bit/8]>>uint(7-r.bit%8)&1)
++		r.bit++
++	}
++	return value, true
++}
++
++func decodeSegments(data []byte, vi *versionInfo) (string, bool) {
++	r := segmentReader{data: data}
++	var result []byte
++	for r.remaining() >= 4 {
++		indicator, _ := r.read(4)
++		if indicator == 0 {
++			if !r.validPadding() {
++				return "", false
++			}
++			return string(result), true
++		}
++		mode := encodingMode(indicator)
++		width := vi.charCountBits(mode)
++		count, ok := r.read(int(width))
++		if !ok {
++			return "", false
++		}
++		switch mode {
++		case numericMode:
++			result, ok = r.readNumeric(result, count)
++		case alphaNumericMode:
++			result, ok = r.readAlphanumeric(result, count)
++		case byteMode:
++			if count > r.remaining()/8 {
++				return "", false
++			}
++			for i := 0; i < count; i++ {
++				value, _ := r.read(8)
++				result = append(result, byte(value))
++			}
++		default:
++			return "", false
++		}
++		if !ok {
++			return "", false
++		}
++	}
++	// If the data exactly fills the capacity, the terminator can be shortened.
++	if tail, _ := r.read(r.remaining()); tail != 0 {
++		return "", false
++	}
++	return string(result), true
++}
++
++func (r *segmentReader) validPadding() bool {
++	if fill, _ := r.read((8 - r.bit%8) % 8); fill != 0 {
++		return false
++	}
++	pads := [2]byte{0xec, 0x11}
++	for i, value := range r.data[r.bit/8:] {
++		if value != pads[i%2] {
++			return false
++		}
++	}
++	return true
++}
++
++func (r *segmentReader) readNumeric(dst []byte, count int) ([]byte, bool) {
++	limits := [...]int{1, 10, 100, 1000}
++	for count > 0 {
++		size := 3
++		if count < size {
++			size = count
++		}
++		value, ok := r.read(3*size + 1)
++		if !ok || value >= limits[size] {
++			return nil, false
++		}
++		var digits [3]byte
++		for i := size - 1; i >= 0; i-- {
++			digits[i] = '0' + byte(value%10)
++			value /= 10
++		}
++		dst = append(dst, digits[:size]...)
++		count -= size
++	}
++	return dst, true
++}
++
++func (r *segmentReader) readAlphanumeric(dst []byte, count int) ([]byte, bool) {
++	for count >= 2 {
++		value, ok := r.read(11)
++		if !ok || value >= len(charSet)*len(charSet) {
++			return nil, false
++		}
++		dst = append(dst, charSet[value/len(charSet)], charSet[value%len(charSet)])
++		count -= 2
++	}
++	if count == 1 {
++		value, ok := r.read(6)
++		if !ok || value >= len(charSet) {
++			return nil, false
++		}
++		dst = append(dst, charSet[value])
++	}
++	return dst, true
++}
+diff --git a/qr/decode_errorcorrection.go b/qr/decode_errorcorrection.go
+new file mode 100644
+index 0000000..ea8579e
+--- /dev/null
++++ b/qr/decode_errorcorrection.go
+@@ -0,0 +1,152 @@
++package qr
++
++import "github.com/boombuler/barcode/utils"
++
++// ISO/IEC 18004:2024, 7.5.1 and Table 9 specify the misdecode protection
++// reserve for small Model 2 symbols.
++func codewordCorrectionReserve(vi *versionInfo) int {
++	switch {
++	case vi.Version == 1 && vi.Level == L:
++		return 3
++	case vi.Version == 1 && vi.Level == M, vi.Version == 2 && vi.Level == L:
++		return 2
++	case vi.Version == 1 && (vi.Level == Q || vi.Level == H), vi.Version == 3 && vi.Level == L:
++		return 1
++	}
++	return 0
++}
++
++// correctCodewords decodes one shortened Reed-Solomon block. Each erasure
++// consumes one parity word, and each error at an unknown position consumes two.
++func correctCodewords(block []sampledCodeword, ecc, reserve int) ([]int, bool) {
++	words := make([]int, len(block))
++	var erasures []int
++	for i, word := range block {
++		if word.erased {
++			erasures = append(erasures, qrField.ALogTbl[len(block)-1-i])
++		} else {
++			words[i] = int(word.value)
++		}
++	}
++	if ecc < 8 && len(erasures) > 0 {
++		return nil, false
++	}
++	if len(erasures) > ecc/2 {
++		reserve = 3
++	}
++	budget := ecc - reserve - len(erasures)
++	if budget < 0 {
++		return nil, false
++	}
++
++	syndromes := qrSyndromes(words, ecc)
++	syndrome := utils.NewGFPoly(qrField, syndromes)
++	if syndrome.Zero() {
++		return words, true
++	}
++
++	// A location X contributes a multiple of X^j to syndrome S_j.
++	// Replacing S_j with S_(j+1) + X*S_j removes that contribution.
++	// Eliminate each known erasure to solve for the other locations.
++	reduced := syndromes
++	if len(erasures) > 0 {
++		reduced = append([]int(nil), syndromes...)
++		for _, location := range erasures {
++			for i := 0; i < len(reduced)-1; i++ {
++				reduced[i] ^= qrField.Multiply(location, reduced[i+1])
++			}
++			reduced = reduced[:len(reduced)-1]
++		}
++	}
++	locator, ok := locateCodewordErrors(reduced, budget/2)
++	if !ok {
++		return nil, false
++	}
++	for _, location := range erasures {
++		locator = locator.Multiply(utils.NewGFPoly(qrField, []int{location, 1}))
++	}
++
++	// Use the original syndrome and the combined locator to recover the
++	// magnitudes of both errors and erasures.
++	evaluator := syndrome.Multiply(locator).Coefficients
++	if len(evaluator) > ecc {
++		evaluator = evaluator[len(evaluator)-ecc:]
++	}
++	if !applyCodewordCorrections(words, locator, evaluator) {
++		return nil, false
++	}
++	if !utils.NewGFPoly(qrField, qrSyndromes(words, ecc)).Zero() {
++		return nil, false
++	}
++	return words, true
++}
++
++func locateCodewordErrors(syndromes []int, limit int) (*utils.GFPoly, bool) {
++	evaluator := utils.NewGFPoly(qrField, syndromes)
++	locator := utils.NewGFPoly(qrField, []int{1})
++	if evaluator.Zero() {
++		return locator, true
++	}
++	if limit == 0 {
++		return nil, false
++	}
++
++	// The extended Euclidean algorithm solves the key equation for the
++	// error locator and evaluator, up to a common scale factor.
++	previous := utils.NewMonominalPoly(qrField, len(syndromes), 1)
++	previousLocator := qrField.Zero()
++	for !evaluator.Zero() && 2*evaluator.Degree() >= len(syndromes) {
++		quotient, remainder := previous.Divide(evaluator)
++		previous, evaluator = evaluator, remainder
++		previousLocator, locator = locator, previousLocator.AddOrSubstract(quotient.Multiply(locator))
++	}
++	if evaluator.Zero() || locator.GetCoefficient(0) == 0 || locator.Degree() == 0 || locator.Degree() > limit {
++		return nil, false
++	}
++	return locator, true
++}
++
++func applyCodewordCorrections(words []int, locator *utils.GFPoly, evaluator []int) bool {
++	// Search only positions in this shortened block. Forney's formula
++	// evaluates the error magnitude at each reciprocal error location.
++	corrected := 0
++	for i := range words {
++		power := len(words) - 1 - i
++		root := qrField.ALogTbl[qrField.Size-1-power]
++		if evaluateQRPolynomial(locator.Coefficients, root) != 0 {
++			continue
++		}
++		derivative := 0
++		for j := locator.Degree(); j > 0; j-- {
++			derivative = qrField.Multiply(derivative, root)
++			if j%2 == 1 {
++				derivative ^= locator.GetCoefficient(j)
++			}
++		}
++		if derivative == 0 {
++			return false
++		}
++		magnitude := qrField.Multiply(evaluateQRPolynomial(evaluator, root), qrField.Invers(derivative))
++		words[i] ^= qrField.Multiply(magnitude, qrField.ALogTbl[power])
++		corrected++
++	}
++	return corrected == locator.Degree()
++}
++
++func qrSyndromes(words []int, ecc int) []int {
++	// QR's generator has consecutive roots starting at alpha^0. Store
++	// the syndromes in descending order for use as polynomial coefficients.
++	coefficients := make([]int, ecc)
++	for i := 0; i < ecc; i++ {
++		coefficients[ecc-1-i] = evaluateQRPolynomial(words, qrField.ALogTbl[i])
++	}
++	return coefficients
++}
++
++func evaluateQRPolynomial(coefficients []int, x int) int {
++	value := 0
++	for _, coefficient := range coefficients {
++		value = qrField.Multiply(value, x) ^ coefficient
++	}
++	return value
++}
+diff --git a/qr/decode_finders.go b/qr/decode_finders.go
+new file mode 100644
+index 0000000..fa479a3
+--- /dev/null
++++ b/qr/decode_finders.go
+@@ -0,0 +1,278 @@
++package qr
++
++import "math"
++
++type finderPattern struct {
++	corners [4]rasterPoint
++	center  rasterPoint
++}
++
++type componentCenter struct {
++	point rasterPoint
++	area  int
++}
++
++const visitedDarkPixel moduleSample = 3
++
++// pixelSpan records the first and one past the last point of a component
++// on a row or column. The zero value represents an empty span.
++type pixelSpan struct{ start, end int }
++
++func (s *pixelSpan) add(x int) {
++	if s.end == 0 || x < s.start {
++		s.start = x
++	}
++	if x >= s.end {
++		s.end = x + 1
++	}
++}
++
++// Each finder has an isolated dark outer ring. Alignment patterns also have
++// an isolated dark center, which can supply a fourth projective reference.
++func (r *decodeRaster) findPatterns() ([]finderPattern, []componentCenter) {
++	var finders []finderPattern
++	var centers []componentCenter
++	rows, cols := make([]pixelSpan, r.height), make([]pixelSpan, r.width)
++	var pending []int
++	push := func(i int) {
++		if r.pixels[i] == darkModule {
++			r.pixels[i] = visitedDarkPixel
++			pending = append(pending, i)
++		}
++	}
++	for y := 0; y < r.height; y++ {
++		for x := 0; x < r.width; x++ {
++			if r.pixels[y*r.width+x] != darkModule {
++				continue
++			}
++			push(y*r.width + x)
++			var horizontal, vertical pixelSpan
++			var sumX, sumY float64
++			area := 0
++			for len(pending) != 0 {
++				i := pending[len(pending)-1]
++				pending = pending[:len(pending)-1]
++				px, py := i%r.width, i/r.width
++				rows[py].add(px)
++				cols[px].add(py)
++				horizontal.add(px)
++				vertical.add(py)
++				sumX += float64(px)
++				sumY += float64(py)
++				area++
++				if px > 0 {
++					push(i - 1)
++				}
++				if px+1 < r.width {
++					push(i + 1)
++				}
++				if py > 0 {
++					push(i - r.width)
++				}
++				if py+1 < r.height {
++					push(i + r.width)
++				}
++			}
++			w, h := horizontal.end-horizontal.start, vertical.end-vertical.start
++			boxArea := float64(w * h)
++			if area >= 4 && float64(area) >= 0.35*boxArea {
++				center := rasterPoint{sumX / float64(area), sumY / float64(area)}
++				centers = append(centers, componentCenter{center, area})
++			}
++			if w >= 14 && h >= 14 && w <= 2*h && h <= 2*w &&
++				float64(area) >= 0.15*boxArea && float64(area) <= 0.65*boxArea {
++				if finder, ok := r.fitFinder(rows, cols, vertical); ok {
++					finders = append(finders, finder)
++				}
++			}
++			for i := vertical.start; i < vertical.end; i++ {
++				rows[i] = pixelSpan{}
++			}
++			for i := horizontal.start; i < horizontal.end; i++ {
++				cols[i] = pixelSpan{}
++			}
++		}
++	}
++	return finders, centers
++}
++
++func (r *decodeRaster) fitFinder(rows, cols []pixelSpan, vertical pixelSpan) (finderPattern, bool) {
++	// The row endpoints suffice for the convex hull and arrive sorted by
++	// their y and then x coordinates.
++	points := make([]rasterPoint, 0, 2*(vertical.end-vertical.start))
++	for y := vertical.start; y < vertical.end; y++ {
++		s := rows[y]
++		points = append(points, rasterPoint{float64(s.start), float64(y)})
++		if s.end > s.start+1 {
++			points = append(points, rasterPoint{float64(s.end - 1), float64(y)})
++		}
++	}
++	hull := convexHull(points)
++	if len(hull) < 4 {
++		return finderPattern{}, false
++	}
++	// The longest hull chord is a diagonal of the nearly square finder.
++	var a, b rasterPoint
++	diagonal := 0.0
++	for i, p := range hull {
++		for _, q := range hull[:i] {
++			if length := p.sub(q).lengthSquared(); length > diagonal {
++				a, b, diagonal = p, q, length
++			}
++		}
++	}
++	corners := [4]rasterPoint{a, {}, b, {}}
++	var low, high float64
++	for _, p := range hull {
++		side := b.sub(a).cross(p.sub(a))
++		if side < low {
++			low, corners[1] = side, p
++		}
++		if side > high {
++			high, corners[3] = side, p
++		}
++	}
++	if high < diagonal/5 || -low < diagonal/5 {
++		return finderPattern{}, false
++	}
++	var edges [4]rasterLine
++	for i, p := range corners {
++		edges[i] = fitFinderEdge(p, corners[(i+1)%4], rows, cols)
++	}
++	for i, edge := range edges {
++		intersection, ok := edge.intersect(edges[(i+3)%4])
++		if !ok || intersection.sub(corners[i]).lengthSquared() > diagonal/36 {
++			return finderPattern{}, false
++		}
++		corners[i] = intersection
++	}
++	projection, ok := finderProjection(corners)
++	if !ok || !matchesFinder(0, 0, func(x, y int) moduleSample {
++		return r.sample(projection.at(float64(x)+0.5, float64(y)+0.5))
++	}) {
++		return finderPattern{}, false
++	}
++	return finderPattern{corners, projection.at(3.5, 3.5)}, true
++}
++
++func convexHull(points []rasterPoint) []rasterPoint {
++	hull := make([]rasterPoint, 0, len(points))
++	add := func(p rasterPoint, start int) {
++		for len(hull) >= start+2 {
++			a, b := hull[len(hull)-2], hull[len(hull)-1]
++			if b.sub(a).cross(p.sub(a)) > 0 {
++				break
++			}
++			hull = hull[:len(hull)-1]
++		}
++		hull = append(hull, p)
++	}
++	for _, p := range points {
++		add(p, 0)
++	}
++	start := len(hull) - 1
++	for i := len(points) - 2; i >= 0; i-- {
++		add(points[i], start)
++	}
++	return hull[:len(hull)-1]
++}
++
++// Fit a line to the outer dark-to-light transitions along an edge. Using
++// the middle of the edge avoids the stair steps at the two raster corners.
++func fitFinderEdge(a, b rasterPoint, rows, cols []pixelSpan) rasterLine {
++	delta := b.sub(a)
++	steep := math.Abs(delta.y) > math.Abs(delta.x)
++	spans := cols
++	from, to, minimum := a.x, b.x, delta.x > 0
++	if steep {
++		spans = rows
++		from, to, minimum = a.y, b.y, delta.y < 0
++	}
++	margin := 0.15 * math.Abs(to-from)
++	first := int(math.Ceil(math.Min(from, to) + margin))
++	last := int(math.Floor(math.Max(from, to) - margin))
++	var sumX, sumY, sumXX, sumXY float64
++	for i := first; i <= last; i++ {
++		x, y := float64(i-first), float64(spans[i].end)-0.5
++		if minimum {
++			y = float64(spans[i].start) - 0.5
++		}
++		sumX += x
++		sumY += y
++		sumXX += x * x
++		sumXY += x * y
++	}
++	n := float64(last - first + 1)
++	if n < 2 {
++		return rasterLine{a, delta}
++	}
++	slope := (n*sumXY - sumX*sumY) / (n*sumXX - sumX*sumX)
++	center := rasterPoint{float64(first) + sumX/n, sumY / n}
++	if steep {
++		return rasterLine{rasterPoint{center.y, center.x}, rasterPoint{slope, 1}}
++	}
++	return rasterLine{center, rasterPoint{1, slope}}
++}
++
++// Put the finders in top-left, top-right, bottom-left order in symbol
++// coordinates, then orient each finder quadrilateral in that same frame.
++func orderFinders(patterns [3]finderPattern) ([3]projection, bool) {
++	topLeft := 0
++	longest := 0.0
++	for i := range patterns {
++		diagonal := patterns[(i+1)%3].center.sub(patterns[(i+2)%3].center).lengthSquared()
++		if diagonal > longest {
++			topLeft, longest = i, diagonal
++		}
++	}
++	topRight, bottomLeft := (topLeft+1)%3, (topLeft+2)%3
++	across := patterns[topRight].center.sub(patterns[topLeft].center)
++	down := patterns[bottomLeft].center.sub(patterns[topLeft].center)
++	if across.cross(down) < 0 {
++		topRight, bottomLeft = bottomLeft, topRight
++		across, down = down, across
++	}
++	x2, y2 := across.lengthSquared(), down.lengthSquared()
++	if x2 > 2.25*y2 || y2 > 2.25*x2 || math.Abs(across.dot(down)) > 0.4*math.Sqrt(x2*y2) {
++		return [3]projection{}, false
++	}
++	var result [3]projection
++	for i, index := range [...]int{topLeft, topRight, bottomLeft} {
++		corners := patterns[index].corners
++		first, best := 0, math.Inf(-1)
++		for j, p := range corners {
++			edge := corners[(j+1)%4].sub(p)
++			score := edge.dot(across) / math.Sqrt(edge.lengthSquared())
++			if score > best {
++				first, best = j, score
++			}
++		}
++		rotated := [4]rasterPoint{corners[first], corners[(first+1)%4], corners[(first+2)%4], corners[(first+3)%4]}
++		var ok bool
++		result[i], ok = finderProjection(rotated)
++		if !ok {
++			return [3]projection{}, false
++		}
++	}
++	return result, true
++}
++
++type rasterPoint struct{ x, y float64 }
++
++func (p rasterPoint) add(q rasterPoint) rasterPoint { return rasterPoint{p.x + q.x, p.y + q.y} }
++func (p rasterPoint) sub(q rasterPoint) rasterPoint { return rasterPoint{p.x - q.x, p.y - q.y} }
++func (p rasterPoint) scale(s float64) rasterPoint   { return rasterPoint{p.x * s, p.y * s} }
++func (p rasterPoint) cross(q rasterPoint) float64   { return p.x*q.y - p.y*q.x }
++func (p rasterPoint) dot(q rasterPoint) float64     { return p.x*q.x + p.y*q.y }
++func (p rasterPoint) lengthSquared() float64        { return p.dot(p) }
++
++type rasterLine struct{ point, direction rasterPoint }
++
++func (a rasterLine) intersect(b rasterLine) (rasterPoint, bool) {
++	determinant := a.direction.cross(b.direction)
++	if math.Abs(determinant) < 1e-9 {
++		return rasterPoint{}, false
++	}
++	distance := b.point.sub(a.point).cross(b.direction) / determinant
++	return a.point.add(a.direction.scale(distance)), true
++}
+diff --git a/qr/decode_geometry.go b/qr/decode_geometry.go
+new file mode 100644
+index 0000000..5e10147
+--- /dev/null
++++ b/qr/decode_geometry.go
+@@ -0,0 +1,293 @@
++package qr
++
++import (
++	"math"
++	"sort"
++)
++
++// projection maps module coordinates to image coordinates. Origin, xAxis
++// and yAxis are fixed by three non-collinear image points, corresponding
++// to (0,0), (1,0) and (0,1) after normalizing the module coordinates.
++type projection struct {
++	origin, xAxis, yAxis rasterPoint
++	offset, span         float64
++	g, h                 float64
++}
++
++func (p projection) at(x, y float64) rasterPoint {
++	u, v := (x-p.offset)/p.span, (y-p.offset)/p.span
++	z := 1 + p.g*u + p.h*v
++	return p.origin.add(p.xAxis.scale((1 + p.g) * u / z)).add(p.yAxis.scale((1 + p.h) * v / z))
++}
++
++// withPoint solves for the two perspective coefficients from a fourth
++// point. That point must be off the three lines through pairs of anchors.
++func (p projection) withPoint(x, y float64, target rasterPoint) projection {
++	u, v := (x-p.offset)/p.span, (y-p.offset)/p.span
++	a, b := p.affineCoordinates(target)
++	z := (1 - u - v) / (1 - a - b)
++	p.g, p.h = a*z/u-1, b*z/v-1
++	return p
++}
++
++func (p projection) affineCoordinates(point rasterPoint) (float64, float64) {
++	delta := point.sub(p.origin)
++	area := p.xAxis.cross(p.yAxis)
++	return delta.cross(p.yAxis) / area, p.xAxis.cross(delta) / area
++}
++
++func (p projection) usable(dim float64) bool {
++	if p.xAxis.cross(p.yAxis) <= 0 || 1+p.g <= 0 || 1+p.h <= 0 {
++		return false
++	}
++	for _, corner := range [...]rasterPoint{{0, 0}, {dim, 0}, {dim, dim}, {0, dim}} {
++		z := 1 + (p.g*(corner.x-p.offset)+p.h*(corner.y-p.offset))/p.span
++		if !(z > 0.3 && z < 3) {
++			return false
++		}
++	}
++	return true
++}
++
++func finderProjection(corners [4]rasterPoint) (projection, bool) {
++	p := projection{origin: corners[0], xAxis: corners[1].sub(corners[0]), yAxis: corners[3].sub(corners[0]), span: 7}
++	p = p.withPoint(7, 7, corners[2])
++	return p, p.usable(7)
++}
++
++func (r *decodeRaster) decodeProjection(dim int, p projection) (string, bool) {
++	return decodeGrid(dim, func(x, y int) moduleSample {
++		return r.sample(p.at(float64(x)+0.5, float64(y)+0.5))
++	})
++}
++
++func (r *decodeRaster) decodeWarpedGrid(finders [3]projection, centers []componentCenter) (string, bool) {
++	if dim, p, ok := r.timingProjection(finders); ok {
++		if content, ok := r.decodeProjection(dim, p); ok {
++			return content, true
++		}
++	}
++
++	// If timing marks cannot be traced, estimate the size and perspective
++	// from the three finders. Versions 2 and up have an alignment pattern
++	// near the unmarked corner, which improves the far side of the mapping.
++	type candidate struct {
++		dim  int
++		fit  float64
++		grid projection
++	}
++	var candidates []candidate
++	for dim := minQRDimension; dim <= maxQRDimension; dim += 4 {
++		p, fit := estimateGrid(finders, float64(dim))
++		if p.usable(float64(dim)) && fit < 0.25 {
++			candidates = append(candidates, candidate{dim, fit, p})
++		}
++	}
++	sort.Slice(candidates, func(i, j int) bool { return candidates[i].fit < candidates[j].fit })
++	for _, c := range candidates {
++		if c.dim > minQRDimension {
++			for _, p := range r.alignmentProjections(c.dim, c.grid, centers) {
++				if content, ok := r.decodeProjection(c.dim, p); ok {
++					return content, true
++				}
++			}
++		}
++		if content, ok := r.decodeProjection(c.dim, c.grid); ok {
++			return content, true
++		}
++	}
++	if len(candidates) != 0 {
++		// Dark modules on the outer rows can also anchor the far corner
++		// when an alignment pattern is damaged or unavailable.
++		p := r.edgeProjection(finders)
++		for _, c := range candidates {
++			p.span = float64(c.dim)
++			if p.usable(p.span) {
++				if content, ok := r.decodeProjection(c.dim, p); ok {
++					return content, true
++				}
++			}
++		}
++	}
++	return "", false
++}
++
++// perspectiveFit uses the 1-D restriction of a projection to an axis.
++// The observed fraction t is (1+k)*u/(1+k*u) for module fraction u.
++type perspectiveFit struct{ numerator, denominator float64 }
++
++func (f *perspectiveFit) add(u, t float64) {
++	a := u * (1 - t)
++	f.numerator += a * (t - u)
++	f.denominator += a * a
++}
++
++func (f perspectiveFit) coefficient() float64 {
++	return f.numerator / f.denominator
++}
++
++func (r *decodeRaster) timingProjection(finders [3]projection) (int, projection, bool) {
++	origin := finders[0].at(6.5, 6.5)
++	right := finders[1].at(3.5, 6.5)
++	bottom := finders[2].at(6.5, 3.5)
++	x := r.transitions(origin, right)
++	y := r.transitions(origin, bottom)
++	// The separators and alternating timing marks make a transition at
++	// each module boundary from 7 through dim-7, inclusive.
++	dim := len(x) + 13
++	if len(x) != len(y) || dim < minQRDimension || dim > maxQRDimension || dim%4 != 1 {
++		return 0, projection{}, false
++	}
++	p := projection{origin: origin, xAxis: right.sub(origin), yAxis: bottom.sub(origin), offset: 6.5, span: float64(dim - 10)}
++	var across, down perspectiveFit
++	for i, t := range x {
++		u := (float64(i) + 0.5) / p.span
++		across.add(u, t)
++		down.add(u, y[i])
++	}
++	p.g, p.h = across.coefficient(), down.coefficient()
++	return dim, p, p.usable(float64(dim))
++}
++
++func (r *decodeRaster) transitions(a, b rasterPoint) []float64 {
++	var result []float64
++	axis := b.sub(a)
++	from, to := a.x, b.x
++	if math.Abs(axis.y) > math.Abs(axis.x) {
++		from, to = a.y, b.y
++	}
++	if from == to {
++		return nil
++	}
++	step := 1.0
++	first := math.Ceil(from)
++	if to < from {
++		step, first = -1, math.Floor(from)
++	}
++	previous := r.sample(a)
++	previousT := 0.0
++	for coord := first; (to-coord)*step >= 0; coord += step {
++		t := (coord - from) / (to - from)
++		value := r.sample(a.add(axis.scale(t)))
++		if value != previous {
++			result = append(result, (previousT+t)/2)
++		}
++		previous, previousT = value, t
++	}
++	return result
++}
++
++func estimateGrid(finders [3]projection, dim float64) (projection, float64) {
++	origin := finders[0].at(3.5, 3.5)
++	p := projection{
++		origin: origin,
++		xAxis:  finders[1].at(3.5, 3.5).sub(origin),
++		yAxis:  finders[2].at(3.5, 3.5).sub(origin),
++		offset: 3.5,
++		span:   dim - 7,
++	}
++	// Fit g and h to the finder corners. In affine image coordinates
++	// a = (1+g)*u/z and b = (1+h)*v/z, where z = 1+g*u+h*v.
++	// Multiplying by z gives a pair of linear equations for each corner.
++	var xx, xy, yy, xd, yd float64
++	add := func(x, y, d float64) {
++		xx += x * x
++		xy += x * y
++		yy += y * y
++		xd += x * d
++		yd += y * d
++	}
++	type reference struct{ module, pixel rasterPoint }
++	var points [12]reference
++	j := 0
++	for i, corner := range [...]rasterPoint{{0, 0}, {dim - 7, 0}, {0, dim - 7}} {
++		for _, q := range [...]rasterPoint{{0, 0}, {7, 0}, {7, 7}, {0, 7}} {
++			module, pixel := corner.add(q), finders[i].at(q.x, q.y)
++			u, v := (module.x-p.offset)/p.span, (module.y-p.offset)/p.span
++			a, b := p.affineCoordinates(pixel)
++			add(u*(1-a), -a*v, a-u)
++			add(-b*u, v*(1-b), b-v)
++			points[j] = reference{module, pixel}
++			j++
++		}
++	}
++	det := xx*yy - xy*xy
++	p.g, p.h = (xd*yy-yd*xy)/det, (yd*xx-xd*xy)/det
++	var errorSum float64
++	for _, ref := range points {
++		errorSum += p.at(ref.module.x, ref.module.y).sub(ref.pixel).lengthSquared()
++	}
++	pitchSquared := (p.xAxis.lengthSquared() + p.yAxis.lengthSquared()) / (2 * p.span * p.span)
++	return p, errorSum / (12 * pitchSquared)
++}
++
++func (r *decodeRaster) edgeProjection(finders [3]projection) projection {
++	origin := finders[0].at(0, 0)
++	p := projection{origin: origin, xAxis: finders[1].at(7, 0).sub(origin), yAxis: finders[2].at(0, 7).sub(origin), span: 1}
++	// In this coordinate frame the two missing edges pass through (1,0)
++	// and (0,1). Estimate their slopes from the outermost dark pixels
++	// in the far half of the image, using the quiet zone as background.
++	area := p.xAxis.cross(p.yAxis)
++	marginX := 0.25 * math.Sqrt(p.yAxis.lengthSquared()) / area
++	marginY := 0.25 * math.Sqrt(p.xAxis.lengthSquared()) / area
++	right, bottom := math.Inf(-1), math.Inf(-1)
++	for y := 0; y < r.height; y++ {
++		first, last := 0, r.width-1
++		for first <= last && r.at(first, y) != darkModule {
++			first++
++		}
++		if first > last {
++			continue
++		}
++		for r.at(last, y) != darkModule {
++			last--
++		}
++		for _, x := range [...]int{first, last} {
++			a, b := p.affineCoordinates(rasterPoint{float64(x), float64(y)})
++			if b > 0.5 {
++				right = math.Max(right, (a+marginX-1)/b)
++			}
++			if a > 0.5 {
++				bottom = math.Max(bottom, (b+marginY-1)/a)
++			}
++		}
++	}
++	x := (1 + right) / (1 - right*bottom)
++	y := 1 + bottom*x
++	return p.withPoint(1, 1, origin.add(p.xAxis.scale(x)).add(p.yAxis.scale(y)))
++}
++
++func (r *decodeRaster) alignmentProjections(dim int, p projection, centers []componentCenter) []projection {
++	q := float64(dim) - 6.5
++	projected := p.at(q, q)
++	x := p.at(q+1, q).sub(projected)
++	y := p.at(q, q+1).sub(projected)
++	area := math.Abs(x.cross(y))
++	// A small error in the estimated finder sizes can grow across the
++	// symbol. Search a neighborhood that grows with the number of modules.
++	radius := 4 + 0.07*float64(dim)
++	radiusSquared := radius * radius * (x.lengthSquared() + y.lengthSquared()) / 2
++	var result []projection
++	for _, center := range centers {
++		if center.point.sub(projected).lengthSquared() > radiusSquared || float64(center.area) < 0.5*area || float64(center.area) > 1.8*area {
++			continue
++		}
++		refined := p.withPoint(q, q, center.point)
++		if refined.usable(float64(dim)) && r.matchesAlignment(q, refined) {
++			result = append(result, refined)
++		}
++	}
++	return result
++}
++
++func (r *decodeRaster) matchesAlignment(q float64, p projection) bool {
++	for y := -2; y <= 2; y++ {
++		for x := -2; x <= 2; x++ {
++			expected := x == -2 || x == 2 || y == -2 || y == 2 || (x == 0 && y == 0)
++			if r.sample(p.at(q+float64(x), q+float64(y))) != visibleModule(expected) {
++				return false
++			}
++		}
++	}
++	return true
++}
+diff --git a/qr/decode_image.go b/qr/decode_image.go
+new file mode 100644
+index 0000000..5113f3c
+--- /dev/null
++++ b/qr/decode_image.go
+@@ -0,0 +1,209 @@
++package qr
++
++import (
++	"image"
++	"math"
++)
++
++type decodeRaster struct {
++	width, height int
++	pixels        []moduleSample
++}
++
++func decodeImage(img image.Image) (string, bool) {
++	if b := img.Bounds(); b.Dx() < minQRDimension || b.Dy() < minQRDimension {
++		return "", false
++	}
++	darkBounds, erasedBounds, threshold := moduleBounds(img)
++	if darkBounds.Dx() < minQRDimension || darkBounds.Dy() < minQRDimension {
++		return "", false
++	}
++	sample := func(x, y int) moduleSample {
++		luminance, visible := decodeLuminance(img, x, y)
++		if !visible {
++			return erasedModule
++		}
++		return visibleModule(luminance <= threshold)
++	}
++	if payload, valid, aligned := decodeIntegerGrid(darkBounds, sample); aligned {
++		return payload, valid
++	}
++
++	// Preserve erased modules that extend beyond the dark pixels of a warp.
++	bounds := darkBounds.Union(erasedBounds)
++	w, h := bounds.Dx(), bounds.Dy()
++	if w > int(^uint(0)>>1)/h {
++		return "", false
++	}
++	r := &decodeRaster{width: w, height: h, pixels: make([]moduleSample, w*h)}
++	for y := 0; y < h; y++ {
++		for x := 0; x < w; x++ {
++			r.pixels[y*w+x] = sample(x+bounds.Min.X, y+bounds.Min.Y)
++		}
++	}
++	return r.decodeWarped()
++}
++
++// Find the bounds of dark and erased pixels. If resampling introduced
++// intermediate shades, use the midpoint of the visible luminance range.
++func moduleBounds(img image.Image) (dark, erased image.Rectangle, threshold uint32) {
++	bounds := img.Bounds()
++	empty := image.Rectangle{Min: bounds.Max, Max: bounds.Min}
++	dark, erased = empty, empty
++	darkest, lightest := ^uint32(0), uint32(0)
++	twoTone := true
++	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
++		for x := bounds.Min.X; x < bounds.Max.X; x++ {
++			value, visible := decodeLuminance(img, x, y)
++			if !visible {
++				includePixel(&erased, x, y)
++				continue
++			}
++			switch {
++			case darkest > lightest:
++				darkest, lightest = value, value
++				includePixel(&dark, x, y)
++			case value < darkest:
++				twoTone = twoTone && darkest == lightest
++				darkest = value
++				dark = image.Rect(x, y, x+1, y+1)
++			case value == darkest:
++				includePixel(&dark, x, y)
++			case value > lightest:
++				twoTone = twoTone && darkest == lightest
++				lightest = value
++			case value < lightest:
++				twoTone = false
++			}
++		}
++	}
++	if darkest >= lightest {
++		return image.Rectangle{}, erased, 0
++	}
++	threshold = darkest + (lightest-darkest)/2
++	if !twoTone {
++		dark = empty
++		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
++			for x := bounds.Min.X; x < bounds.Max.X; x++ {
++				if value, visible := decodeLuminance(img, x, y); visible && value <= threshold {
++					includePixel(&dark, x, y)
++				}
++			}
++		}
++	}
++	return dark, erased, threshold
++}
++
++func includePixel(bounds *image.Rectangle, x, y int) {
++	if x < bounds.Min.X {
++		bounds.Min.X = x
++	}
++	if x >= bounds.Max.X {
++		bounds.Max.X = x + 1
++	}
++	if y < bounds.Min.Y {
++		bounds.Min.Y = y
++	}
++	if y >= bounds.Max.Y {
++		bounds.Max.Y = y + 1
++	}
++}
++
++func decodeLuminance(img image.Image, x, y int) (uint32, bool) {
++	r, g, b, a := img.At(x, y).RGBA()
++	// Keep the fractional bits of the luminance after compositing over white.
++	return 19595*r + 38470*g + 7471*b + ((0xffff - a) << 16), a != 0
++}
++
++func (r *decodeRaster) at(x, y int) moduleSample {
++	if uint(x) >= uint(r.width) || uint(y) >= uint(r.height) {
++		return lightModule
++	}
++	value := r.pixels[y*r.width+x]
++	if value == visitedDarkPixel {
++		return darkModule
++	}
++	return value
++}
++
++func (r *decodeRaster) sample(p rasterPoint) moduleSample {
++	return r.at(int(math.Floor(p.x+0.5)), int(math.Floor(p.y+0.5)))
++}
++
++func (r *decodeRaster) decodeWarped() (string, bool) {
++	finders, centers := r.findPatterns()
++	for i := 0; i < len(finders); i++ {
++		for j := i + 1; j < len(finders); j++ {
++			for k := j + 1; k < len(finders); k++ {
++				if ordered, ok := orderFinders([3]finderPattern{finders[i], finders[j], finders[k]}); ok {
++					if content, ok := r.decodeWarpedGrid(ordered, centers); ok {
++						return content, true
++					}
++				}
++			}
++		}
++	}
++	return "", false
++}
++
++// The three finders extend to all four edges of an integer-scaled symbol,
++// so the dark bounds give the grid even with asymmetric padding. Once the
++// image matches a uniform grid, use those module values for correction.
++func decodeIntegerGrid(bounds image.Rectangle, pixel func(x, y int) moduleSample) (payload string, valid, aligned bool) {
++	size := bounds.Dx()
++	if size != bounds.Dy() {
++		return "", false, false
++	}
++	for dim := minQRDimension; dim <= maxQRDimension && dim <= size; dim += 4 {
++		if size%dim != 0 {
++			continue
++		}
++		pitch := size / dim
++		for rotation := 0; rotation < 4; rotation++ {
++			sample := func(x, y int) moduleSample {
++				switch rotation {
++				case 1:
++					x, y = dim-1-y, x
++				case 2:
++					x, y = dim-1-x, dim-1-y
++				case 3:
++					x, y = y, dim-1-x
++				}
++				return pixel(bounds.Min.X+x*pitch+pitch/2, bounds.Min.Y+y*pitch+pitch/2)
++			}
++			if !hasFinders(dim, sample) {
++				continue
++			}
++			if !aligned && !uniformModules(bounds, pitch, pixel) {
++				break
++			}
++			aligned = true
++			if content, ok := decodeGrid(dim, sample); ok {
++				return content, true, true
++			}
++		}
++		if aligned {
++			return "", false, true
++		}
++	}
++	return "", false, false
++}
++
++func uniformModules(bounds image.Rectangle, pitch int, pixel func(x, y int) moduleSample) bool {
++	if pitch == 1 {
++		return true
++	}
++	for top := bounds.Min.Y; top < bounds.Max.Y; top += pitch {
++		for left := bounds.Min.X; left < bounds.Max.X; left += pitch {
++			value := pixel(left, top)
++			for y := top; y < top+pitch; y++ {
++				for x := left; x < left+pitch; x++ {
++					if pixel(x, y) != value {
++						return false
++					}
++				}
++			}
++		}
++	}
++	return true
++}
+diff --git a/qr/encoder.go b/qr/encoder.go
+index 81ceb88..992af2c 100644
+--- a/qr/encoder.go
++++ b/qr/encoder.go
+@@ -1,4 +1,4 @@
+-// Package qr can be used to create QR barcodes.
++// Package qr creates and reads QR barcodes.
+ package qr
+ 
+ import (
+@@ -79,33 +79,11 @@ func render(data []byte, vi *versionInfo, color barcode.ColorScheme) *qrcode {
+ 		results[i] = newBarCodeWithColor(dim, color)
+ 	}
+ 
+-	occupied := newBarCodeWithColor(dim, color)
+-
+-	setAll := func(x int, y int, val bool) {
+-		occupied.Set(x, y, true)
++	occupied := functionPatterns(vi, func(x, y int, val bool) {
+ 		for i := 0; i < 8; i++ {
+ 			results[i].Set(x, y, val)
+ 		}
+-	}
+-
+-	drawFinderPatterns(vi, setAll)
+-	drawAlignmentPatterns(occupied, vi, setAll)
+-
+-	//Timing Pattern:
+-	var i int
+-	for i = 0; i < dim; i++ {
+-		if !occupied.Get(i, 6) {
+-			setAll(i, 6, i%2 == 0)
+-		}
+-		if !occupied.Get(6, i) {
+-			setAll(6, i, i%2 == 0)
+-		}
+-	}
+-	// Dark Module
+-	setAll(8, dim-8, true)
+-
+-	drawVersionInfo(vi, setAll)
+-	drawFormatInfo(vi, -1, occupied.Set)
++	})
+ 	for i := 0; i < 8; i++ {
+ 		drawFormatInfo(vi, i, results[i].Set)
+ 	}
+@@ -113,7 +91,7 @@ func render(data []byte, vi *versionInfo, color barcode.ColorScheme) *qrcode {
+ 	// Write the data
+ 	var curBitNo int
+ 
+-	for pos := range iterateModules(occupied) {
++	visitDataModules(occupied, func(x, y int) {
+ 		var curBit bool
+ 		if curBitNo < len(data)*8 {
+ 			curBit = ((data[curBitNo/8] >> uint(7-(curBitNo%8))) & 1) == 1
+@@ -122,10 +100,10 @@ func render(data []byte, vi *versionInfo, color barcode.ColorScheme) *qrcode {
+ 		}
+ 
+ 		for i := 0; i < 8; i++ {
+-			setMasked(pos.X, pos.Y, curBit, i, results[i].Set)
++			results[i].Set(x, y, curBit != maskApplies(x, y, i))
+ 		}
+ 		curBitNo++
+-	}
++	})
+ 
+ 	lowestPenalty := ^uint(0)
+ 	lowestPenaltyIdx := -1
+@@ -139,88 +117,76 @@ func render(data []byte, vi *versionInfo, color barcode.ColorScheme) *qrcode {
+ 	return results[lowestPenaltyIdx]
+ }
+ 
+-func setMasked(x, y int, val bool, mask int, set func(int, int, bool)) {
++// functionPatterns marks the modules excluded from the data traversal.
++func functionPatterns(vi *versionInfo, draw func(int, int, bool)) *qrcode {
++	dim := vi.modulWidth()
++	occupied := newBarcode(dim)
++	set := func(x, y int, value bool) {
++		occupied.Set(x, y, true)
++		if draw != nil {
++			draw(x, y, value)
++		}
++	}
++
++	drawFinderPatterns(vi, set)
++	drawAlignmentPatterns(occupied, vi, set)
++	for i := 0; i < dim; i++ {
++		if !occupied.Get(i, 6) {
++			set(i, 6, i%2 == 0)
++		}
++		if !occupied.Get(6, i) {
++			set(6, i, i%2 == 0)
++		}
++	}
++	set(8, dim-8, true) // dark module
++	drawVersionInfo(vi, set)
++	drawFormatInfo(vi, -1, occupied.Set)
++	return occupied
++}
++
++func maskApplies(x, y, mask int) bool {
+ 	switch mask {
+ 	case 0:
+-		val = val != (((y + x) % 2) == 0)
+-		break
++		return (y+x)%2 == 0
+ 	case 1:
+-		val = val != ((y % 2) == 0)
+-		break
++		return y%2 == 0
+ 	case 2:
+-		val = val != ((x % 3) == 0)
+-		break
++		return x%3 == 0
+ 	case 3:
+-		val = val != (((y + x) % 3) == 0)
+-		break
++		return (y+x)%3 == 0
+ 	case 4:
+-		val = val != (((y/2 + x/3) % 2) == 0)
+-		break
++		return (y/2+x/3)%2 == 0
+ 	case 5:
+-		val = val != (((y*x)%2)+((y*x)%3) == 0)
+-		break
++		return (y*x)%2+(y*x)%3 == 0
+ 	case 6:
+-		val = val != ((((y*x)%2)+((y*x)%3))%2 == 0)
+-		break
++		return ((y*x)%2+(y*x)%3)%2 == 0
+ 	case 7:
+-		val = val != ((((y+x)%2)+((y*x)%3))%2 == 0)
++		return ((y+x)%2+(y*x)%3)%2 == 0
+ 	}
+-	set(x, y, val)
++	return false
+ }
+ 
+-func iterateModules(occupied *qrcode) <-chan image.Point {
+-	result := make(chan image.Point)
+-	allPoints := make(chan image.Point)
+-	go func() {
+-		curX := occupied.dimension - 1
+-		curY := occupied.dimension - 1
+-		isUpward := true
+-
+-		for true {
+-			if isUpward {
+-				allPoints <- image.Pt(curX, curY)
+-				allPoints <- image.Pt(curX-1, curY)
+-				curY--
+-				if curY < 0 {
+-					curY = 0
+-					curX -= 2
+-					if curX == 6 {
+-						curX--
+-					}
+-					if curX < 0 {
+-						break
+-					}
+-					isUpward = false
+-				}
+-			} else {
+-				allPoints <- image.Pt(curX, curY)
+-				allPoints <- image.Pt(curX-1, curY)
+-				curY++
+-				if curY >= occupied.dimension {
+-					curY = occupied.dimension - 1
+-					curX -= 2
+-					if curX == 6 {
+-						curX--
+-					}
+-					isUpward = true
+-					if curX < 0 {
+-						break
+-					}
+-				}
+-			}
++// Data is placed in alternating two-column stripes from the lower right.
++func visitDataModules(occupied *qrcode, visit func(x, y int)) {
++	dim := occupied.dimension
++	upward := true
++	for right := dim - 1; right > 0; right -= 2 {
++		if right == 6 {
++			right-- // The vertical timing pattern occupies column 6.
+ 		}
+-
+-		close(allPoints)
+-	}()
+-	go func() {
+-		for pt := range allPoints {
+-			if !occupied.Get(pt.X, pt.Y) {
+-				result <- pt
++		for row := 0; row < dim; row++ {
++			y := row
++			if upward {
++				y = dim - 1 - row
++			}
++			for x := right; x >= right-1; x-- {
++				if !occupied.Get(x, y) {
++					visit(x, y)
++				}
+ 			}
+ 		}
+-		close(result)
+-	}()
+-	return result
++		upward = !upward
++	}
+ }
+ 
+ func drawFinderPatterns(vi *versionInfo, set func(int, int, bool)) {
+@@ -228,10 +194,8 @@ func drawFinderPatterns(vi *versionInfo, set func(int, int, bool)) {
+ 	drawPattern := func(xoff int, yoff int) {
+ 		for x := -1; x < 8; x++ {
+ 			for y := -1; y < 8; y++ {
+-				val := (x == 0 || x == 6 || y == 0 || y == 6 || (x > 1 && x < 5 && y > 1 && y < 5)) && (x <= 6 && y <= 6 && x >= 0 && y >= 0)
+-
+ 				if x+xoff >= 0 && x+xoff < dim && y+yoff >= 0 && y+yoff < dim {
+-					set(x+xoff, y+yoff, val)
++					set(x+xoff, y+yoff, finderModule(x, y))
+ 				}
+ 			}
+ 		}
+@@ -241,6 +205,11 @@ func drawFinderPatterns(vi *versionInfo, set func(int, int, bool)) {
+ 	drawPattern(dim-7, 0)
+ }
+ 
++func finderModule(x, y int) bool {
++	return x >= 0 && x < 7 && y >= 0 && y < 7 &&
++		(x == 0 || x == 6 || y == 0 || y == 6 || (x >= 2 && x <= 4 && y >= 2 && y <= 4))
++}
++
+ func drawAlignmentPatterns(occupied *qrcode, vi *versionInfo, set func(int, int, bool)) {
+ 	drawPattern := func(xoff int, yoff int) {
+ 		for x := -2; x <= 2; x++ {
+@@ -305,48 +274,25 @@ var formatInfos = map[ErrorCorrectionLevel]map[int][]bool{
+ 	},
+ }
+ 
+-func drawFormatInfo(vi *versionInfo, usedMask int, set func(int, int, bool)) {
+-	var formatInfo []bool
+-
+-	if usedMask == -1 {
+-		formatInfo = []bool{true, true, true, true, true, true, true, true, true, true, true, true, true, true, true} // Set all to true cause -1 --> occupied mask.
+-	} else {
+-		formatInfo = formatInfos[vi.Level][usedMask]
++func formatInfoPositions(dim int) [2][15]image.Point {
++	return [2][15]image.Point{
++		{{0, 8}, {1, 8}, {2, 8}, {3, 8}, {4, 8}, {5, 8}, {7, 8}, {8, 8},
++			{8, 7}, {8, 5}, {8, 4}, {8, 3}, {8, 2}, {8, 1}, {8, 0}},
++		{{8, dim - 1}, {8, dim - 2}, {8, dim - 3}, {8, dim - 4}, {8, dim - 5}, {8, dim - 6}, {8, dim - 7},
++			{dim - 8, 8}, {dim - 7, 8}, {dim - 6, 8}, {dim - 5, 8}, {dim - 4, 8}, {dim - 3, 8}, {dim - 2, 8}, {dim - 1, 8}},
+ 	}
++}
+ 
+-	if len(formatInfo) == 15 {
+-		dim := vi.modulWidth()
+-		set(0, 8, formatInfo[0])
+-		set(1, 8, formatInfo[1])
+-		set(2, 8, formatInfo[2])
+-		set(3, 8, formatInfo[3])
+-		set(4, 8, formatInfo[4])
+-		set(5, 8, formatInfo[5])
+-		set(7, 8, formatInfo[6])
+-		set(8, 8, formatInfo[7])
+-		set(8, 7, formatInfo[8])
+-		set(8, 5, formatInfo[9])
+-		set(8, 4, formatInfo[10])
+-		set(8, 3, formatInfo[11])
+-		set(8, 2, formatInfo[12])
+-		set(8, 1, formatInfo[13])
+-		set(8, 0, formatInfo[14])
+-
+-		set(8, dim-1, formatInfo[0])
+-		set(8, dim-2, formatInfo[1])
+-		set(8, dim-3, formatInfo[2])
+-		set(8, dim-4, formatInfo[3])
+-		set(8, dim-5, formatInfo[4])
+-		set(8, dim-6, formatInfo[5])
+-		set(8, dim-7, formatInfo[6])
+-		set(dim-8, 8, formatInfo[7])
+-		set(dim-7, 8, formatInfo[8])
+-		set(dim-6, 8, formatInfo[9])
+-		set(dim-5, 8, formatInfo[10])
+-		set(dim-4, 8, formatInfo[11])
+-		set(dim-3, 8, formatInfo[12])
+-		set(dim-2, 8, formatInfo[13])
+-		set(dim-1, 8, formatInfo[14])
++func drawFormatInfo(vi *versionInfo, usedMask int, set func(int, int, bool)) {
++	format := formatInfos[vi.Level][usedMask]
++	for _, positions := range formatInfoPositions(vi.modulWidth()) {
++		for i, p := range positions {
++			if usedMask == -1 {
++				set(p.X, p.Y, true)
++			} else if len(format) == len(positions) {
++				set(p.X, p.Y, format[i])
++			}
++		}
+ 	}
+ }
+ 
+diff --git a/qr/errorcorrection.go b/qr/errorcorrection.go
+index 08ebf0c..c98763c 100644
+--- a/qr/errorcorrection.go
++++ b/qr/errorcorrection.go
+@@ -8,11 +8,13 @@ type errorCorrection struct {
+ 	rs *utils.ReedSolomonEncoder
+ }
+ 
+-var ec = newErrorCorrection()
++var (
++	qrField = utils.NewGaloisField(285, 256, 0)
++	ec      = newErrorCorrection()
++)
+ 
+ func newErrorCorrection() *errorCorrection {
+-	fld := utils.NewGaloisField(285, 256, 0)
+-	return &errorCorrection{utils.NewReedSolomonEncoder(fld)}
++	return &errorCorrection{utils.NewReedSolomonEncoder(qrField)}
+ }
+ 
+ func (ec *errorCorrection) calcECC(data []byte, eccCount byte) []byte {

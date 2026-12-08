@@ -1,0 +1,2104 @@
+diff --git a/src/api/chart-api.ts b/src/api/chart-api.ts
+index b9a3224..cbe168d 100644
+--- a/src/api/chart-api.ts
++++ b/src/api/chart-api.ts
+@@ -232,6 +232,10 @@ export class ChartApi<HorzScaleItem> implements IChartApiBase<HorzScaleItem>, Da
+ 		this._sendUpdateToChart(this._dataLayer.setSeriesData(series, data));
+ 	}
+ 
++	public replaceDataRange<TSeriesType extends SeriesType>(series: Series<TSeriesType>, start: HorzScaleItem, end: HorzScaleItem, rows: SeriesDataItemTypeMap<HorzScaleItem>[TSeriesType][]): void {
++		this._sendUpdateToChart(this._dataLayer.replaceSeriesDataRange(series, start, end, rows), true);
++	}
++
+ 	public updateData<TSeriesType extends SeriesType>(series: Series<TSeriesType>, data: SeriesDataItemTypeMap<HorzScaleItem>[TSeriesType], historicalUpdate: boolean): void {
+ 		this._sendUpdateToChart(this._dataLayer.updateSeriesData(series, data, historicalUpdate));
+ 	}
+@@ -408,18 +412,19 @@ export class ChartApi<HorzScaleItem> implements IChartApiBase<HorzScaleItem>, Da
+ 		return res;
+ 	}
+ 
+-	private _sendUpdateToChart(update: DataUpdateResponse): void {
++	private _sendUpdateToChart(update: DataUpdateResponse, rangeEdit: boolean = false): void {
+ 		const model = this._chartWidget.model();
+-
+-		for (const series of update.series.keys()) {
+-			// Updating the time scale can synchronously recalculate the crosshair.
+-			// Invalidate cached pane items before their logical indexes change.
+-			series.invalidatePaneViewData();
+-		}
+-		model.updateTimeScale(update.timeScale.baseIndex, update.timeScale.points, update.timeScale.firstChangedPointIndex);
++		const timeScale = model.timeScale();
++		const { baseIndex, points, firstChangedPointIndex } = update.timeScale;
++		// Time scale changes can synchronously recalculate the crosshair. Install all
++		// new plot rows before publishing the changed time scale.
+ 		update.series.forEach((value: SeriesChanges, series: Series<SeriesType>) => series.setData(value.data, value.info));
+-
+-		model.timeScale().recalculateIndicesWithData();
++		timeScale.recalculateIndicesWithData();
++		if (rangeEdit) {
++			timeScale.updateAndPreserveViewport(baseIndex, points, firstChangedPointIndex);
++		} else {
++			model.updateTimeScale(baseIndex, points, firstChangedPointIndex);
++		}
+ 		model.recalculateAllPanes();
+ 	}
+ 
+diff --git a/src/api/iseries-api.ts b/src/api/iseries-api.ts
+index f9fdc3b..51eeb1a 100644
+--- a/src/api/iseries-api.ts
++++ b/src/api/iseries-api.ts
+@@ -162,6 +162,17 @@ export interface ISeriesApi<
+ 	 */
+ 	setData(data: TData[]): void;
+ 
++	/**
++	 * Replaces the series data in the inclusive interval from `start` to `end`.
++	 * An empty array removes all rows in the interval.
++	 *
++	 * @param start - First time included in the interval
++	 * @param end - Last time included in the interval
++	 * @param rows - Replacement data in strictly ascending time order, in the same format as {@link setData}
++	 * @throws If the bounds are reversed, a row falls outside the interval, or the rows are out of order.
++	 */
++	replaceDataRange(start: HorzScaleItem, end: HorzScaleItem, rows: TData[]): void;
++
+ 	/**
+ 	 * Adds new data item to the existing set (or updates the latest item if times of the passed/latest items are equal).
+ 	 *
+@@ -207,7 +218,7 @@ export interface ISeriesApi<
+ 	 *
+ 	 * @param logicalIndex - Logical index
+ 	 * @param mismatchDirection - Search direction if no data found at provided logical index.
+-	 * @returns Original data item provided via setData or update methods.
++	 * @returns Original data item provided via `setData`, `replaceDataRange`, or `update`.
+ 	 * @example
+ 	 * ```js
+ 	 * const originalData = series.dataByIndex(10, LightweightCharts.MismatchDirection.NearestLeft);
+@@ -218,7 +229,7 @@ export interface ISeriesApi<
+ 	/**
+ 	 * Returns all the bar data for the series.
+ 	 *
+-	 * @returns Original data items provided via setData or update methods.
++	 * @returns Original data items provided via `setData`, `replaceDataRange`, or `update`.
+ 	 * @example
+ 	 * ```js
+ 	 * const originalData = series.data();
+@@ -227,7 +238,7 @@ export interface ISeriesApi<
+ 	data(): readonly TData[];
+ 
+ 	/**
+-	 * Subscribe to the data changed event. This event is fired whenever the `update` or `setData` method is evoked
++	 * Subscribe to the data changed event. The event fires after `setData`, `replaceDataRange`, `update`, or a `pop` that removes data.
+ 	 * on the series.
+ 	 *
+ 	 * @param handler - Handler to be called on a data changed event.
+diff --git a/src/api/series-api.ts b/src/api/series-api.ts
+index da138dc..b564504 100644
+--- a/src/api/series-api.ts
++++ b/src/api/series-api.ts
+@@ -155,6 +155,12 @@ export class SeriesApi<
+ 		this._onDataChanged('full');
+ 	}
+ 
++	public replaceDataRange(start: HorzScaleItem, end: HorzScaleItem, rows: TData[]): void {
++		checkSeriesValuesType(this._series.seriesType(), rows);
++		this._dataUpdatesConsumer.replaceDataRange(this._series, start, end, rows);
++		this._onDataChanged('full');
++	}
++
+ 	public update(bar: TData, historicalUpdate: boolean = false): void {
+ 		checkSeriesValuesType(this._series.seriesType(), [bar]);
+ 
+diff --git a/src/model/data-conflater.ts b/src/model/data-conflater.ts
+index e50c86d..05f95ae 100644
+--- a/src/model/data-conflater.ts
++++ b/src/model/data-conflater.ts
+@@ -1,55 +1,52 @@
+ import { CONFLATION_LEVELS, DPR_CONFLATION_THRESHOLD, MAX_CONFLATION_LEVEL } from './conflation/constants';
+-import { TimePoint } from './horz-scale-behavior-time/types';
+ import { CustomConflationContext, CustomConflationReducer, CustomData } from './icustom-series';
+-import { PlotRowValueIndex } from './plot-data';
+-import { SeriesPlotRow } from './series-data';
++import { PlotRow, PlotRowValue } from './plot-data';
++import { CustomPlotRow, SeriesPlotRow } from './series-data';
+ import { SeriesType } from './series-options';
+ import { TimePointIndex } from './time-data';
+ 
+-/**
+- * Represents a conflated chunk of data points with remainder handling.
+- */
+-export interface ConflatedChunk {
+-	startIndex: TimePointIndex;
+-	endIndex: TimePointIndex;
+-	startTime: TimePoint;
+-	endTime: TimePoint;
+-	open: number;
+-	high: number;
+-	low: number;
+-	close: number;
+-	data?: unknown;
+-	originalDataCount: number;
+-	// For custom series: the actual conflated data result from custom reducer
+-	conflatedData?: unknown;
+-	// Whether this chunk is a remainder (couldn't be merged at this level)
+-	isRemainder?: boolean;
++type PriceValueBuilder<HorzScaleItem> = (item: CustomData<HorzScaleItem>) => number[];
++
++interface ConflationOptions<HorzScaleItem> {
++	customReducer?: CustomConflationReducer<HorzScaleItem>;
++	priceValueBuilder?: PriceValueBuilder<HorzScaleItem>;
++	isCustomSeries: boolean;
+ }
+ 
+-/**
+- * Cache entry for conflation results with recursive building support.
+- */
+-interface ConflationCacheEntry<T extends SeriesType> {
+-	version: number;
+-	levelResults: Map<number, readonly SeriesPlotRow<T>[]>;
++interface CachedMerge<T extends SeriesType> {
++	right: object;
++	leftIndex: TimePointIndex;
++	rightIndex: TimePointIndex;
++	result: SeriesPlotRow<T>;
+ }
+ 
+ export class DataConflater<T extends SeriesType, HorzScaleItem = unknown> {
+-	private _dataCache: WeakMap<readonly SeriesPlotRow<T>[], ConflationCacheEntry<T>> = new WeakMap();
++	private _data: readonly SeriesPlotRow<T>[] | undefined;
++	private _lastRow: SeriesPlotRow<T> | undefined;
++	private readonly _levels: Map<number, SeriesPlotRow<T>[]> = new Map();
++	private _merges: WeakMap<object, CachedMerge<T>> = new WeakMap();
+ 
+ 	public calculateConflationLevelWithSmoothing(barSpacing: number, devicePixelRatio: number, smoothingFactor: number): number {
+-		const conflationThreshold = (DPR_CONFLATION_THRESHOLD / devicePixelRatio) * smoothingFactor;
+-
+-		if (barSpacing >= conflationThreshold) {
++		const threshold = (DPR_CONFLATION_THRESHOLD / devicePixelRatio) * smoothingFactor;
++		if (barSpacing >= threshold) {
+ 			return 1;
+ 		}
++		return Math.min(2 ** Math.floor(Math.log2(threshold / barSpacing)), MAX_CONFLATION_LEVEL);
++	}
+ 
+-		// calculate conflation level as power of 2
+-		const ratio = conflationThreshold / barSpacing;
+-		const conflationLevel = Math.pow(2, Math.floor(Math.log2(ratio)));
++	public invalidateLevels(): void {
++		this._data = undefined;
++		this._lastRow = undefined;
++		this._levels.clear();
++	}
+ 
+-		// ensure we don't exceed maximum conflation level
+-		return Math.min(conflationLevel, MAX_CONFLATION_LEVEL);
++	public clearCache(): void {
++		this.invalidateLevels();
++		this._merges = new WeakMap();
++	}
++
++	public hasLevel(factor: number): boolean {
++		return this._levels.has(factor);
+ 	}
+ 
+ 	public conflateByFactor(
+@@ -57,474 +54,162 @@ export class DataConflater<T extends SeriesType, HorzScaleItem = unknown> {
+ 		barsToMerge: number,
+ 		customReducer?: CustomConflationReducer<HorzScaleItem>,
+ 		isCustomSeries: boolean = false,
+-		priceValueBuilder?: (item: unknown) => number[]
++		priceValueBuilder?: PriceValueBuilder<HorzScaleItem>
+ 	): readonly SeriesPlotRow<T>[] {
+ 		if (data.length === 0 || barsToMerge <= 1) {
+ 			return data;
+ 		}
+ 
+-		const conflationLevel = this._normalizeConflationLevel(barsToMerge);
+-		if (conflationLevel <= 1) {
+-			return data;
++		const factor = this._normalizeLevel(barsToMerge);
++		this._setSource(data);
++		const cached = this._levels.get(factor);
++		if (cached !== undefined) {
++			return cached;
+ 		}
+ 
+-		const entry = this._getValidatedCacheEntry(data);
+-
+-		let cachedRows = entry.levelResults.get(conflationLevel);
+-		if (cachedRows !== undefined) {
+-			return cachedRows;
++		const options = { customReducer, isCustomSeries, priceValueBuilder };
++		let rows = data;
++		for (let level = 2; level <= factor; level *= 2) {
++			const previous = rows;
++			let groups = this._levels.get(level);
++			if (groups === undefined) {
++				const count = Math.max(1, Math.floor(previous.length / 2));
++				groups = [];
++				for (let group = 0; group < count; group++) {
++					groups.push(this._groupAt(previous, group, options));
++				}
++				this._levels.set(level, groups);
++			}
++			rows = groups;
+ 		}
+-
+-		cachedRows = this._buildRecursively(
+-			data,
+-			conflationLevel,
+-			customReducer,
+-			isCustomSeries,
+-			priceValueBuilder,
+-			entry.levelResults
+-		);
+-
+-		entry.levelResults.set(conflationLevel, cachedRows);
+-		return cachedRows;
++		return rows;
+ 	}
+ 
+-	/**
+-	 * Efficiently update the last conflated chunk when new data arrives.
+-	 * This avoids rebuilding all chunks when just the last data point changes.
+-	 */
+ 	public updateLastConflatedChunk(
+-		originalData: readonly SeriesPlotRow<T>[],
++		data: readonly SeriesPlotRow<T>[],
+ 		newLastRow: SeriesPlotRow<T>,
+-		conflationLevel: number,
++		barsToMerge: number,
+ 		customReducer?: CustomConflationReducer<HorzScaleItem>,
+ 		isCustomSeries: boolean = false,
+-		priceValueBuilder?: (item: unknown) => number[]
++		priceValueBuilder?: PriceValueBuilder<HorzScaleItem>
+ 	): readonly SeriesPlotRow<T>[] {
+-		if (conflationLevel < 1 || originalData.length === 0) {
+-			return originalData;
++		if (data.length === 0 || barsToMerge <= 1) {
++			return data;
+ 		}
+ 
+-		const entry = this._getValidatedCacheEntry(originalData);
+-
+-		const cachedRows = entry.levelResults.get(conflationLevel);
+-		if (!cachedRows) {
+-			return this.conflateByFactor(originalData, conflationLevel, customReducer, isCustomSeries, priceValueBuilder);
++		const factor = this._normalizeLevel(barsToMerge);
++		this._setSource(data);
++		const cached = this._levels.get(factor);
++		if (cached === undefined) {
++			return this.conflateByFactor(data.slice(0, -1).concat(newLastRow), factor, customReducer, isCustomSeries, priceValueBuilder);
+ 		}
+ 
+-		const updatedRows = this._updateLastChunkInCache(
+-			originalData,
+-			newLastRow,
+-			conflationLevel,
+-			cachedRows,
+-			isCustomSeries,
+-			customReducer,
+-			priceValueBuilder
+-		);
+-
+-		entry.levelResults.set(conflationLevel, updatedRows);
+-		return updatedRows;
+-	}
+-
+-	private _normalizeConflationLevel(barsToMerge: number): number {
+-		if (barsToMerge <= 2) {
+-			return 2;
+-		}
+-		for (const level of CONFLATION_LEVELS) {
+-			if (barsToMerge <= level) {
+-				return level;
+-			}
++		const options = { customReducer, isCustomSeries, priceValueBuilder };
++		let inputs = data;
++		let last = newLastRow;
++		// Levels are inserted from smallest to largest. Pass the repaired tail
++		// of each level to the next using the same grouping as a full build.
++		for (const groups of this._levels.values()) {
++			const group = groups.length - 1;
++			last = this._groupAt(inputs, group, options, last);
++			groups[group] = last;
++			inputs = groups;
+ 		}
+-		return MAX_CONFLATION_LEVEL;
++		this._lastRow = newLastRow;
++		return cached;
+ 	}
+ 
+-	private _getDataVersion(data: readonly SeriesPlotRow<T>[]): number {
+-		if (data.length === 0) {
+-			return 0;
+-		}
+-		// Simple hash based on data length and first/last items
+-		const first = data[0];
++	private _setSource(data: readonly SeriesPlotRow<T>[]): void {
+ 		const last = data[data.length - 1];
+-		return data.length * 31 + first.index * 17 + last.index * 13;
+-	}
+-
+-	/**
+-	 * Build conflation recursively, reusing previous level results.
+-	 */
+-	private _buildRecursively(
+-		data: readonly SeriesPlotRow<T>[],
+-		targetLevel: number,
+-		customReducer?: CustomConflationReducer<HorzScaleItem>,
+-		isCustomSeries: boolean = false,
+-		priceValueBuilder?: (item: unknown) => number[],
+-		levelResults: Map<number, readonly SeriesPlotRow<T>[]> = new Map()
+-	): readonly SeriesPlotRow<T>[] {
+-		if (targetLevel === 2) {
+-			return this._buildLevelFromOriginal(data, 2, customReducer, isCustomSeries, priceValueBuilder);
+-		}
+-
+-		const prevLevel = targetLevel / 2;
+-		let prevData = levelResults.get(prevLevel);
+-
+-		if (!prevData) {
+-			prevData = this._buildRecursively(
+-				data,
+-				prevLevel,
+-				customReducer,
+-				isCustomSeries,
+-				priceValueBuilder,
+-				levelResults
+-			);
+-			levelResults.set(prevLevel, prevData);
++		if (this._data !== data || this._lastRow !== last) {
++			this._data = data;
++			this._lastRow = last;
++			this._levels.clear();
+ 		}
+-
+-		return this._buildLevelFromPrevious(prevData, customReducer, isCustomSeries, priceValueBuilder);
+ 	}
+ 
+-	/**
+-	 * Build a conflation level directly from original data (used for level 2).
+-	 */
+-	private _buildLevelFromOriginal(
+-		data: readonly SeriesPlotRow<T>[],
+-		level: number,
+-		customReducer?: CustomConflationReducer<HorzScaleItem>,
+-		isCustomSeries: boolean = false,
+-		priceValueBuilder?: (item: unknown) => number[]
+-	): readonly SeriesPlotRow<T>[] {
+-		const chunks = this._buildChunksFromData(data, level, customReducer, isCustomSeries, priceValueBuilder);
+-		return this._chunksToSeriesPlotRows(chunks, isCustomSeries);
++	private _normalizeLevel(factor: number): number {
++		return CONFLATION_LEVELS.find((level: number) => level >= factor) ?? MAX_CONFLATION_LEVEL;
+ 	}
+ 
+-	/**
+-	 * Build a conflation level from the previous level's result.
+-	 */
+-	private _buildLevelFromPrevious(
+-		prevData: readonly SeriesPlotRow<T>[],
+-		customReducer?: CustomConflationReducer<HorzScaleItem>,
+-		isCustomSeries: boolean = false,
+-		priceValueBuilder?: (item: unknown) => number[]
+-	): readonly SeriesPlotRow<T>[] {
+-		// Always merge 2 chunks from the previous level
+-		const chunks = this._buildChunksFromData(prevData, 2, customReducer, isCustomSeries, priceValueBuilder);
+-		return this._chunksToSeriesPlotRows(chunks, isCustomSeries);
+-	}
+-
+-	private _buildChunksFromData(
++	private _groupAt(
+ 		data: readonly SeriesPlotRow<T>[],
+-		mergeFactor: number,
+-		customReducer?: CustomConflationReducer<HorzScaleItem>,
+-		isCustomSeries: boolean = false,
+-		priceValueBuilder?: (item: unknown) => number[]
+-	): ConflatedChunk[] {
+-		const chunks: ConflatedChunk[] = [];
+-		for (let i = 0; i < data.length; i += mergeFactor) {
+-			const remaining = data.length - i;
+-			if (remaining >= mergeFactor) {
+-				const merged = this._mergeTwoRows(
+-					data[i],
+-					data[i + 1],
+-					customReducer,
+-					isCustomSeries,
+-					priceValueBuilder
+-				);
+-				merged.isRemainder = false;
+-				chunks.push(merged);
+-			} else {
+-				// remainder of 1 -> fold into previous chunk if possible
+-				if (chunks.length === 0) {
+-					chunks.push(this._plotRowToChunk(data[i], true));
+-				} else {
+-					const prev = chunks[chunks.length - 1];
+-					chunks[chunks.length - 1] = this._mergeChunkAndRow(
+-						prev,
+-						data[i],
+-						customReducer,
+-						isCustomSeries,
+-						priceValueBuilder
+-					);
+-				}
+-			}
++		group: number,
++		options: ConflationOptions<HorzScaleItem>,
++		last: SeriesPlotRow<T> = data[data.length - 1]
++	): SeriesPlotRow<T> {
++		const start = group * 2;
++		const end = data.length - 1;
++		if (start === end) {
++			return this._singleRow(last, options.isCustomSeries);
+ 		}
+-		return chunks;
+-	}
+ 
+-	private _sumCount(a: number | undefined, b: number | undefined): number {
+-		return (a ?? 1) + (b ?? 1);
+-	}
+-
+-	private _mergeTwoRows(
+-		a: SeriesPlotRow<T>,
+-		b: SeriesPlotRow<T>,
+-		customReducer?: CustomConflationReducer<HorzScaleItem>,
+-		isCustomSeries: boolean = false,
+-		priceValueBuilder?: (item: unknown) => number[]
+-	): ConflatedChunk {
+-		if (!isCustomSeries || !customReducer || !priceValueBuilder) {
+-			const high = a.value[PlotRowValueIndex.High] > b.value[PlotRowValueIndex.High] ? a.value[PlotRowValueIndex.High] : b.value[PlotRowValueIndex.High];
+-			const low = a.value[PlotRowValueIndex.Low] < b.value[PlotRowValueIndex.Low] ? a.value[PlotRowValueIndex.Low] : b.value[PlotRowValueIndex.Low];
+-			return {
+-				startIndex: a.index,
+-				endIndex: b.index,
+-				startTime: a.time as unknown as TimePoint,
+-				endTime: b.time as unknown as TimePoint,
+-				open: a.value[PlotRowValueIndex.Open],
+-				high,
+-				low,
+-				close: b.value[PlotRowValueIndex.Close],
+-				originalDataCount: this._sumCount(a.originalDataCount, b.originalDataCount),
+-				conflatedData: undefined as unknown,
+-				isRemainder: false,
+-			};
+-		}
+-		const c1 = this._convertToContext(a, priceValueBuilder);
+-		const c2 = this._convertToContext(b, priceValueBuilder);
+-		const aggregated = customReducer(c1, c2);
+-		const prices = priceValueBuilder(aggregated);
+-		const p = prices.length ? prices[prices.length - 1] : 0;
+-		return {
+-			startIndex: a.index,
+-			endIndex: b.index,
+-			startTime: a.time as unknown as TimePoint,
+-			endTime: b.time as unknown as TimePoint,
+-			open: a.value[PlotRowValueIndex.Open],
+-			high: Math.max(a.value[PlotRowValueIndex.High], p),
+-			low: Math.min(a.value[PlotRowValueIndex.Low], p),
+-			close: p,
+-			originalDataCount: this._sumCount(a.originalDataCount, b.originalDataCount),
+-			conflatedData: aggregated,
+-			isRemainder: false,
+-		};
++		const pair = this._mergeRows(data[start], start + 1 === end ? last : data[start + 1], options);
++		// Fold an odd trailing item into the final pair at each level.
++		return start + 2 === end ? this._mergeRows(pair, last, options) : pair;
+ 	}
+ 
+-	private _mergeChunkAndRow(
+-		chunk: ConflatedChunk,
+-		row: SeriesPlotRow<T>,
+-		customReducer?: CustomConflationReducer<HorzScaleItem>,
+-		isCustomSeries: boolean = false,
+-		priceValueBuilder?: (item: unknown) => number[]
+-	): ConflatedChunk {
+-		if (!isCustomSeries || !customReducer || !priceValueBuilder) {
+-			return {
+-				startIndex: chunk.startIndex,
+-				endIndex: row.index,
+-				startTime: chunk.startTime,
+-				endTime: row.time as unknown as TimePoint,
+-				open: chunk.open,
+-				high: chunk.high > row.value[PlotRowValueIndex.High] ? chunk.high : row.value[PlotRowValueIndex.High],
+-				low: chunk.low < row.value[PlotRowValueIndex.Low] ? chunk.low : row.value[PlotRowValueIndex.Low],
+-				close: row.value[PlotRowValueIndex.Close],
+-				originalDataCount: chunk.originalDataCount + (row.originalDataCount ?? 1),
+-				conflatedData: chunk.conflatedData,
+-				isRemainder: false,
+-			};
++	private _mergeRows(left: SeriesPlotRow<T>, right: SeriesPlotRow<T>, options: ConflationOptions<HorzScaleItem>): SeriesPlotRow<T> {
++		const leftKey = left.conflationKey ?? left;
++		const rightKey = right.conflationKey ?? right;
++		const cached = this._merges.get(leftKey);
++		// The keys capture the ordered inputs at the level below. The data
++		// layer can change raw rows' indices in place, so snapshot both.
++		if (cached?.right === rightKey && cached.leftIndex === left.index && cached.rightIndex === right.index) {
++			return cached.result;
+ 		}
+-		const prevAgg = chunk.conflatedData as CustomData<HorzScaleItem> | undefined;
+-		const ctx = this._convertToContext(row, priceValueBuilder);
+-
+-		// if prevAgg is missing (e.g single-item remainder chunk)
+-		// treat the row as the first aggregate seed to avoid calling builder on undefined.
+-		const prevCtx: CustomConflationContext<HorzScaleItem, CustomData<HorzScaleItem>> | null = prevAgg
+-			? {
+-				data: prevAgg,
+-				index: chunk.startIndex,
+-				originalTime: chunk.startTime as unknown as HorzScaleItem,
+-				time: chunk.startTime,
+-				priceValues: priceValueBuilder(prevAgg),
+-			}
+-			: null;
+-
+-		const aggregated = prevCtx ? customReducer(prevCtx, ctx) : (ctx.data);
+-		const prices = prevCtx ? priceValueBuilder(aggregated) : ctx.priceValues;
+-		const p = prices.length ? prices[prices.length - 1] : 0;
+-		return {
+-			startIndex: chunk.startIndex,
+-			endIndex: row.index,
+-			startTime: chunk.startTime,
+-			endTime: row.time as unknown as TimePoint,
+-			open: chunk.open,
+-			high: Math.max(chunk.high, p),
+-			low: Math.min(chunk.low, p),
+-			close: p,
+-			originalDataCount: chunk.originalDataCount + (row.originalDataCount ?? 1),
+-			conflatedData: aggregated,
+-			isRemainder: false,
+-		};
++		const result = this._reduce(left, right, options);
++		this._merges.set(leftKey, { right: rightKey, leftIndex: left.index, rightIndex: right.index, result });
++		return result;
+ 	}
+ 
+-	// fold [start, end) with override at overrideIndex
+-	// eslint-disable-next-line max-params
+-	private _mergeRangeWithOverride(
+-		data: readonly SeriesPlotRow<T>[],
+-		start: number,
+-		end: number,
+-		overrideIndex: number,
+-		overrideRow: SeriesPlotRow<T>,
+-		customReducer?: CustomConflationReducer<HorzScaleItem>,
+-		isCustomSeries: boolean = false,
+-		priceValueBuilder?: (item: unknown) => number[]
+-	): ConflatedChunk {
+-		const first = (start === overrideIndex) ? overrideRow : data[start];
+-		if (end - start === 1) {
+-			return this._plotRowToChunk(first, true);
+-		}
+-
+-		const second = (start + 1 === overrideIndex) ? overrideRow : data[start + 1];
+-		let chunk = this._mergeTwoRows(first, second, customReducer, isCustomSeries, priceValueBuilder);
+-
+-		for (let i = start + 2; i < end; i++) {
+-			const row = (i === overrideIndex) ? overrideRow : data[i];
+-			chunk = this._mergeChunkAndRow(chunk, row, customReducer, isCustomSeries, priceValueBuilder);
++	private _reduce(left: SeriesPlotRow<T>, right: SeriesPlotRow<T>, options: ConflationOptions<HorzScaleItem>): SeriesPlotRow<T> {
++		const [open, high, low] = left.value;
++		const count = (left.originalDataCount ?? 1) + (right.originalDataCount ?? 1);
++		const { isCustomSeries, customReducer, priceValueBuilder } = options;
++		if (isCustomSeries && customReducer !== undefined && priceValueBuilder !== undefined) {
++			const data = customReducer(this._context(left, priceValueBuilder), this._context(right, priceValueBuilder));
++			const prices = priceValueBuilder(data);
++			const close = prices.length ? prices[prices.length - 1] : 0;
++			return this._conflatedRow(left, [close, Math.max(high, close), Math.min(low, close), close], count, data, prices.slice());
+ 		}
+ 
+-		return chunk;
++		const [, rightHigh, rightLow, close] = right.value;
++		const value: PlotRowValue = [isCustomSeries ? close : open, high > rightHigh ? high : rightHigh, low < rightLow ? low : rightLow, close];
++		return this._conflatedRow(left, value, count, isCustomSeries ? { time: left.time } : undefined);
+ 	}
+ 
+-	private _convertToContext(
+-		item: SeriesPlotRow<T> & { data?: unknown },
+-		priceValueBuilder: (item: unknown) => number[]
+-	): CustomConflationContext<HorzScaleItem, CustomData<HorzScaleItem>> {
+-		const itemData = item.data ?? {};
++	private _context(item: SeriesPlotRow<T>, priceValueBuilder: PriceValueBuilder<HorzScaleItem>): CustomConflationContext<HorzScaleItem> {
++		const { data, priceValues } = item as CustomPlotRow;
+ 		return {
+-			data: item.data as CustomData<HorzScaleItem>,
++			data: data as unknown as CustomData<HorzScaleItem>,
+ 			index: item.index,
+ 			originalTime: item.originalTime as HorzScaleItem,
+ 			time: item.time,
+-			priceValues: priceValueBuilder(itemData),
+-		} satisfies CustomConflationContext<HorzScaleItem, CustomData<HorzScaleItem>>;
+-	}
+-
+-	private _chunkToSeriesPlotRow(chunk: ConflatedChunk, isCustomSeries: boolean = false): SeriesPlotRow<T> {
+-		const isCustom = isCustomSeries === true;
+-		const hasCustomData = !!chunk.conflatedData;
+-
+-		const base = {
+-			index: chunk.startIndex,
+-			time: chunk.startTime as unknown as HorzScaleItem,
+-			originalTime: chunk.startTime as unknown as HorzScaleItem,
+-			value: [
+-				isCustom ? chunk.close : chunk.open,
+-				chunk.high,
+-				chunk.low,
+-				chunk.close,
+-			],
+-			originalDataCount: chunk.originalDataCount,
++			priceValues: priceValues?.slice() ?? priceValueBuilder((data ?? {}) as unknown as CustomData<HorzScaleItem>),
+ 		};
+-
+-		const data =
+-			isCustom
+-				? (hasCustomData ? chunk.conflatedData : { time: chunk.startTime })
+-				: undefined;
+-
+-		return {
+-			...base,
+-			data,
+-		} as unknown as SeriesPlotRow<T>;
+ 	}
+ 
+-	private _chunksToSeriesPlotRows(
+-		chunks: ConflatedChunk[],
+-		isCustomSeries: boolean = false
+-	): readonly SeriesPlotRow<T>[] {
+-		return chunks.map((chunk: ConflatedChunk) => this._chunkToSeriesPlotRow(chunk, isCustomSeries));
+-	}
+-
+-	/**
+-	 * Update only the last chunk in cached conflated data efficiently.
+-	 */
+-	// eslint-disable-next-line max-params
+-	private _updateLastChunkInCache(
+-		originalData: readonly SeriesPlotRow<T>[],
+-		newLastRow: SeriesPlotRow<T>,
+-		conflationLevel: number,
+-		cachedRows: readonly SeriesPlotRow<T>[],
+-		isCustomSeries: boolean = false,
+-		customReducer?: CustomConflationReducer<HorzScaleItem>,
+-		priceValueBuilder?: (item: unknown) => number[]
+-	): readonly SeriesPlotRow<T>[] {
+-		if (cachedRows.length === 0) {
+-			return cachedRows;
+-		}
+-
+-		const lastOriginalIndex = originalData.length - 1;
+-		const chunkStartIndex = Math.floor(lastOriginalIndex / conflationLevel) * conflationLevel;
+-		const chunkEndIndex = Math.min(chunkStartIndex + conflationLevel, originalData.length);
+-
+-		if (chunkEndIndex - chunkStartIndex < conflationLevel && originalData.length > conflationLevel) {
+-			// we must allocate a new array here to do a full rebuild.
+-			const newOriginalData = originalData.slice();
+-			newOriginalData[newOriginalData.length - 1] = newLastRow;
+-			return this.conflateByFactor(newOriginalData, conflationLevel, customReducer, isCustomSeries, priceValueBuilder);
+-		}
+-
+-		const lastChunkIndex = Math.floor((lastOriginalIndex - 1) / conflationLevel);
+-		const newChunkIndex = Math.floor(lastOriginalIndex / conflationLevel);
+-
+-		if (lastChunkIndex === newChunkIndex || cachedRows.length === 1) {
+-			// Data length is within the same chunk OR it's the only chunk
+-			const actualEndIndex = Math.min(chunkStartIndex + conflationLevel, originalData.length);
+-			const count = actualEndIndex - chunkStartIndex;
+-			if (count <= 0) {
+-				// This can happen if originalData.length was 0, though we guard at the top.
+-				return cachedRows;
+-			}
+-
+-			const mergedChunk = count === 1
+-				? this._plotRowToChunk((chunkStartIndex === lastOriginalIndex) ? newLastRow : originalData[chunkStartIndex], /* isRemainder*/ true)
+-				: this._mergeRangeWithOverride(
+-					originalData, chunkStartIndex, actualEndIndex,
+-					lastOriginalIndex, newLastRow,
+-					customReducer, isCustomSeries, priceValueBuilder
+-				);
+-
+-			// in-place update of the cached result: avoid allocating a new array
+-			(cachedRows as SeriesPlotRow<T>[])[cachedRows.length - 1] = this._chunkToSeriesPlotRow(mergedChunk, isCustomSeries);
+-			return cachedRows;
+-		} else {
+-			// update affects chunk structure
+-			// we must allocate a new array here to do a full rebuild.
+-			const newOriginalData = originalData.slice();
+-			newOriginalData[newOriginalData.length - 1] = newLastRow;
+-			return this.conflateByFactor(newOriginalData, conflationLevel, customReducer, isCustomSeries, priceValueBuilder);
++	private _singleRow(item: SeriesPlotRow<T>, isCustomSeries: boolean): SeriesPlotRow<T> {
++		const count = item.originalDataCount ?? 1;
++		if (!isCustomSeries) {
++			return this._conflatedRow(item, item.value, count);
+ 		}
++		const [, high, low, close] = item.value;
++		const { data, priceValues } = item as CustomPlotRow;
++		return this._conflatedRow(item, [close, high, low, close], count, data ?? { time: item.time }, priceValues);
+ 	}
+ 
+-	private _plotRowToChunk(item: SeriesPlotRow<T>, isRemainder: boolean = false): ConflatedChunk {
+-		const chunk: ConflatedChunk = {
+-			startIndex: item.index,
+-			endIndex: item.index,
+-			startTime: item.time as unknown as TimePoint,
+-			endTime: item.time as unknown as TimePoint,
+-			open: item.value[PlotRowValueIndex.Open],
+-			high: item.value[PlotRowValueIndex.High],
+-			low: item.value[PlotRowValueIndex.Low],
+-			close: item.value[PlotRowValueIndex.Close],
+-			originalDataCount: item.originalDataCount ?? 1,
+-			conflatedData: (item as SeriesPlotRow<'Custom'>).data,
+-			isRemainder: isRemainder,
++	private _conflatedRow(item: SeriesPlotRow<T>, value: PlotRowValue, count: number, data?: unknown, priceValues?: number[]): SeriesPlotRow<T> {
++		const row: PlotRow & { data: unknown; priceValues?: number[] } = {
++			index: item.index,
++			time: item.time,
++			originalTime: item.time,
++			value,
++			originalDataCount: count,
++			data,
++			priceValues,
+ 		};
+-
+-		return chunk;
+-	}
+-
+-	private _getValidatedCacheEntry(data: readonly SeriesPlotRow<T>[]): ConflationCacheEntry<T> {
+-		const entry = this._ensureCacheEntry(data);
+-		const dataVersion = this._getDataVersion(data);
+-
+-		if (entry.version !== dataVersion) {
+-			entry.levelResults.clear();
+-			entry.version = dataVersion;
+-		}
+-		return entry;
+-	}
+-
+-	private _ensureCacheEntry(data: readonly SeriesPlotRow<T>[]): ConflationCacheEntry<T> {
+-		let entry = this._dataCache.get(data);
+-		if (entry === undefined) {
+-			entry = {
+-				version: this._getDataVersion(data),
+-				levelResults: new Map(),
+-			};
+-			this._dataCache.set(data, entry);
+-		}
+-		return entry;
++		return row as SeriesPlotRow<T>;
+ 	}
+ }
+diff --git a/src/model/data-consumer.ts b/src/model/data-consumer.ts
+index 77f6295..8ec12ab 100644
+--- a/src/model/data-consumer.ts
++++ b/src/model/data-consumer.ts
+@@ -238,6 +238,7 @@ export interface SeriesDataItemTypeMap<HorzScaleItem = Time> {
+ 
+ export interface DataUpdatesConsumer<TSeriesType extends SeriesType, HorzScaleItem = Time> {
+ 	applyNewData(series: Series<TSeriesType>, data: SeriesDataItemTypeMap<HorzScaleItem>[TSeriesType][]): void;
++	replaceDataRange(series: Series<TSeriesType>, start: HorzScaleItem, end: HorzScaleItem, rows: SeriesDataItemTypeMap<HorzScaleItem>[TSeriesType][]): void;
+ 	updateData(series: Series<TSeriesType>, data: SeriesDataItemTypeMap<HorzScaleItem>[TSeriesType], historicalUpdate: boolean): void;
+ 	popData(series: Series<TSeriesType>, count: number): SeriesPlotRow<TSeriesType>[];
+ }
+diff --git a/src/model/data-layer.ts b/src/model/data-layer.ts
+index a67cc4a..b235a57 100644
+--- a/src/model/data-layer.ts
++++ b/src/model/data-layer.ts
+@@ -1,6 +1,6 @@
+ /// <reference types="_build-time-constants" />
+ 
+-import { lowerBound } from '../helpers/algorithms';
++import { lowerBound, upperBound } from '../helpers/algorithms';
+ import { ensureDefined } from '../helpers/assertions';
+ import { Mutable } from '../helpers/mutable';
+ 
+@@ -8,9 +8,10 @@ import { SeriesDataItemTypeMap } from './data-consumer';
+ import { getSeriesPlotRowCreator, isSeriesPlotRow, WhitespacePlotRow } from './get-series-plot-row-creator';
+ import { IHorzScaleBehavior, InternalHorzScaleItem, InternalHorzScaleItemKey } from './ihorz-scale-behavior';
+ import { Series, SeriesUpdateInfo } from './series';
+-import { SeriesPlotRow } from './series-data';
++import { CustomPlotRow, SeriesPlotRow } from './series-data';
+ import { SeriesType } from './series-options';
+ import {
++	IRange,
+ 	TickMarkWeightValue,
+ 	TimePointIndex,
+ 	TimeScalePoint,
+@@ -58,21 +59,60 @@ export interface DataUpdateResponse {
+ 	timeScale: TimeScaleChanges;
+ }
+ 
++type SeriesRow = Mutable<SeriesPlotRow<SeriesType> | WhitespacePlotRow>;
++
++function isPlainRecord(value: unknown): value is Record<PropertyKey, unknown> {
++	return value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
++}
++
++function equalFields(a: unknown, b: unknown, equal: (left: unknown, right: unknown) => boolean = Object.is): boolean {
++	if (Object.is(a, b)) {
++		return true;
++	}
++	if (!isPlainRecord(a) || !isPlainRecord(b)) {
++		return false;
++	}
++	const keys = Reflect.ownKeys(a);
++	const otherKeys = Reflect.ownKeys(b);
++	return keys.length === otherKeys.length && keys.every((key: PropertyKey, i: number) => key === otherKeys[i] && equal(a[key], b[key]));
++}
++
++function equalPrices(a: readonly number[] | undefined, b: readonly number[] | undefined): boolean {
++	return a === b || (a !== undefined && b !== undefined && a.length === b.length && a.every((value: number, i: number) => Object.is(value, b[i])));
++}
++
++function equalConflationInputs(a: SeriesPlotRow, b: SeriesPlotRow): boolean {
++	const left: Partial<CustomPlotRow> = a;
++	const right: Partial<CustomPlotRow> = b;
++	// The internal time can contain a business day nested inside its timestamp wrapper.
++	// Custom payload fields are compared using their values or reference identities.
++	return equalFields(a.time, b.time, equalFields) && equalFields(a.originalTime, b.originalTime) &&
++		equalPrices(a.value, b.value) && equalPrices(left.priceValues, right.priceValues) && equalFields(left.data, right.data);
++}
++
+ interface TimePointData {
+ 	index: TimePointIndex;
+-	timePoint: InternalHorzScaleItem;
+ 
+ 	// actually the type of the value should be related to the series' type (generic type)
+ 	// here, in data layer all data for us is "mutable" by default, but to the chart we provide "readonly" data, to avoid modifying it
+-	mapping: Map<Series<SeriesType>, Mutable<SeriesPlotRow<SeriesType> | WhitespacePlotRow>>;
++	mapping: Map<Series<SeriesType>, SeriesRow>;
+ }
+ 
+ export interface InternalTimeScalePoint extends Mutable<TimeScalePoint> {
+ 	pointData: TimePointData;
+ }
+ 
+-function createEmptyTimePointData(timePoint: InternalHorzScaleItem): TimePointData {
+-	return { index: 0 as TimePointIndex, mapping: new Map(), timePoint };
++function createEmptyTimePointData(): TimePointData {
++	return { index: 0 as TimePointIndex, mapping: new Map() };
++}
++
++function timeScalePoint(pointData: TimePointData, previous?: InternalTimeScalePoint): InternalTimeScalePoint {
++	const first = pointData.mapping.values().next();
++	const row = ensureDefined(first.done ? undefined : first.value);
++	if (previous !== undefined && previous.originalTime === row.originalTime) {
++		return previous;
++	}
++	return { time: row.time, originalTime: row.originalTime, timeWeight: 0 as TickMarkWeightValue, pointData };
+ }
+ 
+ interface SeriesRowsFirstAndLastTime {
+@@ -106,17 +146,6 @@ function seriesUpdateInfo<TSeriesType extends SeriesType, HorzScaleItem>(seriesR
+ 	return undefined;
+ }
+ 
+-function timeScalePointTime<TSeriesType extends SeriesType, HorzScaleItem>(mergedPointData: Map<Series<TSeriesType>, SeriesPlotRow<TSeriesType> | WhitespacePlotRow>): HorzScaleItem {
+-	let result: HorzScaleItem | undefined;
+-	mergedPointData.forEach((v: SeriesPlotRow<TSeriesType> | WhitespacePlotRow) => {
+-		if (result === undefined) {
+-			result = v.originalTime as HorzScaleItem;
+-		}
+-	});
+-
+-	return ensureDefined(result);
+-}
+-
+ function saveOriginalTime<TSeriesType extends SeriesType, HorzScaleItem>(data: SeriesDataItemWithOriginalTime<TSeriesType, HorzScaleItem>): void {
+ 	if (data.originalTime === undefined) {
+ 		data.originalTime = data.time;
+@@ -151,92 +180,25 @@ export class DataLayer<HorzScaleItem> {
+ 	}
+ 
+ 	public setSeriesData<TSeriesType extends SeriesType>(series: Series<TSeriesType>, data: SeriesDataItemTypeMap<HorzScaleItem>[TSeriesType][]): DataUpdateResponse {
+-		let needCleanupPoints = this._pointDataByTimePoint.size !== 0;
+-
+-		let isTimeScaleAffected = false;
+-
+-		// save previous series rows data before it's replaced inside this._setRowsToSeries
+-		const prevSeriesRows = this._seriesRowsBySeries.get(series);
+-		if (prevSeriesRows !== undefined) {
+-			if (this._seriesRowsBySeries.size === 1) {
+-				needCleanupPoints = false;
+-				isTimeScaleAffected = true;
+-
+-				// perf optimization - if there is only 1 series, then we can just clear and fill everything from scratch
+-				this._pointDataByTimePoint.clear();
+-			} else {
+-				// perf optimization - actually we have to use this._pointDataByTimePoint for going through here
+-				// but as soon as this._sortedTimePoints is just a different form of _pointDataByTimePoint we can use it as well
+-				for (const point of this._sortedTimePoints) {
+-					if (point.pointData.mapping.delete(series)) {
+-						isTimeScaleAffected = true;
+-					}
+-				}
+-			}
+-		}
+-
+-		let seriesRows: (SeriesPlotRow<TSeriesType> | WhitespacePlotRow)[] = [];
+-
+-		if (data.length !== 0) {
+-			const originalTimes = data.map((d: SeriesDataItemTypeMap<HorzScaleItem>[TSeriesType]) => d.time);
+-
+-			const timeConverter = this._horzScaleBehavior.createConverterToInternalObj(data);
+-
+-			const createPlotRow = getSeriesPlotRowCreator<TSeriesType, HorzScaleItem>(series.seriesType());
+-			const dataToPlotRow = series.customSeriesPlotValuesBuilder();
+-			const customWhitespaceChecker = series.customSeriesWhitespaceCheck<HorzScaleItem>();
+-
+-			seriesRows = data.map((item: SeriesDataItemTypeMap<HorzScaleItem>[TSeriesType], index: number) => {
+-				const time = timeConverter(item.time);
+-
+-				const horzItemKey = this._horzScaleBehavior.key(time);
+-
+-				let timePointData = this._pointDataByTimePoint.get(horzItemKey);
+-				if (timePointData === undefined) {
+-					// the indexes will be sync later
+-					timePointData = createEmptyTimePointData(time);
+-					this._pointDataByTimePoint.set(horzItemKey, timePointData);
+-					isTimeScaleAffected = true;
+-				}
+-
+-				const row = createPlotRow(time, timePointData.index, item, originalTimes[index], dataToPlotRow, customWhitespaceChecker);
+-				timePointData.mapping.set(series, row);
+-				return row;
+-			});
+-		}
+-
+-		if (needCleanupPoints) {
+-			// we deleted the old data from mapping and added the new ones
+-			// so there might be empty points now, let's remove them first
+-			this._cleanupPointsData();
+-		}
+-
+-		this._setRowsToSeries(series, seriesRows);
+-
+-		let firstChangedPointIndex = -1;
+-		if (isTimeScaleAffected) {
+-			// then generate the time scale points
+-			// timeWeight will be updates in _updateTimeScalePoints later
+-			const newTimeScalePoints: InternalTimeScalePoint[] = [];
+-			this._pointDataByTimePoint.forEach((pointData: TimePointData) => {
+-				newTimeScalePoints.push({
+-					timeWeight: 0 as TickMarkWeightValue,
+-					time: pointData.timePoint,
+-					pointData,
+-					originalTime: timeScalePointTime(pointData.mapping),
+-				});
+-			});
+-
+-			newTimeScalePoints.sort((t1: InternalTimeScalePoint, t2: InternalTimeScalePoint) => this._horzScaleBehavior.key(t1.time) - this._horzScaleBehavior.key(t2.time));
++		return this._replaceSeriesRows(series, this._convertRows(series, data));
++	}
+ 
+-			firstChangedPointIndex = this._replaceTimeScalePoints(newTimeScalePoints);
++	public replaceSeriesDataRange<TSeriesType extends SeriesType>(
++		series: Series<TSeriesType>,
++		start: HorzScaleItem,
++		end: HorzScaleItem,
++		data: SeriesDataItemTypeMap<HorzScaleItem>[TSeriesType][]
++	): DataUpdateResponse {
++		const range: IRange<InternalHorzScaleItemKey> = {
++			from: this._horzScaleBehavior.key(start),
++			to: this._horzScaleBehavior.key(end),
++		};
++		if (!(range.from <= range.to)) {
++			throw new Error('replaceDataRange requires start to be at or before end');
+ 		}
+ 
+-		return this._getUpdateResponse(
+-			series,
+-			firstChangedPointIndex,
+-			seriesUpdateInfo(this._seriesRowsBySeries.get(series), prevSeriesRows, this._horzScaleBehavior)
+-		);
++		const replacements = this._convertRows(series, data, range);
++		return this._replaceSeriesRows(series, replacements, range);
+ 	}
+ 
+ 	public removeSeries(series: Series<SeriesType>): DataUpdateResponse {
+@@ -276,7 +238,7 @@ export class DataLayer<HorzScaleItem> {
+ 
+ 		if (pointDataAtTime === undefined) {
+ 			// the indexes will be sync later
+-			pointDataAtTime = createEmptyTimePointData(time);
++			pointDataAtTime = createEmptyTimePointData();
+ 			this._pointDataByTimePoint.set(this._horzScaleBehavior.key(time), pointDataAtTime);
+ 		}
+ 
+@@ -290,21 +252,23 @@ export class DataLayer<HorzScaleItem> {
+ 			!affectsTimeScale &&
+ 			lastSeriesTime !== undefined &&
+ 			this._horzScaleBehavior.key(time) === this._horzScaleBehavior.key(lastSeriesTime);
++		const lastBarConflationUpdated = isLastBarUpdate && isSeriesPlotRow(plotRow) && series.isConflationEnabled();
+ 
+ 		pointDataAtTime.mapping.set(series, plotRow);
+ 
+ 		if (historicalUpdate) {
+ 			this._updateHistoricalSeriesRow(series, plotRow, pointDataAtTime.index);
+-		} else if (isLastBarUpdate && series.isConflationEnabled() && isSeriesPlotRow(plotRow)) {
+-			series.updateLastConflatedChunk(plotRow as SeriesPlotRow<TSeriesType>);
+-			this._updateLastSeriesRow(series, plotRow);
+ 		} else {
++			if (lastBarConflationUpdated) {
++				series.updateLastConflatedChunk(plotRow as SeriesPlotRow<TSeriesType>);
++			}
+ 			this._updateLastSeriesRow(series, plotRow);
+ 		}
+ 
+ 		const info: SeriesUpdateInfo = {
+ 			lastBarUpdatedOrNewBarsAddedToTheRight: isSeriesPlotRow(plotRow),
+ 			historicalUpdate,
++			lastBarConflationUpdated,
+ 		};
+ 
+ 		// if point already exist on the time scale - we don't need to make a full update and just make an incremental one
+@@ -312,12 +276,7 @@ export class DataLayer<HorzScaleItem> {
+ 			return this._getUpdateResponse(series, -1, info);
+ 		}
+ 
+-		const newPoint: InternalTimeScalePoint = {
+-			timeWeight: 0 as TickMarkWeightValue,
+-			time: pointDataAtTime.timePoint,
+-			pointData: pointDataAtTime,
+-			originalTime: timeScalePointTime(pointDataAtTime.mapping),
+-		};
++		const newPoint = timeScalePoint(pointDataAtTime);
+ 
+ 		const insertIndex = lowerBound(this._sortedTimePoints, this._horzScaleBehavior.key(newPoint.time), (a: InternalTimeScalePoint, b: number) => this._horzScaleBehavior.key(a.time) < b);
+ 
+@@ -344,12 +303,6 @@ export class DataLayer<HorzScaleItem> {
+ 		count = Math.min(count, seriesData.length);
+ 		const poppedData: SeriesPlotRow<SeriesType>[] = seriesData.splice(-count).reverse();
+ 
+-		if (seriesData.length === 0) {
+-			this._seriesLastTimePoint.delete(series);
+-		} else {
+-			this._seriesLastTimePoint.set(series, seriesData[seriesData.length - 1].time);
+-		}
+-
+ 		for (const data of poppedData) {
+ 			const pointData = this._pointDataByTimePoint.get(this._horzScaleBehavior.key(data.time));
+ 
+@@ -365,7 +318,7 @@ export class DataLayer<HorzScaleItem> {
+ 
+ 			// No remaining data at this timepoint therefore we need to remove the internal
+ 			// timescale point and update the indices.
+-			this._pointDataByTimePoint.delete(this._horzScaleBehavior.key(pointData.timePoint));
++			this._pointDataByTimePoint.delete(this._horzScaleBehavior.key(data.time));
+ 
+ 			(this._sortedTimePoints as InternalTimeScalePoint[]).splice(pointData.index, 1);
+ 
+@@ -374,6 +327,17 @@ export class DataLayer<HorzScaleItem> {
+ 			}
+ 		}
+ 
++		const lastPopped = poppedData[0];
++		const lastTime = this._seriesLastTimePoint.get(series);
++		if (lastPopped !== undefined && (lastTime === undefined || this._horzScaleBehavior.key(lastTime) <= this._horzScaleBehavior.key(lastPopped.time))) {
++			const remainingTime = this._lastSeriesTimeBefore(series, Math.min(lastPopped.index, this._sortedTimePoints.length));
++			if (remainingTime === undefined) {
++				this._seriesLastTimePoint.delete(series);
++			} else {
++				this._seriesLastTimePoint.set(series, remainingTime);
++			}
++		}
++
+ 		const info: SeriesUpdateInfo = {
+ 			historicalUpdate: false,
+ 			lastBarUpdatedOrNewBarsAddedToTheRight: false,
+@@ -422,74 +386,179 @@ export class DataLayer<HorzScaleItem> {
+ 		}
+ 	}
+ 
+-	private _setRowsToSeries(series: Series<SeriesType>, seriesRows: (SeriesPlotRow<SeriesType> | WhitespacePlotRow)[]): void {
+-		if (seriesRows.length !== 0) {
+-			this._seriesRowsBySeries.set(series, seriesRows.filter(isSeriesPlotRow));
+-			this._seriesLastTimePoint.set(series, seriesRows[seriesRows.length - 1].time);
+-		} else {
+-			this._seriesRowsBySeries.delete(series);
+-			this._seriesLastTimePoint.delete(series);
++	private _convertRows<TSeriesType extends SeriesType>(
++		series: Series<TSeriesType>,
++		data: SeriesDataItemTypeMap<HorzScaleItem>[TSeriesType][],
++		range?: IRange<InternalHorzScaleItemKey>
++	): Map<InternalHorzScaleItemKey, SeriesRow> {
++		const rows = new Map<InternalHorzScaleItemKey, SeriesRow>();
++		if (data.length === 0) {
++			return rows;
++		}
++
++		const originalTimes = data.map((item: TimedData<HorzScaleItem>) => item.time);
++		if (range !== undefined) {
++			this._checkRange(originalTimes, range);
+ 		}
+-	}
+ 
+-	private _cleanupPointsData(): void {
+-		// let's treat all current points as "potentially removed"
+-		// we could create an array with actually potentially removed points
+-		// but most likely this array will be similar to _sortedTimePoints so let's avoid using additional memory
+-		// note that we can use _sortedTimePoints here since a point might be removed only it was here previously
+-		for (const point of this._sortedTimePoints) {
+-			if (point.pointData.mapping.size === 0) {
+-				this._pointDataByTimePoint.delete(this._horzScaleBehavior.key(point.time));
++		const converter = this._horzScaleBehavior.createConverterToInternalObj(data);
++		const createPlotRow = getSeriesPlotRowCreator<TSeriesType, HorzScaleItem>(series.seriesType());
++		const priceValueBuilder = series.customSeriesPlotValuesBuilder();
++		const whitespaceCheck = series.customSeriesWhitespaceCheck<HorzScaleItem>();
++		for (let i = 0; i < data.length; i++) {
++			const time = converter(data[i].time);
++			const key = this._horzScaleBehavior.key(time);
++			const row = createPlotRow(time, 0 as TimePointIndex, data[i], originalTimes[i], priceValueBuilder, whitespaceCheck);
++			const previous = range === undefined ? undefined : this._pointDataByTimePoint.get(key)?.mapping.get(series);
++			if (previous !== undefined && isSeriesPlotRow(previous) && isSeriesPlotRow(row) && equalConflationInputs(previous, row)) {
++				// Keep the new raw row while allowing the conflater to find existing
++				// reductions. It checks the final logical indices separately.
++				rows.set(key, { ...row, conflationKey: previous.conflationKey ?? previous });
++			} else {
++				rows.set(key, row);
+ 			}
+ 		}
++		return rows;
+ 	}
+ 
+-	/**
+-	 * Sets new time scale and make indexes valid for all series
+-	 *
+-	 * @returns The index of the first changed point or `-1` if there is no change.
+-	 */
+-	private _replaceTimeScalePoints(newTimePoints: InternalTimeScalePoint[]): number {
+-		let firstChangedPointIndex = -1;
+-
+-		// search the first different point and "syncing" time weight by the way
+-		for (let index = 0; index < this._sortedTimePoints.length && index < newTimePoints.length; ++index) {
+-			const oldPoint = this._sortedTimePoints[index];
+-			const newPoint = newTimePoints[index];
+-			if (this._horzScaleBehavior.key(oldPoint.time) !== this._horzScaleBehavior.key(newPoint.time)) {
+-				firstChangedPointIndex = index;
+-				break;
++	private _checkRange(times: readonly HorzScaleItem[], { from, to }: IRange<InternalHorzScaleItemKey>): void {
++		let previous: InternalHorzScaleItemKey | undefined;
++		for (const time of times) {
++			const key = this._horzScaleBehavior.key(time);
++			if (!(from <= key && key <= to)) {
++				throw new Error('Replacement data must be within the specified time range');
+ 			}
++			if (previous !== undefined && key <= previous) {
++				throw new Error('Replacement data must be in strictly ascending time order');
++			}
++			previous = key;
++		}
++	}
+ 
+-			// re-assign point's time weight for points if time is the same (and all prior times was the same)
+-			newPoint.timeWeight = oldPoint.timeWeight;
++	private _replaceSeriesRows(
++		series: Series<SeriesType>,
++		replacements: ReadonlyMap<InternalHorzScaleItemKey, SeriesRow>,
++		range?: IRange<InternalHorzScaleItemKey>
++	): DataUpdateResponse {
++		const points = this._sortedTimePoints;
++		const from = range === undefined ? 0 : lowerBound(points, range.from, (point: InternalTimeScalePoint, key: number) => this._horzScaleBehavior.key(point.time) < key);
++		const to = range === undefined ? points.length : upperBound(points, range.to, (point: InternalTimeScalePoint, key: number) => this._horzScaleBehavior.key(point.time) > key, from);
++		const previousRows = this._seriesRowsBySeries.get(series);
++		const replacementRows = Array.from(replacements.values());
++		const replacementLastTime = replacementRows[replacementRows.length - 1]?.time;
++		const lastTime = range === undefined ? replacementLastTime : this._lastTimeAfterRangeEdit(series, range, from, replacementLastTime);
++
++		let rows = replacementRows.filter(isSeriesPlotRow);
++		if (range !== undefined && previousRows !== undefined) {
++			const beforeIndex = (row: SeriesPlotRow<SeriesType>, index: number): boolean => row.index < index;
++			const firstRow = lowerBound(previousRows, from, beforeIndex);
++			const afterLastRow = lowerBound(previousRows, to, beforeIndex, firstRow);
++			rows = previousRows.slice(0, firstRow).concat(rows, previousRows.slice(afterLastRow));
++		}
++		const firstChanged = this._replaceTimeScaleRange(series, replacements, { from, to }, range !== undefined);
+ 
+-			assignIndexToPointData(newPoint.pointData, index as TimePointIndex);
++		if (lastTime === undefined) {
++			this._seriesRowsBySeries.delete(series);
++			this._seriesLastTimePoint.delete(series);
++		} else {
++			this._seriesRowsBySeries.set(series, rows);
++			this._seriesLastTimePoint.set(series, lastTime);
+ 		}
+ 
+-		if (firstChangedPointIndex === -1 && this._sortedTimePoints.length !== newTimePoints.length) {
+-			// the common part of the prev and the new points are the same
+-			// so the first changed point is the next after the common part
+-			firstChangedPointIndex = Math.min(this._sortedTimePoints.length, newTimePoints.length);
++		const info = range === undefined ? seriesUpdateInfo(rows, previousRows, this._horzScaleBehavior) : undefined;
++		return this._getUpdateResponse(series, firstChanged, info);
++	}
++
++	private _lastTimeAfterRangeEdit(
++		series: Series<SeriesType>,
++		range: IRange<InternalHorzScaleItemKey>,
++		from: number,
++		replacementLastTime: InternalHorzScaleItem | undefined
++	): InternalHorzScaleItem | undefined {
++		const lastTime = this._seriesLastTimePoint.get(series);
++		if (lastTime === undefined) {
++			return replacementLastTime;
+ 		}
+ 
+-		if (firstChangedPointIndex === -1) {
+-			// if no time scale changed, then do nothing
+-			return -1;
++		const key = this._horzScaleBehavior.key(lastTime);
++		if (key > range.to) {
++			return lastTime;
++		}
++		if (replacementLastTime !== undefined || key < range.from) {
++			return replacementLastTime ?? lastTime;
+ 		}
+ 
+-		// if time scale points are changed that means that we need to make full update to all series (with clearing points)
+-		// but first we need to synchronize indexes and re-fill time weights
+-		for (let index = firstChangedPointIndex; index < newTimePoints.length; ++index) {
+-			assignIndexToPointData(newTimePoints[index].pointData, index as TimePointIndex);
++		return this._lastSeriesTimeBefore(series, from);
++	}
++
++	private _lastSeriesTimeBefore(series: Series<SeriesType>, index: number): InternalHorzScaleItem | undefined {
++		// The last surviving time can be whitespace, which lives in the point mappings.
++		for (let i = index - 1; i >= 0; --i) {
++			const row = this._sortedTimePoints[i].pointData.mapping.get(series);
++			if (row !== undefined) {
++				return row.time;
++			}
+ 		}
++		return undefined;
++	}
++
++	private _replaceTimeScaleRange(
++		series: Series<SeriesType>,
++		replacements: ReadonlyMap<InternalHorzScaleItemKey, SeriesRow>,
++		{ from, to }: IRange<number>,
++		updateFirstPointWeight: boolean
++	): number {
++		const previous = this._sortedTimePoints;
++		const pointsInRange: InternalTimeScalePoint[] = [];
++		let changed = false;
++		for (let i = from; i < to; ++i) {
++			const point = previous[i];
++			const key = this._horzScaleBehavior.key(point.time);
++			const row = replacements.get(key);
++			const mapping = point.pointData.mapping;
++			if (row === undefined) {
++				mapping.delete(series);
++			} else {
++				row.index = point.pointData.index;
++				mapping.set(series, row);
++			}
+ 
+-		// re-fill time weights for point after the first changed one
+-		this._horzScaleBehavior.fillWeightsForPoints(newTimePoints, firstChangedPointIndex);
++			if (mapping.size === 0) {
++				this._pointDataByTimePoint.delete(key);
++				changed = true;
++			} else {
++				const updated = timeScalePoint(point.pointData, point);
++				pointsInRange.push(updated);
++				changed ||= updated !== point;
++			}
++		}
+ 
+-		this._sortedTimePoints = newTimePoints;
++		for (const [key, row] of replacements) {
++			if (!this._pointDataByTimePoint.has(key)) {
++				const pointData = createEmptyTimePointData();
++				pointData.mapping.set(series, row);
++				this._pointDataByTimePoint.set(key, pointData);
++				pointsInRange.push(timeScalePoint(pointData));
++				changed = true;
++			}
++		}
++		if (!changed) {
++			return -1;
++		}
+ 
+-		return firstChangedPointIndex;
++		pointsInRange.sort((a: InternalTimeScalePoint, b: InternalTimeScalePoint) => this._horzScaleBehavior.key(a.time) - this._horzScaleBehavior.key(b.time));
++		const points = previous.slice(0, from).concat(pointsInRange, previous.slice(to));
++		let firstChanged = from;
++		while (firstChanged < points.length && points[firstChanged] === previous[firstChanged]) {
++			++firstChanged;
++		}
++		for (let index = firstChanged; index < points.length; ++index) {
++			assignIndexToPointData(points[index].pointData, index as TimePointIndex);
++		}
++		const firstWeight = points[0]?.timeWeight;
++		this._horzScaleBehavior.fillWeightsForPoints(points, firstChanged, updateFirstPointWeight);
++		this._sortedTimePoints = points;
++		return firstWeight === points[0]?.timeWeight ? firstChanged : 0;
+ 	}
+ 
+ 	private _getBaseIndex(): TimePointIndex | null {
+@@ -500,11 +569,9 @@ export class DataLayer<HorzScaleItem> {
+ 
+ 		let baseIndex = 0 as TimePointIndex;
+ 
+-		this._seriesRowsBySeries.forEach((data: SeriesPlotRow<SeriesType>[]) => {
+-			if (data.length !== 0) {
+-				baseIndex = Math.max(baseIndex, data[data.length - 1].index) as TimePointIndex;
+-			}
+-		});
++		for (const rows of this._seriesRowsBySeries.values()) {
++			baseIndex = Math.max(baseIndex, rows[rows.length - 1]?.index ?? 0) as TimePointIndex;
++		}
+ 
+ 		return baseIndex;
+ 	}
+@@ -513,31 +580,16 @@ export class DataLayer<HorzScaleItem> {
+ 		const dataUpdateResponse: DataUpdateResponse = this._emptyUpdateResponse();
+ 
+ 		if (firstChangedPointIndex !== -1) {
+-			// TODO: it's possible to make perf improvements by checking what series has data after firstChangedPointIndex
+-			// but let's skip for now
+-			this._seriesRowsBySeries.forEach((data: SeriesPlotRow<SeriesType>[], s: Series<SeriesType>) => {
+-				dataUpdateResponse.series.set(
+-					s,
+-					{
+-						data,
+-						info: s === updatedSeries ? info : undefined,
+-					}
+-				);
+-			});
+-
+-			// if the series data was set to [] it will have already been removed from _seriesRowBySeries
+-			// meaning the forEach above won't add the series to the data update response
+-			// so we handle that case here
+-			if (!this._seriesRowsBySeries.has(updatedSeries)) {
+-				dataUpdateResponse.series.set(updatedSeries, { data: [], info });
++			for (const [series, data] of this._seriesRowsBySeries) {
++				dataUpdateResponse.series.set(series, { data, info: series === updatedSeries ? info : undefined });
+ 			}
+-
+ 			dataUpdateResponse.timeScale.points = this._sortedTimePoints;
+ 			dataUpdateResponse.timeScale.firstChangedPointIndex = firstChangedPointIndex as TimePointIndex;
+-		} else {
+-			const seriesData = this._seriesRowsBySeries.get(updatedSeries);
+-			// if no seriesData found that means that we just removed the series
+-			dataUpdateResponse.series.set(updatedSeries, { data: seriesData || [], info });
++		}
++
++		if (!dataUpdateResponse.series.has(updatedSeries)) {
++			const data = this._seriesRowsBySeries.get(updatedSeries) ?? [];
++			dataUpdateResponse.series.set(updatedSeries, { data, info });
+ 		}
+ 
+ 		return dataUpdateResponse;
+@@ -553,12 +605,9 @@ export class DataLayer<HorzScaleItem> {
+ 	}
+ }
+ 
+-function assignIndexToPointData<HorzScaleItem>(pointData: TimePointData, index: TimePointIndex): void {
+-	// first, nevertheless update index of point data ("make it valid")
++function assignIndexToPointData(pointData: TimePointData, index: TimePointIndex): void {
+ 	pointData.index = index;
+-
+-	// and then we need to sync indexes for all series
+-	pointData.mapping.forEach((seriesRow: Mutable<SeriesPlotRow<SeriesType> | WhitespacePlotRow>) => {
+-		seriesRow.index = index;
+-	});
++	for (const row of pointData.mapping.values()) {
++		row.index = index;
++	}
+ }
+diff --git a/src/model/get-series-plot-row-creator.ts b/src/model/get-series-plot-row-creator.ts
+index 0e740b5..3bc8f72 100644
+--- a/src/model/get-series-plot-row-creator.ts
++++ b/src/model/get-series-plot-row-creator.ts
+@@ -111,7 +111,7 @@ function getCustomSeriesPlotRow<HorzScaleItem>(time: InternalHorzScaleItem, inde
+ 	const last = values[values.length - 1];
+ 	const value: PlotRowValue = [last, max, min, last];
+ 	const { time: excludedTime, color, ...data } = item as CustomData<HorzScaleItem>;
+-	return { index, time, value, originalTime, data, color };
++	return { index, time, value, originalTime, data, color, priceValues: values.slice() };
+ }
+ 
+ export type WhitespacePlotRow = Omit<PlotRow, 'value'>;
+diff --git a/src/model/horz-scale-behavior-time/horz-scale-behavior-time.ts b/src/model/horz-scale-behavior-time/horz-scale-behavior-time.ts
+index b158634..5838e58 100644
+--- a/src/model/horz-scale-behavior-time/horz-scale-behavior-time.ts
++++ b/src/model/horz-scale-behavior-time/horz-scale-behavior-time.ts
+@@ -175,8 +175,8 @@ export class HorzScaleBehaviorTime implements IHorzScaleBehavior<Time> {
+ 		return maxWeight;
+ 	}
+ 
+-	public fillWeightsForPoints(sortedTimePoints: readonly Mutable<TimeScalePoint>[], startIndex: number): void {
+-		fillWeightsForPoints(sortedTimePoints, startIndex);
++	public fillWeightsForPoints(sortedTimePoints: readonly Mutable<TimeScalePoint>[], startIndex: number, updateFirstPointWeight?: boolean): void {
++		fillWeightsForPoints(sortedTimePoints, startIndex, updateFirstPointWeight);
+ 	}
+ 
+ 	public static applyDefaults(options?: DeepPartial<TimeChartOptions>): DeepPartial<TimeChartOptions> {
+diff --git a/src/model/horz-scale-behavior-time/time-scale-point-weight-generator.ts b/src/model/horz-scale-behavior-time/time-scale-point-weight-generator.ts
+index fd4513f..4b49a72 100644
+--- a/src/model/horz-scale-behavior-time/time-scale-point-weight-generator.ts
++++ b/src/model/horz-scale-behavior-time/time-scale-point-weight-generator.ts
+@@ -54,15 +54,16 @@ function cast(t: InternalHorzScaleItem): TimePoint {
+ 	return t as unknown as TimePoint;
+ }
+ 
+-export function fillWeightsForPoints(sortedTimePoints: readonly Mutable<TimeScalePoint>[], startIndex: number = 0): void {
++export function fillWeightsForPoints(
++	sortedTimePoints: readonly Mutable<TimeScalePoint>[],
++	startIndex: number = 0,
++	updateFirstPointWeight: boolean = false
++): void {
+ 	if (sortedTimePoints.length === 0) {
+ 		return;
+ 	}
+ 
+-	let prevTime = startIndex === 0 ? null : cast(sortedTimePoints[startIndex - 1].time).timestamp;
+-	let prevDate = prevTime !== null ? new Date(prevTime * 1000) : null;
+-
+-	let totalTimeDiff = 0;
++	let prevDate = startIndex === 0 ? null : new Date(cast(sortedTimePoints[startIndex - 1].time).timestamp * 1000);
+ 
+ 	for (let index = startIndex; index < sortedTimePoints.length; ++index) {
+ 		const currentPoint = sortedTimePoints[index];
+@@ -72,17 +73,19 @@ export function fillWeightsForPoints(sortedTimePoints: readonly Mutable<TimeScal
+ 			currentPoint.timeWeight = weightByTime(currentDate, prevDate) as TickMarkWeightValue;
+ 		}
+ 
+-		totalTimeDiff += cast(currentPoint.time).timestamp - (prevTime || cast(currentPoint.time).timestamp);
+-
+-		prevTime = cast(currentPoint.time).timestamp;
+ 		prevDate = currentDate;
+ 	}
+ 
+-	if (startIndex === 0 && sortedTimePoints.length > 1) {
+-		// let's guess a weight for the first point
+-		// let's say the previous point was average time back in the history
+-		const averageTimeDiff = Math.ceil(totalTimeDiff / (sortedTimePoints.length - 1));
+-		const approxPrevDate = new Date((cast(sortedTimePoints[0].time).timestamp - averageTimeDiff) * 1000);
+-		sortedTimePoints[0].timeWeight = weightByTime(new Date(cast(sortedTimePoints[0].time).timestamp * 1000), approxPrevDate) as TickMarkWeightValue;
++	if (startIndex === 0 || updateFirstPointWeight) {
++		const first = sortedTimePoints[0];
++		if (sortedTimePoints.length === 1) {
++			first.timeWeight = TickMarkWeight.LessThanSecond as TickMarkWeightValue;
++		} else {
++			// Estimate the preceding time using the average gap on the scale.
++			const firstTime = cast(first.time).timestamp;
++			const lastTime = cast(sortedTimePoints[sortedTimePoints.length - 1].time).timestamp;
++			const averageGap = Math.ceil((lastTime - firstTime) / (sortedTimePoints.length - 1));
++			first.timeWeight = weightByTime(new Date(firstTime * 1000), new Date((firstTime - averageGap) * 1000)) as TickMarkWeightValue;
++		}
+ 	}
+ }
+diff --git a/src/model/ihorz-scale-behavior.ts b/src/model/ihorz-scale-behavior.ts
+index 745c1fe..14f9e74 100644
+--- a/src/model/ihorz-scale-behavior.ts
++++ b/src/model/ihorz-scale-behavior.ts
+@@ -116,9 +116,10 @@ export interface IHorzScaleBehavior<HorzScaleItem> {
+ 	 *
+ 	 * @param sortedTimePoints - sorted time scale points
+ 	 * @param startIndex - starting index
++	 * @param updateFirstPointWeight - Recalculate the first weight if it depends on later points.
+ 	 * @returns void
+ 	 */
+-	fillWeightsForPoints(sortedTimePoints: readonly Mutable<TimeScalePoint>[], startIndex: number): void;
++	fillWeightsForPoints(sortedTimePoints: readonly Mutable<TimeScalePoint>[], startIndex: number, updateFirstPointWeight?: boolean): void;
+ 
+ 	/**
+ 	 * If returns true, then the tick mark formatter will be called for all the visible
+diff --git a/src/model/iseries.ts b/src/model/iseries.ts
+index 982c1a2..97421ed 100644
+--- a/src/model/iseries.ts
++++ b/src/model/iseries.ts
+@@ -4,7 +4,7 @@ import { CustomConflationReducer } from './icustom-series';
+ import { IPriceDataSource } from './iprice-data-source';
+ import { PriceScale } from './price-scale';
+ import { ISeriesBarColorer } from './series-bar-colorer';
+-import { SeriesPlotList } from './series-data';
++import { SeriesPlotList, SeriesPlotRow } from './series-data';
+ import { SeriesOptionsMap, SeriesType } from './series-options';
+ import { TimePointIndex } from './time-data';
+ 
+@@ -72,7 +72,8 @@ export interface SeriesDataAtTypeMap {
+ 
+ export interface ISeries<T extends SeriesType> extends IPriceDataSource {
+ 	bars(): SeriesPlotList<T>;
+-	conflatedBars(): SeriesPlotList<T>;
++	conflationFactor(): number;
++	conflatedRows(): readonly SeriesPlotRow<T>[];
+ 	setCustomConflationReducer?(reducer: CustomConflationReducer<unknown>): void;
+ 	visible(): boolean;
+ 	options(): Readonly<SeriesOptionsMap[T]>;
+diff --git a/src/model/plot-data.ts b/src/model/plot-data.ts
+index f4e860e..384a087 100644
+--- a/src/model/plot-data.ts
++++ b/src/model/plot-data.ts
+@@ -24,6 +24,8 @@ export interface PlotRow {
+ 	readonly originalTime: unknown;
+ 	readonly value: PlotRowValue;
+ 	readonly customValues?: Record<string, unknown>;
++	// Shared by replacement rows with equivalent conflation inputs.
++	readonly conflationKey?: object;
+ 	// For conflated rows: indicates how many original data points were merged into this row
+ 	readonly originalDataCount?: number;
+ }
+diff --git a/src/model/series-data.ts b/src/model/series-data.ts
+index 12f5cd8..1541596 100644
+--- a/src/model/series-data.ts
++++ b/src/model/series-data.ts
+@@ -38,6 +38,8 @@ export interface CandlestickPlotRow extends PlotRow {
+ export interface CustomPlotRow extends PlotRow {
+ 	// Used to store the original data values
+ 	data: Record<string, unknown>;
++	// Retain the converted values for subsequent conflation.
++	priceValues?: number[];
+ 	readonly color?: string;
+ }
+ 
+diff --git a/src/model/series.ts b/src/model/series.ts
+index 7d6a323..3eff7eb 100644
+--- a/src/model/series.ts
++++ b/src/model/series.ts
+@@ -87,6 +87,7 @@ type CustomDataToPlotRowValueConverter<HorzScaleItem> = (item: CustomData<HorzSc
+ export interface SeriesUpdateInfo {
+ 	lastBarUpdatedOrNewBarsAddedToTheRight: boolean;
+ 	historicalUpdate: boolean;
++	lastBarConflationUpdated?: boolean;
+ }
+ 
+ // note that if would like to use `Omit` here - you can't due https://github.com/microsoft/TypeScript/issues/36981
+@@ -110,7 +111,6 @@ export class Series<T extends SeriesType> extends PriceDataSource implements IDe
+ 	private _primitives: SeriesPrimitiveWrapper[] = [];
+ 
+ 	private readonly _dataConflater: DataConflater<T> = new DataConflater<T>();
+-	private readonly _conflationByFactorCache: Map<number, SeriesPlotList<T>> = new Map();
+ 	private _customConflationReducer: CustomConflationReducer<unknown> | null = null;
+ 
+ 	public constructor(
+@@ -239,9 +239,6 @@ export class Series<T extends SeriesType> extends PriceDataSource implements IDe
+ 			model.invalidateVisibleSeries();
+ 		}
+ 
+-		// Check if conflation-related options are changing
+-		const conflationOptionsChanged = options.conflationThresholdFactor !== undefined;
+-
+ 		merge(this._options, options);
+ 
+ 		// merge() skips undefined values, so explicitly reset autoscaleInfoProvider when set to undefined
+@@ -249,12 +246,6 @@ export class Series<T extends SeriesType> extends PriceDataSource implements IDe
+ 			this._options.autoscaleInfoProvider = undefined;
+ 		}
+ 
+-		if (conflationOptionsChanged) {
+-			this._conflationByFactorCache.clear();
+-
+-			this.model().lightUpdate();
+-		}
+-
+ 		if (priceFormat !== undefined) {
+ 			this._recreateFormatter();
+ 
+@@ -277,7 +268,9 @@ export class Series<T extends SeriesType> extends PriceDataSource implements IDe
+ 	public setData(data: readonly SeriesPlotRow<T>[], updateInfo?: SeriesUpdateInfo): void {
+ 		this._data.setData(data);
+ 
+-		this._conflationByFactorCache.clear();
++		if (!updateInfo?.lastBarConflationUpdated) {
++			this._dataConflater.invalidateLevels();
++		}
+ 
+ 		const ts = this.model().timeScale();
+ 		const tsOptions = ts.options();
+@@ -285,7 +278,7 @@ export class Series<T extends SeriesType> extends PriceDataSource implements IDe
+ 			this._precomputeConflationLevels(tsOptions.precomputeConflationPriority);
+ 		}
+ 
+-		this.invalidatePaneViewData();
++		this._paneView.update('data');
+ 
+ 		if (this._lastPriceAnimationPaneView !== null) {
+ 			if (updateInfo && updateInfo.lastBarUpdatedOrNewBarsAddedToTheRight) {
+@@ -294,16 +287,6 @@ export class Series<T extends SeriesType> extends PriceDataSource implements IDe
+ 				this._lastPriceAnimationPaneView.onDataCleared();
+ 			}
+ 		}
+-
+-		const sourcePane = this.model().paneForSource(this);
+-		this.model().recalculatePane(sourcePane);
+-		this.model().updateSource(this);
+-		this.model().updateCrosshair();
+-		this.model().lightUpdate();
+-	}
+-
+-	public invalidatePaneViewData(): void {
+-		this._paneView.update('data');
+ 	}
+ 
+ 	public createPriceLine(options: PriceLineOptions): CustomPriceLine {
+@@ -357,20 +340,28 @@ export class Series<T extends SeriesType> extends PriceDataSource implements IDe
+ 
+ 	public setCustomConflationReducer(reducer: CustomConflationReducer<unknown>): void {
+ 		this._customConflationReducer = reducer;
+-		// reset cache to respect new reducer
+-		this._conflationByFactorCache.clear();
++		this._dataConflater.clearCache();
+ 	}
+ 
+ 	/**
+ 	 * Check if conflation is currently enabled for this series.
+ 	 */
+ 	public isConflationEnabled(): boolean {
++		return this.conflationFactor() > 1;
++	}
++
++	public conflationFactor(): number {
+ 		const timeScale = this.model().timeScale();
+-		if (!timeScale.options().enableConflation) {
+-			return false;
++		const options = timeScale.options();
++		if (!options.enableConflation || (this._seriesType === 'Custom' && this._customConflationReducer === null)) {
++			return 1;
+ 		}
+ 
+-		return this._calculateConflationFactor() > 1;
++		return this._dataConflater.calculateConflationLevelWithSmoothing(
++			timeScale.barSpacing(),
++			window.devicePixelRatio || 1,
++			this._options.conflationThresholdFactor ?? options.conflationThresholdFactor ?? 1
++		);
+ 	}
+ 
+ 	/**
+@@ -378,63 +369,15 @@ export class Series<T extends SeriesType> extends PriceDataSource implements IDe
+ 	 * This avoids rebuilding all conflated chunks.
+ 	 */
+ 	public updateLastConflatedChunk(newLastRow: SeriesPlotRow<T>): void {
+-		if (!this.isConflationEnabled()) {
+-			return;
+-		}
+-
+-		const conflationFactor = this._calculateConflationFactor();
+-
+-		if (!this._conflationByFactorCache.has(conflationFactor)) {
+-			return;
++		const conflationFactor = this.conflationFactor();
++		if (this._data.lastIndex() === newLastRow.index && this._dataConflater.hasLevel(conflationFactor)) {
++			this._conflateRows(conflationFactor, newLastRow);
+ 		}
+-
+-		const isCustomSeries = this._seriesType === 'Custom';
+-		const customReducer = isCustomSeries ? this._customConflationReducer || undefined : undefined;
+-		const priceValueBuilder = isCustomSeries && (this._paneView as ISeriesCustomPaneView<unknown>).priceValueBuilder
+-			? (item: unknown): number[] => {
+-				const customPaneView = this._paneView as ISeriesCustomPaneView<unknown>;
+-				const plotRow = item as Parameters<NonNullable<ISeriesCustomPaneView<unknown>['priceValueBuilder']>>[0];
+-				const result = customPaneView.priceValueBuilder(plotRow);
+-				return Array.isArray(result) ? result : [typeof result === 'number' ? result : 0];
+-			}
+-			: undefined;
+-
+-		const updatedConflatedRows = this._dataConflater.updateLastConflatedChunk(
+-			this._data.rows(),
+-			newLastRow,
+-			conflationFactor,
+-			customReducer,
+-			isCustomSeries,
+-			priceValueBuilder
+-		);
+-
+-		const conflatedList = createSeriesPlotList<T>();
+-		conflatedList.setData(updatedConflatedRows);
+-		this._conflationByFactorCache.set(conflationFactor, conflatedList);
+ 	}
+ 
+-	public conflatedBars(): SeriesPlotList<T> {
+-		const timeScale = this.model().timeScale();
+-		const conflationEnabled = timeScale.options().enableConflation;
+-
+-		if (this._seriesType === 'Custom' && this._customConflationReducer === null) {
+-			return this._data;
+-		}
+-
+-		if (!conflationEnabled) {
+-			return this._data;
+-		}
+-
+-		const factor = this._calculateConflationFactor();
+-
+-		const cached = this._conflationByFactorCache.get(factor);
+-		if (cached) {
+-			return cached;
+-		}
+-
+-		this._regenerateConflatedDataByFactor(factor);
+-		const built = this._conflationByFactorCache.get(factor);
+-		return built ?? this._data;
++	public conflatedRows(): readonly SeriesPlotRow<T>[] {
++		const factor = this.conflationFactor();
++		return factor <= 1 ? this._data.rows() : this._conflateRows(factor);
+ 	}
+ 
+ 	public dataAt(time: TimePointIndex): SeriesDataAtTypeMap[SeriesType] | null {
+@@ -808,97 +751,39 @@ export class Series<T extends SeriesType> extends PriceDataSource implements IDe
+ 		return res;
+ 	}
+ 
+-	private _calculateConflationFactor(): number {
+-		const { barSpacing, devicePixelRatio, effectiveSmoothing } = this._getConflationParams();
+-		return this._dataConflater.calculateConflationLevelWithSmoothing(
+-			barSpacing,
+-			devicePixelRatio,
+-			effectiveSmoothing
+-		);
+-	}
+-
+-	private _getConflationParams(): { barSpacing: number; devicePixelRatio: number; effectiveSmoothing: number } {
+-		const timeScale = this.model().timeScale();
+-		const barSpacing = timeScale.barSpacing();
+-		const devicePixelRatio = window.devicePixelRatio || 1;
+-		const globalSmoothing = timeScale.options().conflationThresholdFactor;
+-		const seriesSmoothing = this._options.conflationThresholdFactor;
+-		const effectiveSmoothing = seriesSmoothing ?? globalSmoothing ?? 1.0;
+-
+-		return { barSpacing, devicePixelRatio, effectiveSmoothing };
+-	}
+-
+-	private _buildConflatedListByFactor(factor: number): SeriesPlotList<T> {
++	private _conflateRows(factor: number, newLastRow?: SeriesPlotRow<T>): readonly SeriesPlotRow<T>[] {
+ 		const originalRows = this._data.rows();
+-		let conflatedRows: readonly SeriesPlotRow<T>[];
+-		if (this._seriesType === 'Custom' && this._customConflationReducer !== null) {
+-			const priceValueBuilder = this.customSeriesPlotValuesBuilder();
+-			if (!priceValueBuilder) {
+-				throw new Error(CONFLATION_ERROR_MESSAGES.missingPriceValueBuilder);
+-			}
+-			conflatedRows = this._dataConflater.conflateByFactor(
+-				originalRows,
+-				factor,
+-				this._customConflationReducer,
+-				true,
+-				(item: unknown) => priceValueBuilder(item as CustomData<unknown>)
+-			);
+-		} else {
+-			conflatedRows = this._dataConflater.conflateByFactor(originalRows, factor);
++		const reducer = this._customConflationReducer ?? undefined;
++		const isCustom = reducer !== undefined;
++		const priceValueBuilder = isCustom ? this.customSeriesPlotValuesBuilder() : undefined;
++		if (isCustom && priceValueBuilder === undefined) {
++			throw new Error(CONFLATION_ERROR_MESSAGES.missingPriceValueBuilder);
+ 		}
+-		const list = createSeriesPlotList<T>();
+-		list.setData(conflatedRows);
+-		return list;
+-	}
+-
+-	private _regenerateConflatedDataByFactor(factor: number): void {
+-		const list = this._buildConflatedListByFactor(factor);
+-		this._conflationByFactorCache.set(factor, list);
++		return newLastRow === undefined
++			? this._dataConflater.conflateByFactor(originalRows, factor, reducer, isCustom, priceValueBuilder)
++			: this._dataConflater.updateLastConflatedChunk(originalRows, newLastRow, factor, reducer, isCustom, priceValueBuilder);
+ 	}
+ 
+ 	private _precomputeConflationLevels(priority: HorzScaleOptions['precomputeConflationPriority']): void {
+-		if (
+-			this._seriesType === 'Custom' &&
+-			(this._customConflationReducer === null ||
+-				!this.customSeriesPlotValuesBuilder())
+-		) {
++		if (this._seriesType === 'Custom' && this._customConflationReducer === null) {
+ 			return;
+ 		}
+ 
+-		// Clear precomputed cache when data changes
+-		this._conflationByFactorCache.clear();
+-		const conflateFactors = this.model().timeScale().possibleConflationFactors();
+-		for (const lvl of conflateFactors) {
++		const { scheduler } = globalThis as unknown as {
++			scheduler?: {
++				postTask?: (cb: () => void, opts: { priority: HorzScaleOptions['precomputeConflationPriority'] }) => Promise<void>;
++			};
++		};
++		for (const factor of this.model().timeScale().possibleConflationFactors()) {
+ 			const task = () => {
+-				this._precomputeConflationLevel(lvl);
++				this._conflateRows(factor);
+ 			};
+-			// Use Prioritized Task Scheduling API if available
+-			const globalObj = ((typeof window === 'object' && window) || (typeof self === 'object' && self)) as unknown as {
+-				scheduler?: {
+-					postTask?: (cb: () => void, opts: { priority: 'background' | 'user-visible' | 'user-blocking' }) => Promise<void>;
+-				};
+-			} | undefined;
+ 
+-			if (globalObj?.scheduler?.postTask) {
+-				void globalObj.scheduler.postTask(() => { task(); }, { priority });
++			if (scheduler?.postTask) {
++				void scheduler.postTask(task, { priority });
+ 			} else {
+-				void Promise.resolve().then(() => task());
++				void Promise.resolve().then(task);
+ 			}
+ 		}
+ 	}
+-
+-	private _precomputeConflationLevel(factor: number): void {
+-		// Check if already cached
+-		if (this._conflationByFactorCache.has(factor)) {
+-			return;
+-		}
+-
+-		const originalRows = this._data.rows();
+-		if (originalRows.length === 0) {
+-			return;
+-		}
+-
+-		const list = this._buildConflatedListByFactor(factor);
+-		this._conflationByFactorCache.set(factor, list);
+-	}
+ }
+diff --git a/src/model/series/bars-pane-view-base.ts b/src/model/series/bars-pane-view-base.ts
+index fe63065..38cfdba 100644
+--- a/src/model/series/bars-pane-view-base.ts
++++ b/src/model/series/bars-pane-view-base.ts
+@@ -62,6 +62,6 @@ export abstract class BarsPaneViewBase<TSeriesType extends 'Bar' | 'Candlestick'
+ 	protected _fillRawPoints(): void {
+ 		const colorer = this._series.barColorer();
+ 
+-		this._items = this._series.conflatedBars().rows().map((row: SeriesPlotRow<TSeriesType>) => this._createRawItem(row.index, row, colorer));
++		this._items = this._series.conflatedRows().map((row: SeriesPlotRow<TSeriesType>) => this._createRawItem(row.index, row, colorer));
+ 	}
+ }
+diff --git a/src/model/series/custom-pane-view.ts b/src/model/series/custom-pane-view.ts
+index c4514e6..b9a570a 100644
+--- a/src/model/series/custom-pane-view.ts
++++ b/src/model/series/custom-pane-view.ts
+@@ -161,8 +161,7 @@ export class SeriesCustomPaneView extends SeriesPaneViewBase<
+ 	protected _fillRawPoints(): void {
+ 		const colorer = this._series.barColorer();
+ 		this._items = this._series
+-			.conflatedBars()
+-			.rows()
++			.conflatedRows()
+ 			.map((row: SeriesPlotRow<'Custom'>) => {
+ 				return {
+ 					time: row.index,
+@@ -189,7 +188,7 @@ export class SeriesCustomPaneView extends SeriesPaneViewBase<
+ 				bars: this._items.map(unwrapItemData),
+ 				barSpacing: this._model.timeScale().barSpacing(),
+ 				visibleRange: this._itemsVisibleRange,
+-				conflationFactor: this._model.timeScale().conflationFactor(),
++				conflationFactor: this._series.conflationFactor(),
+ 			},
+ 			this._series.options()
+ 		);
+diff --git a/src/model/series/line-pane-view-base.ts b/src/model/series/line-pane-view-base.ts
+index 87758f1..752d588 100644
+--- a/src/model/series/line-pane-view-base.ts
++++ b/src/model/series/line-pane-view-base.ts
+@@ -41,7 +41,7 @@ export abstract class LinePaneViewBase<
+ 
+ 	protected _fillRawPoints(): void {
+ 		const colorer = this._series.barColorer();
+-		this._items = this._series.conflatedBars().rows().map((row: SeriesPlotRow<TSeriesType>) => {
++		this._items = this._series.conflatedRows().map((row: SeriesPlotRow<TSeriesType>) => {
+ 			const isConflated = (row.originalDataCount ?? 1) > 1;
+ 			let value: BarPrice;
+ 
+diff --git a/src/model/series/series-pane-view-base.ts b/src/model/series/series-pane-view-base.ts
+index ad53c6d..4e84b7b 100644
+--- a/src/model/series/series-pane-view-base.ts
++++ b/src/model/series/series-pane-view-base.ts
+@@ -83,9 +83,7 @@ export abstract class SeriesPaneViewBase<TSeriesType extends SeriesType, ItemTyp
+ 	protected _makeValid(): void {
+ 		// If the conflation setting or factor changed (due to zoom/barSpacing),
+ 		// we must rebuild raw items from series data.
+-		const timeScale = this._model.timeScale();
+-		const conflationEnabled = timeScale.options().enableConflation;
+-		const currentConflationKey = conflationEnabled ? timeScale.conflationFactor() : 0;
++		const currentConflationKey = this._series.conflationFactor();
+ 		if (currentConflationKey !== this._lastConflationKey) {
+ 			this._dataInvalidated = true;
+ 			this._lastConflationKey = currentConflationKey;
+diff --git a/src/model/time-scale.ts b/src/model/time-scale.ts
+index 87b46a0..6a8bd25 100644
+--- a/src/model/time-scale.ts
++++ b/src/model/time-scale.ts
+@@ -6,6 +6,7 @@ import { clamp } from '../helpers/mathex';
+ import { DeepPartial, isInteger, merge } from '../helpers/strict-type-checks';
+ 
+ import { ChartModel } from './chart-model';
++import { CONFLATION_LEVELS, DPR_CONFLATION_THRESHOLD } from './conflation/constants';
+ import { Coordinate } from './coordinate';
+ import { FormattedLabelsCache } from './formatted-labels-cache';
+ import { IHorzScaleBehavior, InternalHorzScaleItem, InternalHorzScaleItemKey } from './ihorz-scale-behavior';
+@@ -312,7 +313,6 @@ export interface ITimeScale {
+ 	options(): Readonly<HorzScaleOptions>;
+ 
+ 	recalculateIndicesWithData(): void;
+-	conflationFactor(): number;
+ 	possibleConflationFactors(): number[];
+ }
+ 
+@@ -346,8 +346,6 @@ export class TimeScale<HorzScaleItem> implements ITimeScale {
+ 
+ 	private _labels: TimeMark[] = [];
+ 
+-	private _conflationFactor: number = 1;
+-
+ 	private readonly _horzScaleBehavior: IHorzScaleBehavior<HorzScaleItem>;
+ 
+ 	public constructor(model: ChartModel<HorzScaleItem>, options: HorzScaleOptions, localizationOptions: LocalizationOptions<HorzScaleItem>, horzScaleBehavior: IHorzScaleBehavior<HorzScaleItem>) {
+@@ -363,7 +361,6 @@ export class TimeScale<HorzScaleItem> implements ITimeScale {
+ 		this._updateDateTimeFormatter();
+ 
+ 		this._tickMarks.setUniformDistribution(options.uniformDistribution);
+-		this._updateConflationFactor();
+ 		this.recalculateIndicesWithData();
+ 	}
+ 
+@@ -412,10 +409,6 @@ export class TimeScale<HorzScaleItem> implements ITimeScale {
+ 
+ 		this._invalidateTickMarks();
+ 		this._updateDateTimeFormatter();
+-		// Recompute conflation factor when options that may affect it change
+-		if (options.enableConflation !== undefined || options.conflationThresholdFactor !== undefined) {
+-			this._updateConflationFactor();
+-		}
+ 		this._optionsApplied.fire();
+ 	}
+ 
+@@ -855,6 +848,26 @@ export class TimeScale<HorzScaleItem> implements ITimeScale {
+ 		this._correctOffset();
+ 	}
+ 
++	public updateAndPreserveViewport(baseIndex: TimePointIndex | null, points?: readonly TimeScalePoint[], firstChangedPointIndex?: number): void {
++		const previous = this._points;
++		const right = this.baseIndex() + this._rightOffset;
++		const hasViewport = !this.isEmpty();
++		if (points !== undefined && firstChangedPointIndex !== undefined) {
++			this.update(points, firstChangedPointIndex);
++			this._invalidateTickMarks();
++		}
++
++		if (!hasViewport || baseIndex === null) {
++			this.setBaseIndex(baseIndex);
++			return;
++		}
++
++		const shift = points === undefined ? 0 : this._viewportAnchorShift(previous, right);
++		this._baseIndexOrNull = baseIndex;
++		this._rightOffset = right + shift - baseIndex;
++		this._visibleRangeInvalidated = true;
++	}
++
+ 	public visibleBarsChanged(): ISubscription {
+ 		return this._visibleBarsChanged;
+ 	}
+@@ -935,41 +948,11 @@ export class TimeScale<HorzScaleItem> implements ITimeScale {
+ 	}
+ 
+ 	/**
+-	 * Returns the current data conflation factor.
+-	 * Factor \> 1 means data points should be conflated for performance.
+-	 */
+-	public conflationFactor(): number {
+-		return this._conflationFactor;
+-	}
+-
+-	/**
+-	 * Provides an array of possible conflations factors based on the current
+-	 * minBarSpacing setting for the chart.
+-	 * @returns Arrays of conflation factors (number of bars to merge)
++	 * Returns the conflation factors to precompute for the minimum bar spacing.
+ 	 */
+ 	public possibleConflationFactors(): number[] {
+-		const devicePixelRatio = window.devicePixelRatio || 1;
+-		const conflationThreshold = 1.0 / devicePixelRatio;
+-		const minBarSpacing = this._options.minBarSpacing;
+-
+-		if (minBarSpacing >= conflationThreshold) {
+-			return [1];
+-		}
+-
+-		// Return all power-of-2 conflation levels that might be used
+-		const factors = [1];
+-		let currentLevel = 2;
+-		const maxLevel = 512;
+-
+-		while (currentLevel <= maxLevel) {
+-			const levelThreshold = conflationThreshold / currentLevel;
+-			if (minBarSpacing < levelThreshold) {
+-				factors.push(currentLevel);
+-			}
+-			currentLevel *= 2;
+-		}
+-
+-		return factors;
++		const threshold = DPR_CONFLATION_THRESHOLD / (window.devicePixelRatio || 1);
++		return CONFLATION_LEVELS.filter((factor: number) => this._options.minBarSpacing < threshold / factor);
+ 	}
+ 
+ 	private _isAllScalingAndScrollingDisabled(): boolean {
+@@ -993,6 +976,24 @@ export class TimeScale<HorzScaleItem> implements ITimeScale {
+ 		return this._points.length === 0 ? null : (this._points.length - 1) as TimePointIndex;
+ 	}
+ 
++	private _viewportAnchorShift(previous: readonly TimeScalePoint[], right: number): number {
++		// Visible range bounds round outwards for rendering. Use on-screen bar
++		// centers here so a point just outside the viewport cannot move the view.
++		const center = right + 0.5;
++		const first = Math.max(0, Math.ceil(center - (this._width - 1) / this._barSpacing));
++		const last = Math.min(previous.length - 1, Math.ceil(center + 1 / this._barSpacing) - 1);
++		for (let i = last; i >= first; --i) {
++			const index = this.timeToIndex(previous[i].time, false);
++			if (index !== null) {
++				return index - i;
++			}
++		}
++
++		const anchor = Math.max(0, last);
++		const nearest = this.timeToIndex(previous[anchor].time, true);
++		return nearest === null ? 0 : nearest - anchor;
++	}
++
+ 	private _rightOffsetForCoordinate(x: Coordinate): number {
+ 		return (this._width - 1 - x) / this._barSpacing;
+ 	}
+@@ -1016,7 +1017,6 @@ export class TimeScale<HorzScaleItem> implements ITimeScale {
+ 		if (oldBarSpacing !== this._barSpacing) {
+ 			this._visibleRangeInvalidated = true;
+ 			this._resetTimeMarksCache();
+-			this._updateConflationFactor();
+ 		}
+ 	}
+ 
+@@ -1069,34 +1069,6 @@ export class TimeScale<HorzScaleItem> implements ITimeScale {
+ 		return this._options.minBarSpacing;
+ 	}
+ 
+-	/**
+-	 * Updates the conflation factor based on current bar spacing using DPR-aware power-of-2 calculation with optional smoothing factor.
+-	 * The smoothing factor allows intentional over-conflation for smoother appearance in small charts and sparklines.
+-	 */
+-	private _updateConflationFactor(): void {
+-		if (!this._options.enableConflation) {
+-			this._conflationFactor = 1;
+-			return;
+-		}
+-
+-		// Use DPR-aware threshold calculation with smoothing factor
+-		const devicePixelRatio = window.devicePixelRatio || 1;
+-		const smoothingFactor = this._options.conflationThresholdFactor ?? 1;
+-		const adjustedThreshold = (1.0 / devicePixelRatio) * smoothingFactor;
+-
+-		if (this._barSpacing >= adjustedThreshold) {
+-			this._conflationFactor = 1;
+-			return;
+-		}
+-
+-		// Calculate conflation level as power of 2
+-		const ratio = adjustedThreshold / this._barSpacing;
+-		const conflationLevel = Math.pow(2, Math.floor(Math.log2(ratio)));
+-
+-		// Ensure we don't exceed maximum conflation level (512)
+-		this._conflationFactor = Math.min(conflationLevel, 512);
+-	}
+-
+ 	private _correctOffset(): void {
+ 		// block scrolling of to past
+ 		const minRightOffset = this._minRightOffset();

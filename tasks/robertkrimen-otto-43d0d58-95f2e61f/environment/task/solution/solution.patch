@@ -1,0 +1,1952 @@
+diff --git a/README.md b/README.md
+index fa21eb9..61b6309 100644
+--- a/README.md
++++ b/README.md
+@@ -168,7 +168,6 @@ For more information: [underscore](http://github.com/robertkrimen/otto/tree/mast
+ 
+ The following are some limitations with otto:
+ 
+-* `use strict` will parse, but does nothing.
+ * The regular expression engine ([re2/regexp](https://pkg.go.dev/regexp)) is not fully compatible with the ECMA5 specification.
+ * Otto targets ES5. Some ES6 features e.g. Typed Arrays are not supported, PR's to add functionality are always welcome.
+ 
+diff --git a/ast/node.go b/ast/node.go
+index ae9e63b..795cfd6 100644
+--- a/ast/node.go
++++ b/ast/node.go
+@@ -230,6 +230,7 @@ type FunctionLiteral struct {
+ 	Source          string
+ 	DeclarationList []Declaration
+ 	Function        file.Idx
++	Strict          bool // The function body is strict mode code.
+ }
+ 
+ // Idx0 implements Node.
+@@ -949,8 +950,10 @@ func (*VariableDeclaration) declaration() {}
+ type Program struct {
+ 	File            *file.File
+ 	Comments        CommentMap
++	ParseError      error // The parser's error when the program is incomplete or invalid.
+ 	Body            []Statement
+ 	DeclarationList []Declaration
++	Strict          bool // The program is strict mode code.
+ }
+ 
+ // Idx0 implements Node.
+diff --git a/builtin.go b/builtin.go
+index bfb1562..d8752d1 100644
+--- a/builtin.go
++++ b/builtin.go
+@@ -10,6 +10,8 @@ import (
+ 	"strings"
+ 	"unicode/utf16"
+ 	"unicode/utf8"
++
++	"github.com/robertkrimen/otto/parser"
+ )
+ 
+ // Global.
+@@ -19,13 +21,29 @@ func builtinGlobalEval(call FunctionCall) Value {
+ 		return src
+ 	}
+ 	rt := call.runtime
+-	program := rt.cmplParseOrThrow(src.string(), nil)
++	var mode parser.Mode
++	if call.eval && rt.scope.strict {
++		mode = parser.StrictMode
++	}
++	program, err := parser.ParseFile(nil, "", src.string(), mode)
++	rt.parseThrow(err)
++
+ 	if !call.eval {
+-		// Not a direct call to eval, so we enter the global ExecutionContext
+ 		rt.enterGlobalScope()
+ 		defer rt.leaveScope()
+ 	}
+-	returnValue := rt.cmplEvaluateNodeProgram(program, true)
++	scope := rt.scope
++	lexical, variable, eval := scope.lexical, scope.variable, scope.eval
++	defer func() {
++		scope.lexical, scope.variable, scope.eval = lexical, variable, eval
++	}()
++	if program.Strict {
++		local := rt.newDeclarationStash(lexical)
++		scope.lexical, scope.variable = local, local
++	}
++	scope.eval = true
++
++	returnValue := rt.cmplEvaluateNodeProgram(cmplParse(program), true)
+ 	if returnValue.isEmpty() {
+ 		return Value{}
+ 	}
+diff --git a/builtin_function.go b/builtin_function.go
+index 4149ce4..61a1cdc 100644
+--- a/builtin_function.go
++++ b/builtin_function.go
+@@ -40,7 +40,6 @@ func builtinNewFunctionNative(rt *runtime, argumentList []Value) *object {
+ 		body = argumentList[count-1].string()
+ 	}
+ 
+-	// FIXME
+ 	function, err := parser.ParseFunction(parameterList, body)
+ 	rt.parseThrow(err) // Will panic/throw appropriately
+ 	cmpl := compiler{}
+@@ -68,10 +67,6 @@ func builtinFunctionApply(call FunctionCall) Value {
+ 		panic(call.runtime.panicTypeError("Function.apply %q is not callable", call.This))
+ 	}
+ 	this := call.Argument(0)
+-	if this.IsUndefined() {
+-		// FIXME Not ECMA5
+-		this = objectValue(call.runtime.globalObject)
+-	}
+ 	argumentList := call.Argument(1)
+ 	switch argumentList.kind {
+ 	case valueUndefined, valueNull:
+@@ -97,10 +92,6 @@ func builtinFunctionCall(call FunctionCall) Value {
+ 	}
+ 	thisObject := call.thisObject()
+ 	this := call.Argument(0)
+-	if this.IsUndefined() {
+-		// FIXME Not ECMA5
+-		this = objectValue(call.runtime.globalObject)
+-	}
+ 	if len(call.ArgumentList) >= 1 {
+ 		return thisObject.call(this, call.ArgumentList[1:], false, nativeFrame)
+ 	}
+@@ -116,10 +107,6 @@ func builtinFunctionBind(call FunctionCall) Value {
+ 
+ 	this := call.Argument(0)
+ 	argumentList := call.slice(1)
+-	if this.IsUndefined() {
+-		// FIXME Do this elsewhere?
+-		this = objectValue(call.runtime.globalObject)
+-	}
+ 
+ 	return objectValue(call.runtime.newBoundFunction(targetObject, this, argumentList))
+ }
+diff --git a/builtin_number.go b/builtin_number.go
+index acdeb50..713fc9e 100644
+--- a/builtin_number.go
++++ b/builtin_number.go
+@@ -4,6 +4,7 @@ import (
+ 	"math"
+ 	"strconv"
+ 
++	jsnumber "github.com/robertkrimen/otto/internal/number"
+ 	"golang.org/x/text/language"
+ 	"golang.org/x/text/message"
+ 	"golang.org/x/text/number"
+@@ -57,7 +58,7 @@ func builtinNumberToFixed(call FunctionCall) Value {
+ 		return stringValue("NaN")
+ 	}
+ 	if value := call.This.float64(); math.Abs(value) >= 1e21 {
+-		return stringValue(floatToString(value, 64))
++		return stringValue(jsnumber.ToString(value, 64))
+ 	}
+ 	return stringValue(strconv.FormatFloat(call.This.float64(), 'f', int(precision), 64))
+ }
+diff --git a/builtin_regexp.go b/builtin_regexp.go
+index 0430344..e5f6db6 100644
+--- a/builtin_regexp.go
++++ b/builtin_regexp.go
+@@ -41,7 +41,10 @@ func builtinRegExpToString(call FunctionCall) Value {
+ }
+ 
+ func builtinRegExpExec(call FunctionCall) Value {
+-	thisObject := call.thisObject()
++	thisObject := call.This.object()
++	if thisObject == nil || thisObject.class != classRegExpName {
++		panic(call.runtime.panicTypeError("Calling RegExp.exec on a non-RegExp object"))
++	}
+ 	target := call.Argument(0).string()
+ 	match, result := execRegExp(thisObject, target)
+ 	if !match {
+diff --git a/builtin_string.go b/builtin_string.go
+index 48ef203..e44514b 100644
+--- a/builtin_string.go
++++ b/builtin_string.go
+@@ -45,7 +45,7 @@ func builtinStringFromCharCode(call FunctionCall) Value {
+ func builtinStringCharAt(call FunctionCall) Value {
+ 	checkObjectCoercible(call.runtime, call.This)
+ 	idx := int(call.Argument(0).number().int64)
+-	chr := stringAt(call.This.object().stringValue(), idx)
++	chr := stringAt(newStringObject(call.This.string()), idx)
+ 	if chr == utf8.RuneError {
+ 		return stringValue("")
+ 	}
+@@ -55,7 +55,7 @@ func builtinStringCharAt(call FunctionCall) Value {
+ func builtinStringCharCodeAt(call FunctionCall) Value {
+ 	checkObjectCoercible(call.runtime, call.This)
+ 	idx := int(call.Argument(0).number().int64)
+-	chr := stringAt(call.This.object().stringValue(), idx)
++	chr := stringAt(newStringObject(call.This.string()), idx)
+ 	if chr == utf8.RuneError {
+ 		return NaNValue()
+ 	}
+diff --git a/clone.go b/clone.go
+index edc2845..17c2e44 100644
+--- a/clone.go
++++ b/clone.go
+@@ -32,7 +32,7 @@ func (rt *runtime) clone() *runtime {
+ 	}
+ 
+ 	globalObject := c.object(rt.globalObject)
+-	out.globalStash = out.newObjectStash(globalObject, nil)
++	out.globalStash = c.stash(rt.globalStash).(*objectStash)
+ 	out.globalObject = globalObject
+ 	out.global = global{
+ 		c.object(rt.global.Object),
+@@ -70,7 +70,8 @@ func (rt *runtime) clone() *runtime {
+ 		c.object(rt.global.URIErrorPrototype),
+ 	}
+ 
+-	out.eval = out.globalObject.property["eval"].value.(Value).value.(*object)
++	out.eval = c.object(rt.eval)
++	out.throwTypeError = c.object(rt.throwTypeError)
+ 	out.globalObject.prototype = out.global.ObjectPrototype
+ 
+ 	// Not sure if this is necessary, but give some help to the GC
+diff --git a/cmpl_evaluate.go b/cmpl_evaluate.go
+index a29b7d8..651f512 100644
+--- a/cmpl_evaluate.go
++++ b/cmpl_evaluate.go
+@@ -1,58 +1,41 @@
+ package otto
+ 
+-import (
+-	"strconv"
+-)
+-
+-func (rt *runtime) cmplEvaluateNodeProgram(node *nodeProgram, eval bool) Value {
+-	if !eval {
++func (rt *runtime) cmplEvaluateNodeProgram(node *nodeProgram, inScope bool) Value {
++	if !inScope {
+ 		rt.enterGlobalScope()
+ 		defer rt.leaveScope()
++	} else {
++		// The Go Eval API can execute in an existing frame.
++		scope := rt.scope
++		strict, frame := scope.strict, scope.frame
++		defer func() {
++			scope.strict, scope.frame = strict, frame
++		}()
+ 	}
++	rt.scope.strict = node.strict
++	rt.scope.frame.file = node.file
+ 	rt.cmplFunctionDeclaration(node.functionList)
+ 	rt.cmplVariableDeclaration(node.varList)
+-	rt.scope.frame.file = node.file
+ 	return rt.cmplEvaluateNodeStatementList(node.body)
+ }
+ 
+ func (rt *runtime) cmplCallNodeFunction(function *object, stash *fnStash, node *nodeFunctionLiteral, argumentList []Value) Value {
+-	indexOfParameterName := make([]string, len(argumentList))
+-	// function(abc, def, ghi)
+-	// indexOfParameterName[0] = "abc"
+-	// indexOfParameterName[1] = "def"
+-	// indexOfParameterName[2] = "ghi"
+-	// ...
+-
+-	argumentsFound := false
+ 	for index, name := range node.parameterList {
+-		if name == "arguments" {
+-			argumentsFound = true
+-		}
+-		value := Value{}
+-		if index < len(argumentList) {
+-			value = argumentList[index]
+-			indexOfParameterName[index] = name
+-		}
+-		// strict = false
+-		rt.scope.lexical.setValue(name, value, false)
++		stash.setValue(name, valueOfArrayIndex(argumentList, index), node.strict)
+ 	}
+ 
+-	if !argumentsFound {
+-		arguments := rt.newArgumentsObject(indexOfParameterName, stash, len(argumentList))
+-		arguments.defineProperty("callee", objectValue(function), 0o101, false)
++	rt.cmplFunctionDeclaration(node.functionList)
++
++	if !stash.hasBinding("arguments") {
++		arguments := rt.newArgumentsObject(function, node, stash, argumentList)
+ 		stash.arguments = arguments
+-		// strict = false
+-		rt.scope.lexical.setValue("arguments", objectValue(arguments), false)
+-		for index := range argumentList {
+-			if index < len(node.parameterList) {
+-				continue
+-			}
+-			indexAsString := strconv.FormatInt(int64(index), 10)
+-			arguments.defineProperty(indexAsString, argumentList[index], 0o111, false)
++		if node.strict {
++			stash.createImmutableBinding("arguments", objectValue(arguments))
++		} else {
++			stash.createBinding("arguments", false, objectValue(arguments))
+ 		}
+ 	}
+ 
+-	rt.cmplFunctionDeclaration(node.functionList)
+ 	rt.cmplVariableDeclaration(node.varList)
+ 
+ 	result := rt.cmplEvaluateNodeStatement(node.body)
+@@ -70,13 +53,25 @@ func (rt *runtime) cmplFunctionDeclaration(list []*nodeFunctionLiteral) {
+ 
+ 	for _, function := range list {
+ 		name := function.name
+-		value := rt.cmplEvaluateNodeExpression(function)
++		value := objectValue(rt.newNodeFunction(function, executionContext.lexical))
+ 		if !stash.hasBinding(name) {
+ 			stash.createBinding(name, eval, value)
+-		} else {
+-			// TODO 10.5.5.e
+-			stash.setBinding(name, value, false) // TODO strict
++			continue
++		}
++		if stash == rt.globalStash {
++			// 10.5.5.e governs redeclaration of an existing global property.
++			prop := rt.globalObject.getProperty(name)
++			if prop.configurable() {
++				mode := propertyMode(0o110)
++				if eval {
++					mode = 0o111
++				}
++				rt.globalObject.defineProperty(name, Value{}, mode, true)
++			} else if prop.isAccessorDescriptor() || !prop.writable() || !prop.enumerable() {
++				panic(rt.panicTypeError("Cannot redeclare global property %q", name))
++			}
+ 		}
++		stash.setBinding(name, value, executionContext.strict)
+ 	}
+ }
+ 
+@@ -87,7 +82,7 @@ func (rt *runtime) cmplVariableDeclaration(list []string) {
+ 
+ 	for _, name := range list {
+ 		if !stash.hasBinding(name) {
+-			stash.createBinding(name, eval, Value{}) // TODO strict?
++			stash.createBinding(name, eval, Value{})
+ 		}
+ 	}
+ }
+diff --git a/cmpl_evaluate_expression.go b/cmpl_evaluate_expression.go
+index 69c673a..32e2ce4 100644
+--- a/cmpl_evaluate_expression.go
++++ b/cmpl_evaluate_expression.go
+@@ -48,28 +48,16 @@ func (rt *runtime) cmplEvaluateNodeExpression(node nodeExpression) Value {
+ 		return rt.cmplEvaluateNodeDotExpression(node)
+ 
+ 	case *nodeFunctionLiteral:
+-		local := rt.scope.lexical
+-		if node.name != "" {
+-			local = rt.newDeclarationStash(local)
++		if node.name == "" {
++			return objectValue(rt.newNodeFunction(node, rt.scope.lexical))
+ 		}
+-
++		local := rt.newDeclarationStash(rt.scope.lexical)
+ 		value := objectValue(rt.newNodeFunction(node, local))
+-		if node.name != "" {
+-			local.createBinding(node.name, false, value)
+-		}
++		local.createImmutableBinding(node.name, value)
+ 		return value
+ 
+ 	case *nodeIdentifier:
+-		name := node.name
+-		// TODO Should be true or false (strictness) depending on context
+-		// getIdentifierReference should not return nil, but we check anyway and panic
+-		// so as not to propagate the nil into something else
+-		reference := getIdentifierReference(rt, rt.scope.lexical, name, false, at(node.idx))
+-		if reference == nil {
+-			// Should never get here!
+-			panic(hereBeDragons("referenceError == nil: " + name))
+-		}
+-		return toValue(reference)
++		return toValue(rt.getIdentifierReference(node.name, at(node.idx)))
+ 
+ 	case *nodeLiteral:
+ 		return node.value
+@@ -87,7 +75,7 @@ func (rt *runtime) cmplEvaluateNodeExpression(node nodeExpression) Value {
+ 		return rt.cmplEvaluateNodeSequenceExpression(node)
+ 
+ 	case *nodeThisExpression:
+-		return objectValue(rt.scope.this)
++		return rt.scope.this
+ 
+ 	case *nodeUnaryExpression:
+ 		return rt.cmplEvaluateNodeUnaryExpression(node)
+@@ -117,15 +105,17 @@ func (rt *runtime) cmplEvaluateNodeArrayLiteral(node *nodeArrayLiteral) Value {
+ 
+ func (rt *runtime) cmplEvaluateNodeAssignExpression(node *nodeAssignExpression) Value {
+ 	left := rt.cmplEvaluateNodeExpression(node.left)
+-	right := rt.cmplEvaluateNodeExpression(node.right)
+-	rightValue := right.resolve()
++	var leftValue Value
++	if node.operator != token.ASSIGN {
++		leftValue = left.resolve()
++	}
+ 
+-	result := rightValue
++	result := rt.cmplEvaluateNodeExpression(node.right).resolve()
+ 	if node.operator != token.ASSIGN {
+-		result = rt.calculateBinaryExpression(node.operator, left, rightValue)
++		result = rt.calculateBinaryExpression(node.operator, leftValue, result)
+ 	}
+ 
+-	rt.putValue(left.reference(), result)
++	left.reference().putValue(result)
+ 
+ 	return result
+ }
+@@ -166,17 +156,13 @@ func (rt *runtime) cmplEvaluateNodeBracketExpression(node *nodeBracketExpression
+ 	member := rt.cmplEvaluateNodeExpression(node.member)
+ 	memberValue := member.resolve()
+ 
+-	// TODO Pass in base value as-is, and defer toObject till later?
+-	obj, err := rt.objectCoerce(targetValue)
+-	if err != nil {
+-		panic(rt.panicTypeError("Cannot access member %q of %s", memberValue.string(), err, at(node.idx)))
+-	}
+-	return toValue(newPropertyReference(rt, obj, memberValue.string(), false, at(node.idx)))
++	return toValue(rt.newPropertyReference(targetValue, memberValue.string(), at(node.idx)))
+ }
+ 
+ func (rt *runtime) cmplEvaluateNodeCallExpression(node *nodeCallExpression, withArgumentList []interface{}) Value {
+ 	this := Value{}
+ 	callee := rt.cmplEvaluateNodeExpression(node.callee)
++	vl := callee.resolve()
+ 
+ 	argumentList := []Value{}
+ 	if withArgumentList != nil {
+@@ -193,12 +179,14 @@ func (rt *runtime) cmplEvaluateNodeCallExpression(node *nodeCallExpression, with
+ 		switch rf := rf.(type) {
+ 		case *propertyReference:
+ 			name = rf.name
+-			this = objectValue(rf.base)
+-			eval = rf.name == "eval" // Possible direct eval
++			this = rf.base
+ 		case *stashReference:
+-			// TODO ImplicitThisValue
+ 			name = rf.name
+ 			eval = rf.name == "eval" // Possible direct eval
++			// Only a with environment supplies an implicit receiver.
++			if stash, ok := rf.base.(*objectStash); ok && stash.outer() != nil {
++				this = objectValue(stash.object)
++			}
+ 		default:
+ 			// FIXME?
+ 			panic(rt.panicTypeError("unexpected callee type %T to node call expression", rf))
+@@ -220,7 +208,6 @@ func (rt *runtime) cmplEvaluateNodeCallExpression(node *nodeCallExpression, with
+ 		file:   rt.scope.frame.file,
+ 	}
+ 
+-	vl := callee.resolve()
+ 	if !vl.IsFunction() {
+ 		if name == "" {
+ 			// FIXME Maybe typeof?
+@@ -238,20 +225,14 @@ func (rt *runtime) cmplEvaluateNodeConditionalExpression(node *nodeConditionalEx
+ 	test := rt.cmplEvaluateNodeExpression(node.test)
+ 	testValue := test.resolve()
+ 	if testValue.bool() {
+-		return rt.cmplEvaluateNodeExpression(node.consequent)
++		return rt.cmplEvaluateNodeExpression(node.consequent).resolve()
+ 	}
+-	return rt.cmplEvaluateNodeExpression(node.alternate)
++	return rt.cmplEvaluateNodeExpression(node.alternate).resolve()
+ }
+ 
+ func (rt *runtime) cmplEvaluateNodeDotExpression(node *nodeDotExpression) Value {
+-	target := rt.cmplEvaluateNodeExpression(node.left)
+-	targetValue := target.resolve()
+-	// TODO Pass in base value as-is, and defer toObject till later?
+-	obj, err := rt.objectCoerce(targetValue)
+-	if err != nil {
+-		panic(rt.panicTypeError("Cannot access member %q of %s", node.identifier, err, at(node.idx)))
+-	}
+-	return toValue(newPropertyReference(rt, obj, node.identifier, false, at(node.idx)))
++	target := rt.cmplEvaluateNodeExpression(node.left).resolve()
++	return toValue(rt.newPropertyReference(target, node.identifier, at(node.idx)))
+ }
+ 
+ func (rt *runtime) cmplEvaluateNodeNewExpression(node *nodeNewExpression) Value {
+@@ -374,13 +355,13 @@ func (rt *runtime) cmplEvaluateNodeUnaryExpression(node *nodeUnaryExpression) Va
+ 			// Postfix++
+ 			oldValue := targetValue.float64()
+ 			newValue := float64Value(+1 + oldValue)
+-			rt.putValue(target.reference(), newValue)
++			target.reference().putValue(newValue)
+ 			return float64Value(oldValue)
+ 		}
+ 
+ 		// ++Prefix
+ 		newValue := float64Value(+1 + targetValue.float64())
+-		rt.putValue(target.reference(), newValue)
++		target.reference().putValue(newValue)
+ 		return newValue
+ 	case token.DECREMENT:
+ 		targetValue := target.resolve()
+@@ -388,13 +369,13 @@ func (rt *runtime) cmplEvaluateNodeUnaryExpression(node *nodeUnaryExpression) Va
+ 			// Postfix--
+ 			oldValue := targetValue.float64()
+ 			newValue := float64Value(-1 + oldValue)
+-			rt.putValue(target.reference(), newValue)
++			target.reference().putValue(newValue)
+ 			return float64Value(oldValue)
+ 		}
+ 
+ 		// --Prefix
+ 		newValue := float64Value(-1 + targetValue.float64())
+-		rt.putValue(target.reference(), newValue)
++		target.reference().putValue(newValue)
+ 		return newValue
+ 	case token.VOID:
+ 		target.resolve() // FIXME Side effect?
+@@ -433,12 +414,11 @@ func (rt *runtime) cmplEvaluateNodeUnaryExpression(node *nodeUnaryExpression) Va
+ 
+ func (rt *runtime) cmplEvaluateNodeVariableExpression(node *nodeVariableExpression) Value {
+ 	if node.initializer != nil {
+-		// FIXME If reference is nil
+-		left := getIdentifierReference(rt, rt.scope.lexical, node.name, false, at(node.idx))
++		left := rt.getIdentifierReference(node.name, at(node.idx))
+ 		right := rt.cmplEvaluateNodeExpression(node.initializer)
+ 		rightValue := right.resolve()
+ 
+-		rt.putValue(left, rightValue)
++		left.putValue(rightValue)
+ 	}
+ 	return stringValue(node.name)
+ }
+diff --git a/cmpl_evaluate_statement.go b/cmpl_evaluate_statement.go
+index 724120a..9ffe545 100644
+--- a/cmpl_evaluate_statement.go
++++ b/cmpl_evaluate_statement.go
+@@ -172,6 +172,12 @@ func (rt *runtime) cmplEvaluateNodeForInStatement(node *nodeForInStatement) Valu
+ 	labels := append(rt.labels, "") //nolint:gocritic
+ 	rt.labels = nil
+ 
++	into := node.into
++	if variable, ok := into.(*nodeVariableExpression); ok {
++		rt.cmplEvaluateNodeVariableExpression(variable)
++		into = &nodeIdentifier{name: variable.name, idx: variable.idx}
++	}
++
+ 	source := rt.cmplEvaluateNodeExpression(node.source)
+ 	sourceValue := source.resolve()
+ 
+@@ -182,7 +188,6 @@ func (rt *runtime) cmplEvaluateNodeForInStatement(node *nodeForInStatement) Valu
+ 
+ 	sourceObject := rt.toObject(sourceValue)
+ 
+-	into := node.into
+ 	body := node.body
+ 
+ 	result := emptyValue
+@@ -190,14 +195,8 @@ func (rt *runtime) cmplEvaluateNodeForInStatement(node *nodeForInStatement) Valu
+ 	for obj != nil {
+ 		enumerateValue := emptyValue
+ 		obj.enumerate(false, func(name string) bool {
+-			into := rt.cmplEvaluateNodeExpression(into)
+-			// In the case of: for (var abc in def) ...
+-			if into.reference() == nil {
+-				identifier := into.string()
+-				// TODO Should be true or false (strictness) depending on context
+-				into = toValue(getIdentifierReference(rt, rt.scope.lexical, identifier, false, -1))
+-			}
+-			rt.putValue(into.reference(), stringValue(name))
++			reference := rt.cmplEvaluateNodeExpression(into).reference()
++			reference.putValue(stringValue(name))
+ 			for _, node := range body {
+ 				value := rt.cmplEvaluateNodeStatement(node)
+ 				switch value.kind {
+diff --git a/cmpl_parse.go b/cmpl_parse.go
+index d3fe8da..1fd0c3e 100644
+--- a/cmpl_parse.go
++++ b/cmpl_parse.go
+@@ -95,6 +95,7 @@ func (cmpl *compiler) parseExpression(expr ast.Expression) nodeExpression {
+ 			body:   cmpl.parseStatement(expr.Body),
+ 			source: expr.Source,
+ 			file:   cmpl.file,
++			strict: expr.Strict,
+ 		}
+ 		if expr.ParameterList != nil {
+ 			list := expr.ParameterList.List
+@@ -369,8 +370,9 @@ func cmplParse(in *ast.Program) *nodeProgram {
+ 
+ func (cmpl *compiler) parse() *nodeProgram {
+ 	out := &nodeProgram{
+-		body: make([]nodeStatement, len(cmpl.program.Body)),
+-		file: cmpl.program.File,
++		body:   make([]nodeStatement, len(cmpl.program.Body)),
++		file:   cmpl.program.File,
++		strict: cmpl.program.Strict,
+ 	}
+ 	for i, value := range cmpl.program.Body {
+ 		out.body[i] = cmpl.parseStatement(value)
+@@ -395,6 +397,7 @@ type nodeProgram struct {
+ 	body         []nodeStatement
+ 	varList      []string
+ 	functionList []*nodeFunctionLiteral
++	strict       bool
+ }
+ 
+ type node interface{}
+@@ -453,6 +456,7 @@ type (
+ 		parameterList []string
+ 		varList       []string
+ 		functionList  []*nodeFunctionLiteral
++		strict        bool
+ 	}
+ 
+ 	nodeIdentifier struct {
+diff --git a/global.go b/global.go
+index a46e6bc..1a7d6b9 100644
+--- a/global.go
++++ b/global.go
+@@ -51,6 +51,7 @@ func newContext() *runtime {
+ 
+ 	rt.eval = rt.globalObject.property["eval"].value.(Value).value.(*object)
+ 	rt.globalObject.prototype = rt.global.ObjectPrototype
++	rt.throwTypeError = rt.newThrowTypeErrorFunction()
+ 
+ 	return rt
+ }
+diff --git a/internal/number/string.go b/internal/number/string.go
+new file mode 100644
+index 0000000..d32025d
+--- /dev/null
++++ b/internal/number/string.go
+@@ -0,0 +1,26 @@
++package number
++
++import (
++	"math"
++	"regexp"
++	"strconv"
++)
++
++var matchLeadingZeroExponent = regexp.MustCompile("([eE][+-])0+([1-9])")
++
++// ToString formats a number using the ECMAScript decimal notation thresholds.
++func ToString(value float64, bitsize int) string {
++	switch {
++	case value == 0:
++		return "0"
++	case math.IsInf(value, 1):
++		return "Infinity"
++	case math.IsInf(value, -1):
++		return "-Infinity"
++	}
++	abs := math.Abs(value)
++	if abs >= 1e21 || abs < 1e-6 {
++		return matchLeadingZeroExponent.ReplaceAllString(strconv.FormatFloat(value, 'e', -1, bitsize), "$1$2")
++	}
++	return strconv.FormatFloat(value, 'f', -1, bitsize)
++}
+diff --git a/object_class.go b/object_class.go
+index e77ad8d..58f4725 100644
+--- a/object_class.go
++++ b/object_class.go
+@@ -187,7 +187,11 @@ func objectGetProperty(obj *object, name string) *property {
+ // 8.12.3.
+ func objectGet(obj *object, name string) Value {
+ 	if prop := obj.getProperty(name); prop != nil {
+-		return prop.get(obj)
++		value := prop.get(objectValue(obj))
++		if name == "caller" && obj.class == classFunctionName && value.isStrictFunction() {
++			panic(obj.runtime.panicTypeError("Cannot access a strict mode caller"))
++		}
++		return value
+ 	}
+ 	return Value{}
+ }
+diff --git a/otto.go b/otto.go
+index 31b7e30..9639db1 100644
+--- a/otto.go
++++ b/otto.go
+@@ -128,7 +128,6 @@ For more information: http://github.com/robertkrimen/otto/tree/master/underscore
+ 
+ The following are some limitations with otto:
+ 
+-  - "use strict" will parse, but does nothing.
+   - The regular expression engine (re2/regexp) is not fully compatible with the ECMA5 specification.
+   - Otto targets ES5. ES6 features (eg: Typed Arrays) are not supported.
+ 
+@@ -290,6 +289,7 @@ func Run(src interface{}) (*Otto, Value, error) {
+ // src may also be a Script.
+ //
+ // src may also be a Program, but if the AST has been modified, then runtime behavior is undefined.
++// A partially parsed Program returns its original parse error.
+ func (o Otto) Run(src interface{}) (Value, error) {
+ 	value, err := o.runtime.cmplRun(src, nil)
+ 	if !value.safe() {
+@@ -481,7 +481,7 @@ func (o Otto) ContextSkip(limit int, skipNative bool) Context {
+ 	}
+ 
+ 	// Get the current scope this Value
+-	ctx.This = objectValue(curScope.this)
++	ctx.This = curScope.this
+ 
+ 	// Build stacktrace (up to 10 levels deep)
+ 	ctx.Symbols = make(map[string]Value)
+diff --git a/parser/expression.go b/parser/expression.go
+index 2c8e299..522c30c 100644
+--- a/parser/expression.go
++++ b/parser/expression.go
+@@ -5,6 +5,7 @@ import (
+ 
+ 	"github.com/robertkrimen/otto/ast"
+ 	"github.com/robertkrimen/otto/file"
++	"github.com/robertkrimen/otto/internal/number"
+ 	"github.com/robertkrimen/otto/token"
+ )
+ 
+@@ -33,13 +34,8 @@ func (p *parser) parsePrimaryExpression() ast.Expression {
+ 	switch p.token {
+ 	case token.IDENTIFIER:
+ 		p.next()
+-		if len(literal) > 1 {
+-			tkn, strict := token.IsKeyword(literal)
+-			if tkn == token.KEYWORD {
+-				if !strict {
+-					p.error(idx, "Unexpected reserved word")
+-				}
+-			}
++		if p.scope.strict {
++			p.checkStrictIdentifier(idx, literal)
+ 		}
+ 		return &ast.Identifier{
+ 			Name: literal,
+@@ -69,6 +65,9 @@ func (p *parser) parsePrimaryExpression() ast.Expression {
+ 		}
+ 	case token.STRING:
+ 		p.next()
++		if p.scope.strict {
++			p.checkStrictString(idx, literal)
++		}
+ 		value, err := parseStringLiteral(literal[1 : len(literal)-1])
+ 		if err != nil {
+ 			p.error(idx, err.Error())
+@@ -80,6 +79,9 @@ func (p *parser) parsePrimaryExpression() ast.Expression {
+ 		}
+ 	case token.NUMBER:
+ 		p.next()
++		if p.scope.strict {
++			p.checkStrictNumber(idx, literal)
++		}
+ 		value, err := parseNumberLiteral(literal)
+ 		if err != nil {
+ 			p.error(idx, err.Error())
+@@ -179,6 +181,9 @@ func (p *parser) parseVariableDeclaration(declarationList *[]*ast.VariableExpres
+ 
+ 	literal := p.literal
+ 	idx := p.idx
++	if p.scope.strict {
++		p.checkStrictBinding(idx, literal)
++	}
+ 	p.next()
+ 	node := &ast.VariableExpression{
+ 		Name: literal,
+@@ -242,14 +247,27 @@ func (p *parser) parseObjectPropertyKey() (string, string) {
+ 	case token.IDENTIFIER:
+ 		value = literal
+ 	case token.NUMBER:
+-		var err error
+-		_, err = parseNumberLiteral(literal)
++		if p.scope.strict {
++			p.checkStrictNumber(idx, literal)
++		}
++		num, err := parseNumberLiteral(literal)
+ 		if err != nil {
+ 			p.error(idx, err.Error())
++		} else if p.scope.strict {
++			switch num := num.(type) {
++			case int64:
++				value = number.ToString(float64(num), 64)
++			case float64:
++				value = number.ToString(num, 64)
++			}
+ 		} else {
++			// Sloppy code retains the legacy spelling of numeric keys.
+ 			value = literal
+ 		}
+ 	case token.STRING:
++		if p.scope.strict {
++			p.checkStrictString(idx, literal)
++		}
+ 		var err error
+ 		value, err = parseStringLiteral(literal[1 : len(literal)-1])
+ 		if err != nil {
+@@ -266,34 +284,26 @@ func (p *parser) parseObjectPropertyKey() (string, string) {
+ 
+ func (p *parser) parseObjectProperty() ast.Property {
+ 	literal, value := p.parseObjectPropertyKey()
+-	if literal == "get" && p.token != token.COLON {
++	if (literal == "get" || literal == "set") && p.token != token.COLON {
+ 		idx := p.idx
+ 		_, value = p.parseObjectPropertyKey()
+ 		parameterList := p.parseFunctionParameterList()
+-
+ 		node := &ast.FunctionLiteral{
+ 			Function:      idx,
+ 			ParameterList: parameterList,
+ 		}
+ 		p.parseFunctionBlock(node)
+-		return ast.Property{
+-			Key:   value,
+-			Kind:  "get",
+-			Value: node,
+-		}
+-	} else if literal == "set" && p.token != token.COLON {
+-		idx := p.idx
+-		_, value = p.parseObjectPropertyKey()
+-		parameterList := p.parseFunctionParameterList()
+-
+-		node := &ast.FunctionLiteral{
+-			Function:      idx,
+-			ParameterList: parameterList,
++		if node.Strict {
++			if literal == "get" && len(parameterList.List) != 0 {
++				p.error(parameterList.Opening, "Getter must have no parameters")
++			}
++			if literal == "set" && len(parameterList.List) != 1 {
++				p.error(parameterList.Opening, "Setter must have one parameter")
++			}
+ 		}
+-		p.parseFunctionBlock(node)
+ 		return ast.Property{
+ 			Key:   value,
+-			Kind:  "set",
++			Kind:  literal,
+ 			Value: node,
+ 		}
+ 	}
+@@ -316,10 +326,37 @@ func (p *parser) parseObjectProperty() ast.Property {
+ }
+ 
+ func (p *parser) parseObjectLiteral() ast.Expression {
++	const (
++		dataProperty = 1 << iota
++		getterProperty
++		setterProperty
++	)
+ 	var value []ast.Property
++	var seen map[string]uint8
++	if p.scope.strict {
++		seen = make(map[string]uint8)
++	}
+ 	idx0 := p.expect(token.LEFT_BRACE)
+ 	for p.token != token.RIGHT_BRACE && p.token != token.EOF {
+-		value = append(value, p.parseObjectProperty())
++		idx := p.idx
++		property := p.parseObjectProperty()
++		value = append(value, property)
++		if seen != nil {
++			previous := seen[property.Key]
++			var kind uint8
++			switch property.Kind {
++			case "get":
++				kind = getterProperty
++			case "set":
++				kind = setterProperty
++			default:
++				kind = dataProperty
++			}
++			if previous&kind != 0 || (previous != 0 && (previous&dataProperty != 0 || kind == dataProperty)) {
++				p.error(idx, "Conflicting definitions for property %q in strict mode", property.Key)
++			}
++			seen[property.Key] = previous | kind
++		}
+ 		if p.token == token.COMMA {
+ 			if p.mode&StoreComments != 0 {
+ 				p.comments.Unset()
+@@ -571,6 +608,7 @@ func (p *parser) parsePostfixExpression() ast.Expression {
+ 			p.nextStatement()
+ 			return &ast.BadExpression{From: idx, To: p.idx}
+ 		}
++		p.checkStrictAssignment(operand)
+ 		exp := &ast.UnaryExpression{
+ 			Operator: tkn,
+ 			Idx:      idx,
+@@ -599,11 +637,17 @@ func (p *parser) parseUnaryExpression() ast.Expression {
+ 			p.comments.Unset()
+ 		}
+ 		p.next()
++		operand := p.parseUnaryExpression()
++		if tkn == token.DELETE && p.scope.strict {
++			if id, ok := operand.(*ast.Identifier); ok {
++				p.error(idx, "Cannot delete identifier %q in strict mode", id.Name)
++			}
++		}
+ 
+ 		return &ast.UnaryExpression{
+ 			Operator: tkn,
+ 			Idx:      idx,
+-			Operand:  p.parseUnaryExpression(),
++			Operand:  operand,
+ 		}
+ 	case token.INCREMENT, token.DECREMENT:
+ 		tkn := p.token
+@@ -620,6 +664,7 @@ func (p *parser) parseUnaryExpression() ast.Expression {
+ 			p.nextStatement()
+ 			return &ast.BadExpression{From: idx, To: p.idx}
+ 		}
++		p.checkStrictAssignment(operand)
+ 		return &ast.UnaryExpression{
+ 			Operator: tkn,
+ 			Idx:      idx,
+@@ -953,6 +998,7 @@ func (p *parser) parseAssignmentExpression() ast.Expression {
+ 			p.nextStatement()
+ 			return &ast.BadExpression{From: idx, To: p.idx}
+ 		}
++		p.checkStrictAssignment(left)
+ 
+ 		exp := &ast.AssignExpression{
+ 			Left:     left,
+diff --git a/parser/lexer.go b/parser/lexer.go
+index dab21d9..36d0989 100644
+--- a/parser/lexer.go
++++ b/parser/lexer.go
+@@ -200,7 +200,7 @@ func (p *parser) scan() (tkn token.Token, literal string, idx file.Idx) { //noli
+ 					}
+ 				case token.KEYWORD:
+ 					if strict {
+-						// TODO If strict and in strict mode, then this is not a break
++						// The parser checks strict reserved words in identifier positions.
+ 						break
+ 					}
+ 					return token.KEYWORD, literal, idx
+@@ -489,6 +489,10 @@ func (p *parser) readMultiLineComment() []rune {
+ 			p.read()
+ 			return result
+ 		}
++		if isLineTerminator(chr) && p.insertSemicolon {
++			p.implicitSemicolon = true
++			p.insertSemicolon = false
++		}
+ 
+ 		result = append(result, chr)
+ 	}
+@@ -516,6 +520,10 @@ func (p *parser) skipMultiLineComment() {
+ 			p.read()
+ 			return
+ 		}
++		if isLineTerminator(chr) && p.insertSemicolon {
++			p.implicitSemicolon = true
++			p.insertSemicolon = false
++		}
+ 	}
+ 
+ 	p.errorUnexpected(0, p.chr)
+@@ -785,7 +793,6 @@ func parseStringLiteral(literal string) (string, error) {
+ 				}
+ 				fallthrough
+ 			case '1', '2', '3', '4', '5', '6', '7':
+-				// TODO strict
+ 				value = rune(chr) - '0'
+ 				j := 0
+ 				for ; j < 2; j++ {
+diff --git a/parser/parser.go b/parser/parser.go
+index f0b710d..663fc91 100644
+--- a/parser/parser.go
++++ b/parser/parser.go
+@@ -54,6 +54,9 @@ const (
+ 
+ 	// StoreComments stores the comments from source to the comments map.
+ 	StoreComments
++
++	// StrictMode parses code as strict, as required for direct eval from strict code.
++	StrictMode
+ )
+ 
+ type parser struct {
+@@ -210,15 +213,45 @@ func ParseFile(fileSet *file.FileSet, filename string, src interface{}, mode Mod
+ //
+ // The parameter list, if any, should be a comma-separated list of identifiers.
+ func ParseFunction(parameterList, body string) (*ast.FunctionLiteral, error) {
+-	src := "(function(" + parameterList + ") {\n" + body + "\n})"
+-
++	const prefix = "(function("
++	const separator = ") {\n"
++	src := prefix + parameterList + separator + body + "\n})"
+ 	p := newParser("", src, 1, nil)
+-	program, err := p.parse()
+-	if err != nil {
++	parameterEnd := len(prefix) + len(parameterList)
++
++	// The constructor parses the parameter list and body independently.
++	// Keep their positions in the synthesized function for error reporting.
++	p.offset, p.length = len(prefix), parameterEnd
++	p.next()
++	parameters := p.parseFormalParameters()
++	if p.token != token.EOF {
++		p.errorUnexpectedToken(p.token)
++	}
++	if err := p.errors.Err(); err != nil {
+ 		return nil, err
+ 	}
+ 
+-	return program.Body[0].(*ast.ExpressionStatement).Expression.(*ast.FunctionLiteral), nil
++	p.offset, p.length = parameterEnd+2, len(src)
++	p.read()
++	p.next()
++	function := &ast.FunctionLiteral{
++		Function: p.idxOf(1),
++		ParameterList: &ast.ParameterList{
++			Opening: p.idxOf(len(prefix) - 1),
++			List:    parameters,
++			Closing: p.idxOf(parameterEnd),
++		},
++	}
++	p.parseFunctionBlock(function)
++	p.expect(token.RIGHT_PARENTHESIS)
++	if p.errors.Len() == 0 && function.Idx1() != p.idxOf(len(src)-1) {
++		p.errorUnexpectedToken(p.token)
++	}
++	if err := p.errors.Err(); err != nil {
++		return nil, err
++	}
++	function.Source = p.slice(function.Idx0(), function.Idx1())
++	return function, nil
+ }
+ 
+ // Scan reads a single token from the source at the current offset, increments the offset and
+@@ -249,7 +282,8 @@ func (p *parser) parse() (*ast.Program, error) {
+ 		p.comments.CommentMap.AddComments(program, p.comments.FetchAll(), ast.TRAILING)
+ 	}
+ 
+-	return program, p.errors.Err()
++	program.ParseError = p.errors.Err()
++	return program, program.ParseError
+ }
+ 
+ func (p *parser) next() {
+diff --git a/parser/scope.go b/parser/scope.go
+index 9f49e47..8c7b4a5 100644
+--- a/parser/scope.go
++++ b/parser/scope.go
+@@ -12,12 +12,14 @@ type scope struct {
+ 	inIteration     bool
+ 	inSwitch        bool
+ 	inFunction      bool
++	strict          bool
+ }
+ 
+ func (p *parser) openScope() {
+ 	p.scope = &scope{
+ 		outer:   p.scope,
+ 		allowIn: true,
++		strict:  p.mode&StrictMode != 0 || (p.scope != nil && p.scope.strict),
+ 	}
+ }
+ 
+diff --git a/parser/statement.go b/parser/statement.go
+index e646977..5d70480 100644
+--- a/parser/statement.go
++++ b/parser/statement.go
+@@ -6,6 +6,10 @@ import (
+ )
+ 
+ func (p *parser) parseBlockStatement() *ast.BlockStatement {
++	return p.parseBlock(false)
++}
++
++func (p *parser) parseBlock(functionBody bool) *ast.BlockStatement {
+ 	node := &ast.BlockStatement{}
+ 
+ 	// Find comments before the leading brace
+@@ -15,7 +19,11 @@ func (p *parser) parseBlockStatement() *ast.BlockStatement {
+ 	}
+ 
+ 	node.LeftBrace = p.expect(token.LEFT_BRACE)
+-	node.List = p.parseStatementList()
++	if functionBody {
++		node.List = p.parseSourceElements(token.RIGHT_BRACE)
++	} else {
++		node.List = p.parseStatementList()
++	}
+ 
+ 	if p.mode&StoreComments != 0 {
+ 		p.comments.Unset()
+@@ -175,6 +183,9 @@ func (p *parser) parseTryStatement() ast.Statement {
+ 		}
+ 
+ 		identifier := p.parseIdentifier()
++		if p.scope.strict {
++			p.checkStrictBinding(identifier.Idx, identifier.Name)
++		}
+ 		p.expect(token.RIGHT_PARENTHESIS)
+ 		node.Catch = &ast.CatchStatement{
+ 			Catch:     catch,
+@@ -216,6 +227,17 @@ func (p *parser) parseFunctionParameterList() *ast.ParameterList {
+ 	if p.mode&StoreComments != 0 {
+ 		p.comments.Unset()
+ 	}
++	list := p.parseFormalParameters()
++	closing := p.expect(token.RIGHT_PARENTHESIS)
++
++	return &ast.ParameterList{
++		Opening: opening,
++		List:    list,
++		Closing: closing,
++	}
++}
++
++func (p *parser) parseFormalParameters() []*ast.Identifier {
+ 	var list []*ast.Identifier
+ 	for p.token != token.RIGHT_PARENTHESIS && p.token != token.EOF {
+ 		if p.token != token.IDENTIFIER {
+@@ -224,20 +246,17 @@ func (p *parser) parseFunctionParameterList() *ast.ParameterList {
+ 			identifier := p.parseIdentifier()
+ 			list = append(list, identifier)
+ 		}
+-		if p.token != token.RIGHT_PARENTHESIS {
++		if p.token != token.RIGHT_PARENTHESIS && p.token != token.EOF {
+ 			if p.mode&StoreComments != 0 {
+ 				p.comments.Unset()
+ 			}
+ 			p.expect(token.COMMA)
++			if p.token == token.RIGHT_PARENTHESIS || p.token == token.EOF {
++				p.errorUnexpectedToken(p.token)
++			}
+ 		}
+ 	}
+-	closing := p.expect(token.RIGHT_PARENTHESIS)
+-
+-	return &ast.ParameterList{
+-		Opening: opening,
+-		List:    list,
+-		Closing: closing,
+-	}
++	return list
+ }
+ 
+ func (p *parser) parseFunctionStatement() *ast.FunctionStatement {
+@@ -285,14 +304,14 @@ func (p *parser) parseFunction(declaration bool) *ast.FunctionLiteral {
+ 
+ func (p *parser) parseFunctionBlock(node *ast.FunctionLiteral) {
+ 	p.openScope()
+-	inFunction := p.scope.inFunction
+ 	p.scope.inFunction = true
+-	defer func() {
+-		p.scope.inFunction = inFunction
+-		p.closeScope()
+-	}()
+-	node.Body = p.parseBlockStatement()
++	defer p.closeScope()
++	node.Body = p.parseBlock(true)
+ 	node.DeclarationList = p.scope.declarationList
++	node.Strict = p.scope.strict
++	if node.Strict {
++		p.checkStrictFunction(node)
++	}
+ }
+ 
+ func (p *parser) parseDebuggerStatement() ast.Statement {
+@@ -426,6 +445,9 @@ func (p *parser) parseWithStatement() ast.Statement {
+ 		comments = p.comments.FetchAll()
+ 	}
+ 	idx := p.expect(token.WITH)
++	if p.scope.strict {
++		p.error(idx, "With statements are not allowed in strict mode")
++	}
+ 	var withComments []*ast.Comment
+ 	if p.mode&StoreComments != 0 {
+ 		withComments = p.comments.FetchAll()
+@@ -759,23 +781,31 @@ func (p *parser) parseIfStatement() ast.Statement {
+ 	return node
+ }
+ 
+-func (p *parser) parseSourceElement() ast.Statement {
+-	statement := p.parseStatement()
+-	return statement
+-}
+-
+-func (p *parser) parseSourceElements() []ast.Statement {
+-	body := []ast.Statement(nil)
+-
+-	for {
+-		if p.token != token.STRING {
++func (p *parser) parseSourceElements(end token.Token) []ast.Statement {
++	var body []ast.Statement
++	for !p.scope.strict && p.token == token.STRING {
++		statement := p.parseStatement()
++		body = append(body, statement)
++		expression, ok := statement.(*ast.ExpressionStatement)
++		if !ok {
++			break
++		}
++		literal, ok := expression.Expression.(*ast.StringLiteral)
++		if !ok {
+ 			break
+ 		}
+-		body = append(body, p.parseSourceElement())
++		if literal.Literal == `"use strict"` || literal.Literal == `'use strict'` {
++			p.scope.strict = true
++			// Strict mode also applies to the preceding prologue strings.
++			for _, directive := range body[:len(body)-1] {
++				previous := directive.(*ast.ExpressionStatement).Expression.(*ast.StringLiteral)
++				p.checkStrictString(previous.Idx, previous.Literal)
++			}
++		}
+ 	}
+ 
+-	for p.token != token.EOF {
+-		body = append(body, p.parseSourceElement())
++	for p.token != end && p.token != token.EOF {
++		body = append(body, p.parseStatement())
+ 	}
+ 
+ 	return body
+@@ -785,9 +815,10 @@ func (p *parser) parseProgram() *ast.Program {
+ 	p.openScope()
+ 	defer p.closeScope()
+ 	return &ast.Program{
+-		Body:            p.parseSourceElements(),
++		Body:            p.parseSourceElements(token.EOF),
+ 		DeclarationList: p.scope.declarationList,
+ 		File:            p.file,
++		Strict:          p.scope.strict,
+ 	}
+ }
+ 
+@@ -823,6 +854,9 @@ func (p *parser) parseBreakStatement() ast.Statement {
+ 
+ 	if p.token == token.IDENTIFIER {
+ 		identifier := p.parseIdentifier()
++		if p.scope.strict {
++			p.checkStrictIdentifier(identifier.Idx, identifier.Name)
++		}
+ 		if !p.scope.hasLabel(identifier.Name) {
+ 			p.error(idx, "Undefined label '%s'", identifier.Name)
+ 			return &ast.BadStatement{From: idx, To: identifier.Idx1()}
+@@ -869,6 +903,9 @@ func (p *parser) parseContinueStatement() ast.Statement {
+ 
+ 	if p.token == token.IDENTIFIER {
+ 		identifier := p.parseIdentifier()
++		if p.scope.strict {
++			p.checkStrictIdentifier(identifier.Idx, identifier.Name)
++		}
+ 		if !p.scope.hasLabel(identifier.Name) {
+ 			p.error(idx, "Undefined label '%s'", identifier.Name)
+ 			return &ast.BadStatement{From: idx, To: identifier.Idx1()}
+diff --git a/parser/strict.go b/parser/strict.go
+new file mode 100644
+index 0000000..74e2f87
+--- /dev/null
++++ b/parser/strict.go
+@@ -0,0 +1,63 @@
++package parser
++
++import (
++	"github.com/robertkrimen/otto/ast"
++	"github.com/robertkrimen/otto/file"
++	"github.com/robertkrimen/otto/token"
++)
++
++func (p *parser) checkStrictIdentifier(idx file.Idx, name string) {
++	if _, strict := token.IsKeyword(name); strict {
++		p.error(idx, "Unexpected reserved word %q in strict mode", name)
++	}
++}
++
++func (p *parser) checkStrictBinding(idx file.Idx, name string) {
++	p.checkStrictIdentifier(idx, name)
++	if name == "eval" || name == "arguments" {
++		p.error(idx, "Invalid binding name %q in strict mode", name)
++	}
++}
++
++func (p *parser) checkStrictFunction(fn *ast.FunctionLiteral) {
++	if fn.Name != nil {
++		p.checkStrictBinding(fn.Name.Idx, fn.Name.Name)
++	}
++	seen := make(map[string]bool, len(fn.ParameterList.List))
++	for _, parameter := range fn.ParameterList.List {
++		p.checkStrictBinding(parameter.Idx, parameter.Name)
++		if seen[parameter.Name] {
++			p.error(parameter.Idx, "Duplicate parameter name %q in strict mode", parameter.Name)
++		}
++		seen[parameter.Name] = true
++	}
++}
++
++func (p *parser) checkStrictAssignment(target ast.Expression) {
++	if !p.scope.strict {
++		return
++	}
++	if id, ok := target.(*ast.Identifier); ok && (id.Name == "eval" || id.Name == "arguments") {
++		p.error(id.Idx, "Invalid assignment to %q in strict mode", id.Name)
++	}
++}
++
++func (p *parser) checkStrictNumber(idx file.Idx, literal string) {
++	if len(literal) > 1 && literal[0] == '0' && isDecimalDigit(rune(literal[1])) {
++		p.error(idx, "Octal literals are not allowed in strict mode")
++	}
++}
++
++func (p *parser) checkStrictString(idx file.Idx, literal string) {
++	for i := 1; i < len(literal)-1; i++ {
++		if literal[i] != '\\' {
++			continue
++		}
++		// Skip the escaped character so an escaped backslash is not an escape.
++		i++
++		if isDecimalDigit(rune(literal[i])) && (literal[i] != '0' || isDecimalDigit(rune(literal[i+1]))) {
++			p.error(idx+file.Idx(i-1), "Numeric escape sequences are not allowed in strict mode")
++			return
++		}
++	}
++}
+diff --git a/property.go b/property.go
+index 768d6e5..d1ec471 100644
+--- a/property.go
++++ b/property.go
+@@ -78,13 +78,13 @@ func (p property) copy() *property { //nolint:unused
+ 	return &cpy
+ }
+ 
+-func (p property) get(this *object) Value {
++func (p property) get(this Value) Value {
+ 	switch value := p.value.(type) {
+ 	case Value:
+ 		return value
+ 	case propertyGetSet:
+ 		if value[0] != nil {
+-			return value[0].call(toValue(this), nil, false, nativeFrame)
++			return value[0].call(this, nil, false, nativeFrame)
+ 		}
+ 	}
+ 	return Value{}
+diff --git a/runtime.go b/runtime.go
+index 7026236..f6449d2 100644
+--- a/runtime.go
++++ b/runtime.go
+@@ -54,18 +54,19 @@ type global struct {
+ }
+ 
+ type runtime struct {
+-	global       global
+-	globalObject *object
+-	globalStash  *objectStash
+-	scope        *scope
+-	otto         *Otto
+-	eval         *object
+-	debugger     func(*Otto)
+-	random       func() float64
+-	labels       []string
+-	stackLimit   int
+-	traceLimit   int
+-	lck          sync.Mutex
++	global         global
++	globalObject   *object
++	globalStash    *objectStash
++	scope          *scope
++	otto           *Otto
++	eval           *object
++	throwTypeError *object
++	debugger       func(*Otto)
++	random         func() float64
++	labels         []string
++	stackLimit     int
++	traceLimit     int
++	lck            sync.Mutex
+ }
+ 
+ func (rt *runtime) enterScope(scop *scope) {
+@@ -87,34 +88,28 @@ func (rt *runtime) leaveScope() {
+ 
+ // FIXME This is used in two places (cloning).
+ func (rt *runtime) enterGlobalScope() {
+-	rt.enterScope(newScope(rt.globalStash, rt.globalStash, rt.globalObject))
++	rt.enterScope(newScope(rt.globalStash, rt.globalStash, objectValue(rt.globalObject)))
+ }
+ 
+-func (rt *runtime) enterFunctionScope(outer stasher, this Value) *fnStash {
++func (rt *runtime) enterFunctionScope(outer stasher, this Value, strict bool) *fnStash {
+ 	if outer == nil {
+ 		outer = rt.globalStash
+ 	}
+ 	stash := rt.newFunctionStash(outer)
+-	var thisObject *object
+-	switch this.kind {
+-	case valueUndefined, valueNull:
+-		thisObject = rt.globalObject
+-	default:
+-		thisObject = rt.toObject(this)
++	if !strict {
++		switch this.kind {
++		case valueUndefined, valueNull:
++			this = objectValue(rt.globalObject)
++		default:
++			this = objectValue(rt.toObject(this))
++		}
+ 	}
+-	rt.enterScope(newScope(stash, stash, thisObject))
++	scope := newScope(stash, stash, this)
++	scope.strict = strict
++	rt.enterScope(scope)
+ 	return stash
+ }
+ 
+-func (rt *runtime) putValue(reference referencer, value Value) {
+-	name := reference.putValue(value)
+-	if name != "" {
+-		// Why? -- If reference.base == nil
+-		// strict = false
+-		rt.globalObject.defineProperty(name, value, 0o111, false)
+-	}
+-}
+-
+ func (rt *runtime) tryCatchEvaluate(inner func() Value) (tryValue Value, isException bool) { //nolint:nonamedreturns
+ 	// resultValue = The value of the block (e.g. the last statement)
+ 	// throw = Something was thrown
+@@ -160,25 +155,6 @@ func (rt *runtime) toObject(value Value) *object {
+ 	}
+ }
+ 
+-func (rt *runtime) objectCoerce(value Value) (*object, error) {
+-	switch value.kind {
+-	case valueUndefined:
+-		return nil, errors.New("undefined")
+-	case valueNull:
+-		return nil, errors.New("null")
+-	case valueBoolean:
+-		return rt.newBoolean(value), nil
+-	case valueString:
+-		return rt.newString(value), nil
+-	case valueNumber:
+-		return rt.newNumber(value), nil
+-	case valueObject:
+-		return value.object(), nil
+-	default:
+-		panic(rt.panicTypeError("objectCoerce unknown kind %s", value.kind))
+-	}
+-}
+-
+ func checkObjectCoercible(rt *runtime, value Value) {
+ 	isObject, mustCoerce := testObjectCoercible(value)
+ 	if !isObject && !mustCoerce {
+@@ -800,7 +776,7 @@ func (rt *runtime) parse(filename string, src, sm interface{}) (*ast.Program, er
+ }
+ 
+ func (rt *runtime) cmplParse(filename string, src, sm interface{}) (*nodeProgram, error) {
+-	program, err := parser.ParseFileWithSourceMap(nil, filename, src, sm, 0)
++	program, err := rt.parse(filename, src, sm)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -811,7 +787,7 @@ func (rt *runtime) cmplParse(filename string, src, sm interface{}) (*nodeProgram
+ func (rt *runtime) parseSource(src, sm interface{}) (*nodeProgram, *ast.Program, error) {
+ 	switch src := src.(type) {
+ 	case *ast.Program:
+-		return nil, src, nil
++		return nil, src, src.ParseError
+ 	case *Script:
+ 		return src.program, nil, nil
+ 	}
+@@ -855,19 +831,5 @@ func (rt *runtime) parseThrow(err error) {
+ 		return
+ 	}
+ 
+-	var errl parser.ErrorList
+-	if errors.Is(err, &errl) {
+-		err := errl[0]
+-		if err.Message == "invalid left-hand side in assignment" {
+-			panic(rt.panicReferenceError(err.Message))
+-		}
+-		panic(rt.panicSyntaxError(err.Message))
+-	}
+ 	panic(rt.panicSyntaxError(err.Error()))
+ }
+-
+-func (rt *runtime) cmplParseOrThrow(src, sm interface{}) *nodeProgram {
+-	program, err := rt.cmplParse("", src, sm)
+-	rt.parseThrow(err) // Will panic/throw appropriately
+-	return program
+-}
+diff --git a/scope.go b/scope.go
+index c535c31..66164d1 100644
+--- a/scope.go
++++ b/scope.go
+@@ -4,14 +4,15 @@ package otto
+ type scope struct {
+ 	lexical  stasher
+ 	variable stasher
+-	this     *object
++	this     Value
+ 	outer    *scope
+ 	frame    frame
+ 	depth    int
+ 	eval     bool
++	strict   bool
+ }
+ 
+-func newScope(lexical stasher, variable stasher, this *object) *scope {
++func newScope(lexical stasher, variable stasher, this Value) *scope {
+ 	return &scope{
+ 		lexical:  lexical,
+ 		variable: variable,
+diff --git a/stash.go b/stash.go
+index 85ee26d..e275b47 100644
+--- a/stash.go
++++ b/stash.go
+@@ -16,8 +16,6 @@ type stasher interface {
+ 	outer() stasher
+ 	runtime() *runtime
+ 
+-	newReference(name string, strict bool, atv at) referencer
+-
+ 	clone(cloner *cloner) stasher
+ }
+ 
+@@ -68,8 +66,7 @@ func (s *objectStash) createBinding(name string, deletable bool, value Value) {
+ 	if !deletable {
+ 		mode = propertyMode(0o110)
+ 	}
+-	// TODO False?
+-	s.object.defineProperty(name, value, mode, false)
++	s.object.defineProperty(name, value, mode, true)
+ }
+ 
+ func (s *objectStash) setBinding(name string, value Value, strict bool) {
+@@ -78,7 +75,7 @@ func (s *objectStash) setBinding(name string, value Value, strict bool) {
+ 
+ func (s *objectStash) setValue(name string, value Value, throw bool) {
+ 	if !s.hasBinding(name) {
+-		s.createBinding(name, true, value) // Configurable by default
++		s.object.defineProperty(name, value, 0o111, throw)
+ 	} else {
+ 		s.setBinding(name, value, throw)
+ 	}
+@@ -89,7 +86,7 @@ func (s *objectStash) getBinding(name string, throw bool) Value {
+ 		return s.object.get(name)
+ 	}
+ 	if throw { // strict?
+-		panic(s.rt.panicReferenceError("Not Defined", name))
++		panic(s.rt.panicReferenceError("'%s' is not defined", name))
+ 	}
+ 	return Value{}
+ }
+@@ -102,10 +99,6 @@ func (s *objectStash) outer() stasher {
+ 	return s.outr
+ }
+ 
+-func (s *objectStash) newReference(name string, strict bool, atv at) referencer {
+-	return newPropertyReference(s.rt, s.object, name, strict, atv)
+-}
+-
+ type dclStash struct {
+ 	rt       *runtime
+ 	outr     stasher
+@@ -165,6 +158,10 @@ func (s *dclStash) createBinding(name string, deletable bool, value Value) {
+ 	}
+ }
+ 
++func (s *dclStash) createImmutableBinding(name string, value Value) {
++	s.property[name] = dclProperty{value: value, readable: true}
++}
++
+ func (s *dclStash) setBinding(name string, value Value, strict bool) {
+ 	prop, exists := s.property[name]
+ 	if !exists {
+@@ -217,13 +214,6 @@ func (s *dclStash) outer() stasher {
+ 	return s.outr
+ }
+ 
+-func (s *dclStash) newReference(name string, strict bool, _ at) referencer {
+-	return &stashReference{
+-		name: name,
+-		base: s,
+-	}
+-}
+-
+ // ========
+ // _fnStash
+ // ========
+diff --git a/token/token.go b/token/token.go
+index 9fee9e1..f945940 100644
+--- a/token/token.go
++++ b/token/token.go
+@@ -56,6 +56,7 @@ type keyword struct {
+ //	protected
+ //	public
+ //	static
++//	yield
+ func IsKeyword(literal string) (Token, bool) {
+ 	if kw, exists := keywordTable[literal]; exists {
+ 		if kw.futureKeyword {
+diff --git a/token/token_const.go b/token/token_const.go
+index 09ba017..4b49cbc 100644
+--- a/token/token_const.go
++++ b/token/token_const.go
+@@ -348,4 +348,9 @@ var keywordTable = map[string]keyword{
+ 		futureKeyword: true,
+ 		strict:        true,
+ 	},
++	"yield": {
++		token:         KEYWORD,
++		futureKeyword: true,
++		strict:        true,
++	},
+ }
+diff --git a/tools/gen-tokens/.gen-tokens.yaml b/tools/gen-tokens/.gen-tokens.yaml
+index 8441c00..5a87e70 100644
+--- a/tools/gen-tokens/.gen-tokens.yaml
++++ b/tools/gen-tokens/.gen-tokens.yaml
+@@ -216,3 +216,6 @@ tokens:
+   - name: static
+     future: true
+     strict: true
++  - name: yield
++    future: true
++    strict: true
+diff --git a/type_arguments.go b/type_arguments.go
+index 7f2a83d..f5116cf 100644
+--- a/type_arguments.go
++++ b/type_arguments.go
+@@ -4,23 +4,35 @@ import (
+ 	"strconv"
+ )
+ 
+-func (rt *runtime) newArgumentsObject(indexOfParameterName []string, stash stasher, length int) *object {
++func (rt *runtime) newArgumentsObject(function *object, node *nodeFunctionLiteral, stash *fnStash, argumentList []Value) *object {
+ 	obj := rt.newClassObject("Arguments")
++	obj.prototype = rt.global.ObjectPrototype
+ 
+-	for index := range indexOfParameterName {
+-		name := strconv.FormatInt(int64(index), 10)
+-		objectDefineOwnProperty(obj, name, property{Value{}, 0o111}, false)
++	for index, value := range argumentList {
++		obj.defineProperty(strconv.Itoa(index), value, 0o111, false)
+ 	}
+-
+-	obj.objectClass = classArguments
+-	obj.value = argumentsObject{
+-		indexOfParameterName: indexOfParameterName,
+-		stash:                stash,
++	obj.defineProperty(propertyLength, intValue(len(argumentList)), 0o101, false)
++	if node.strict {
++		obj.defineRestrictedProperty("caller")
++		obj.defineRestrictedProperty("callee")
++		return obj
+ 	}
+ 
+-	obj.prototype = rt.global.ObjectPrototype
+-
+-	obj.defineProperty(propertyLength, intValue(length), 0o101, false)
++	obj.defineProperty("callee", objectValue(function), 0o101, false)
++	count := min(len(node.parameterList), len(argumentList))
++	if count > 0 {
++		mapped := make([]string, count)
++		seen := make(map[string]bool, count)
++		for index := count - 1; index >= 0; index-- {
++			name := node.parameterList[index]
++			if !seen[name] {
++				mapped[index] = name
++				seen[name] = true
++			}
++		}
++		obj.objectClass = classArguments
++		obj.value = argumentsObject{indexOfParameterName: mapped, stash: stash}
++	}
+ 
+ 	return obj
+ }
+@@ -65,7 +77,11 @@ func argumentsGet(obj *object, name string) Value {
+ 	if value, exists := obj.value.(argumentsObject).get(name); exists {
+ 		return value
+ 	}
+-	return objectGet(obj, name)
++	value := objectGet(obj, name)
++	if name == "caller" && value.isStrictFunction() {
++		panic(obj.runtime.panicTypeError("Cannot access a strict mode caller"))
++	}
++	return value
+ }
+ 
+ func argumentsGetOwnProperty(obj *object, name string) *property {
+diff --git a/type_function.go b/type_function.go
+index 41e6393..d3f9555 100644
+--- a/type_function.go
++++ b/type_function.go
+@@ -34,6 +34,34 @@ type nativeFunctionObject struct {
+ 	line      int
+ }
+ 
++// 13.2.3 [[ThrowTypeError]].
++func (rt *runtime) newThrowTypeErrorFunction() *object {
++	o := rt.newClassObject(classFunctionName)
++	o.prototype = rt.global.FunctionPrototype
++	o.value = nativeFunctionObject{
++		call: func(call FunctionCall) Value {
++			panic(call.runtime.panicTypeError("Cannot access a restricted property"))
++		},
++	}
++	o.defineProperty(propertyLength, intValue(0), 0o000, false)
++	o.extensible = false
++	return o
++}
++
++func (o *object) defineRestrictedProperty(name string) {
++	thrower := o.runtime.throwTypeError
++	o.defineOwnProperty(name, property{value: propertyGetSet{thrower, thrower}, mode: 0o200}, false)
++}
++
++func (v Value) isStrictFunction() bool {
++	o := v.object()
++	if o == nil {
++		return false
++	}
++	fn, ok := o.value.(nodeFunctionObject)
++	return ok && fn.node.strict
++}
++
+ func (rt *runtime) newNativeFunctionProperty(name, file string, line int, native nativeFunction, length int) *object {
+ 	o := rt.newClassObject(classFunctionName)
+ 	o.value = nativeFunctionObject{
+@@ -93,23 +121,14 @@ func (rt *runtime) newBoundFunctionObject(target *object, this Value, argumentLi
+ 	}
+ 	o.defineProperty("name", stringValue("bound "+target.get("name").String()), 0o000, false)
+ 	o.defineProperty(propertyLength, intValue(length), 0o000, false)
+-	o.defineProperty("caller", Value{}, 0o000, false)    // TODO Should throw a TypeError
+-	o.defineProperty("arguments", Value{}, 0o000, false) // TODO Should throw a TypeError
++	o.defineRestrictedProperty("caller")
++	o.defineRestrictedProperty("arguments")
+ 	return o
+ }
+ 
+ // [[Construct]].
+ func (fn bindFunctionObject) construct(argumentList []Value) Value {
+-	obj := fn.target
+-	switch value := obj.value.(type) {
+-	case nativeFunctionObject:
+-		return value.construct(obj, fn.argumentList)
+-	case nodeFunctionObject:
+-		argumentList = append(fn.argumentList, argumentList...)
+-		return obj.construct(argumentList)
+-	default:
+-		panic(fn.target.runtime.panicTypeError("construct unknown type %T", obj.value))
+-	}
++	return fn.target.construct(append(fn.argumentList, argumentList...))
+ }
+ 
+ // nodeFunctionObject.
+@@ -126,6 +145,11 @@ func (rt *runtime) newNodeFunctionObject(node *nodeFunctionLiteral, stash stashe
+ 	}
+ 	o.defineProperty("name", stringValue(node.name), 0o000, false)
+ 	o.defineProperty(propertyLength, intValue(len(node.parameterList)), 0o000, false)
++	if node.strict {
++		o.defineRestrictedProperty("caller")
++		o.defineRestrictedProperty("arguments")
++		return o
++	}
+ 	o.defineOwnProperty("caller", property{
+ 		value: propertyGetSet{
+ 			rt.newNativeFunction("get", "internal", 0, func(fc FunctionCall) Value {
+@@ -173,7 +197,7 @@ func (o *object) call(this Value, argumentList []Value, eval bool, frm frame) Va
+ 		// Enter a scope, name from the native object...
+ 		rt := o.runtime
+ 		if rt.scope != nil && !eval {
+-			rt.enterFunctionScope(rt.scope.lexical, this)
++			rt.enterFunctionScope(rt.scope.lexical, this, false)
+ 			rt.scope.frame = frame{
+ 				native:     true,
+ 				nativeFile: fn.file,
+@@ -203,7 +227,7 @@ func (o *object) call(this Value, argumentList []Value, eval bool, frm frame) Va
+ 
+ 	case nodeFunctionObject:
+ 		rt := o.runtime
+-		stash := rt.enterFunctionScope(fn.stash, this)
++		stash := rt.enterFunctionScope(fn.stash, this, fn.node.strict)
+ 		rt.scope.frame = frame{
+ 			callee: fn.node.name,
+ 			file:   fn.node.file,
+diff --git a/type_reference.go b/type_reference.go
+index 1d2d0d3..454d7d5 100644
+--- a/type_reference.go
++++ b/type_reference.go
+@@ -1,57 +1,79 @@
+ package otto
+ 
+ type referencer interface {
+-	invalid() bool               // IsUnresolvableReference
+-	getValue() Value             // getValue
+-	putValue(value Value) string // PutValue
++	invalid() bool // IsUnresolvableReference
++	getValue() Value
++	putValue(value Value)
+ 	delete() bool
+ }
+ 
+ // PropertyReference
+ 
+ type propertyReference struct {
+-	base    *object
+ 	runtime *runtime
+ 	name    string
++	base    Value
+ 	at      at
+ 	strict  bool
+ }
+ 
+-func newPropertyReference(rt *runtime, base *object, name string, strict bool, atv at) *propertyReference {
++func (rt *runtime) newPropertyReference(base Value, name string, atv at) *propertyReference {
++	if base.IsUndefined() || base.IsNull() {
++		panic(rt.panicTypeError("Cannot access member %q of %s", name, base.string(), atv))
++	}
+ 	return &propertyReference{
+ 		runtime: rt,
+ 		name:    name,
+-		strict:  strict,
++		strict:  rt.scope.strict,
+ 		base:    base,
+ 		at:      atv,
+ 	}
+ }
+ 
+ func (pr *propertyReference) invalid() bool {
+-	return pr.base == nil
++	return pr.base.IsUndefined()
+ }
+ 
+ func (pr *propertyReference) getValue() Value {
+-	if pr.base == nil {
++	if pr.invalid() {
+ 		panic(pr.runtime.panicReferenceError("'%s' is not defined", pr.name, pr.at))
+ 	}
+-	return pr.base.get(pr.name)
++	if obj := pr.base.object(); obj != nil {
++		return obj.get(pr.name)
++	}
++	if prop := pr.runtime.toObject(pr.base).getProperty(pr.name); prop != nil {
++		return prop.get(pr.base)
++	}
++	return Value{}
+ }
+ 
+-func (pr *propertyReference) putValue(value Value) string {
+-	if pr.base == nil {
+-		return pr.name
++func (pr *propertyReference) putValue(value Value) {
++	if pr.invalid() {
++		if pr.strict {
++			panic(pr.runtime.panicReferenceError("'%s' is not defined", pr.name, pr.at))
++		}
++		pr.runtime.globalObject.put(pr.name, value, false)
++		return
+ 	}
+-	pr.base.put(pr.name, value, pr.strict)
+-	return ""
++	if obj := pr.base.object(); obj != nil {
++		obj.put(pr.name, value, pr.strict)
++		return
++	}
++	// A primitive reference can invoke a setter with the original receiver.
++	// Its temporary wrapper cannot store a property assignment.
++	obj := pr.runtime.toObject(pr.base)
++	if canPut, _, setter := objectCanPutDetails(obj, pr.name); canPut && setter != nil {
++		setter.call(pr.base, []Value{value}, false, nativeFrame)
++		return
++	}
++	pr.runtime.typeErrorResult(pr.strict)
+ }
+ 
+ func (pr *propertyReference) delete() bool {
+-	if pr.base == nil {
+-		// TODO Throw an error if strict
++	if pr.invalid() {
+ 		return true
+ 	}
+-	return pr.base.delete(pr.name, pr.strict)
++	return pr.runtime.toObject(pr.base).delete(pr.name, pr.strict)
+ }
+ 
+ type stashReference struct {
+@@ -68,9 +90,8 @@ func (sr *stashReference) getValue() Value {
+ 	return sr.base.getBinding(sr.name, sr.strict)
+ }
+ 
+-func (sr *stashReference) putValue(value Value) string {
++func (sr *stashReference) putValue(value Value) {
+ 	sr.base.setValue(sr.name, value, sr.strict)
+-	return ""
+ }
+ 
+ func (sr *stashReference) delete() bool {
+@@ -82,12 +103,12 @@ func (sr *stashReference) delete() bool {
+ }
+ 
+ // getIdentifierReference.
+-func getIdentifierReference(rt *runtime, stash stasher, name string, strict bool, atv at) referencer {
+-	if stash == nil {
+-		return newPropertyReference(rt, nil, name, strict, atv)
+-	}
+-	if stash.hasBinding(name) {
+-		return stash.newReference(name, strict, atv)
++func (rt *runtime) getIdentifierReference(name string, atv at) referencer {
++	strict := rt.scope.strict
++	for stash := rt.scope.lexical; stash != nil; stash = stash.outer() {
++		if stash.hasBinding(name) {
++			return &stashReference{base: stash, name: name, strict: strict}
++		}
+ 	}
+-	return getIdentifierReference(rt, stash.outer(), name, strict, atv)
++	return &propertyReference{runtime: rt, name: name, strict: strict, at: atv}
+ }
+diff --git a/value_string.go b/value_string.go
+index 2af5bc3..8437b6d 100644
+--- a/value_string.go
++++ b/value_string.go
+@@ -3,31 +3,11 @@ package otto
+ import (
+ 	"fmt"
+ 	"math"
+-	"regexp"
+ 	"strconv"
+ 	"unicode/utf16"
+-)
+-
+-var matchLeading0Exponent = regexp.MustCompile(`([eE][\+\-])0+([1-9])`) // 1e-07 => 1e-7
+ 
+-// FIXME
+-// https://code.google.com/p/v8/source/browse/branches/bleeding_edge/src/conversions.cc?spec=svn18082&r=18082
+-func floatToString(value float64, bitsize int) string {
+-	// TODO Fit to ECMA-262 9.8.1 specification
+-	if math.IsNaN(value) {
+-		return "NaN"
+-	} else if math.IsInf(value, 0) {
+-		if math.Signbit(value) {
+-			return "-Infinity"
+-		}
+-		return "Infinity"
+-	}
+-	exponent := math.Log10(math.Abs(value))
+-	if exponent >= 21 || exponent < -6 {
+-		return matchLeading0Exponent.ReplaceAllString(strconv.FormatFloat(value, 'g', -1, bitsize), "$1$2")
+-	}
+-	return strconv.FormatFloat(value, 'f', -1, bitsize)
+-}
++	"github.com/robertkrimen/otto/internal/number"
++)
+ 
+ func numberToStringRadix(value Value, radix int) string {
+ 	float := value.float64()
+@@ -86,15 +66,9 @@ func (v Value) string() string {
+ 	case uint64:
+ 		return strconv.FormatUint(value, 10)
+ 	case float32:
+-		if value == 0 {
+-			return "0" // Take care not to return -0
+-		}
+-		return floatToString(float64(value), 32)
++		return number.ToString(float64(value), 32)
+ 	case float64:
+-		if value == 0 {
+-			return "0" // Take care not to return -0
+-		}
+-		return floatToString(value, 64)
++		return number.ToString(value, 64)
+ 	case []uint16:
+ 		return string(utf16.Decode(value))
+ 	case string:

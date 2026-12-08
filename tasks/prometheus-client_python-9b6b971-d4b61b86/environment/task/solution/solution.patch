@@ -1,0 +1,926 @@
+diff --git a/docs/content/instrumenting/histogram.md b/docs/content/instrumenting/histogram.md
+index fa0ffe1..a82efe1 100644
+--- a/docs/content/instrumenting/histogram.md
++++ b/docs/content/instrumenting/histogram.md
+@@ -21,7 +21,7 @@ A Histogram exposes three time series per metric:
+ ## Constructor
+ 
+ ```python
+-Histogram(name, documentation, labelnames=(), namespace='', subsystem='', unit='', registry=REGISTRY, buckets=DEFAULT_BUCKETS)
++Histogram(name, documentation, labelnames=(), namespace='', subsystem='', unit='', registry=REGISTRY, buckets=DEFAULT_BUCKETS, native_bucket_limit=None)
+ ```
+ 
+ | Parameter | Type | Default | Description |
+@@ -34,6 +34,7 @@ Histogram(name, documentation, labelnames=(), namespace='', subsystem='', unit='
+ | `unit` | `str` | `''` | Optional unit suffix appended to the metric name. |
+ | `registry` | `CollectorRegistry` | `REGISTRY` | Registry to register with. Pass `None` to skip registration, which is useful in tests where you create metrics without wanting them in the global registry. |
+ | `buckets` | `Sequence[float]` | `DEFAULT_BUCKETS` | Upper bounds of the histogram buckets. Must be in ascending order. `+Inf` is always appended automatically. |
++| `native_bucket_limit` | `Optional[int]` | `None` | Set to an integer of at least two to record a native histogram alongside the classic series. The limit applies to occupied positive and negative buckets combined, excluding the zero bucket. |
+ 
+ `namespace`, `subsystem`, and `name` are joined with underscores to form the full metric name:
+ 
+@@ -56,6 +57,14 @@ To override with buckets tuned to your workload:
+ h = Histogram('request_latency_seconds', 'Latency', buckets=[.1, .5, 1, 2, 5])
+ ```
+ 
++OpenMetrics 2.0 exposes one native sample per labelset when enabled. The native
++histogram uses the finest standard exponential schema that fits and widens the
++zero bucket when necessary at the coarsest schema.
++
++In multiprocess mode, each labelset uses the smallest limit among workers that
++have observed it, including exited workers. Native recording in this mode uses
++Python's `sqlite3` module.
++
+ ## Methods
+ 
+ ### `observe(amount, exemplar=None)`
+diff --git a/prometheus_client/_histogram_storage.py b/prometheus_client/_histogram_storage.py
+new file mode 100644
+index 0000000..a578979
+--- /dev/null
++++ b/prometheus_client/_histogram_storage.py
+@@ -0,0 +1,95 @@
++from contextlib import closing
++import json
++import os
++from pathlib import Path
++from typing import Callable, Dict, List, Optional, Sequence, Tuple
++
++from ._native_histogram import NativeHistogramState
++
++HISTOGRAM_STORE_FILE = 'histogram_native_{}.sqlite'
++_CREATE_TABLE = 'CREATE TABLE IF NOT EXISTS histograms (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID'
++
++
++def _encode(state: NativeHistogramState, classic_buckets: List[int]) -> str:
++    buckets = [(negative, index, count) for (negative, index), count in state.buckets.items()]
++    return json.dumps((classic_buckets, state.count, state.sum, state.schema, state.zero_count, state.zero_index, buckets))
++
++
++def _decode(limit: int, value: str) -> Tuple[NativeHistogramState, List[int]]:
++    state = NativeHistogramState(limit)
++    classic_buckets, state.count, state.sum, state.schema, state.zero_count, state.zero_index, buckets = json.loads(value)
++    state.buckets = {(negative, index): count for negative, index, count in buckets}
++    return state, classic_buckets
++
++
++def _read_rows(filename, key=None):
++    from sqlite3 import connect
++
++    uri = Path(filename).absolute().as_uri() + '?mode=rw'
++    with closing(connect(uri, uri=True)) as connection, connection:
++        # File discovery may race creation of the store. Read its schema and
++        # data in one transaction, and release the lock before merging rows.
++        connection.execute('BEGIN')
++        if connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'histograms'").fetchone() is None:
++            return []
++        if key is not None:
++            return connection.execute('SELECT key, value FROM histograms WHERE key = ?', (key,)).fetchall()
++        return connection.execute('SELECT key, value FROM histograms').fetchall()
++
++
++def read_histograms(filename):
++    for key, value in _read_rows(filename):
++        name, documentation, labels, bounds, limit = json.loads(key)
++        state, classic_buckets = _decode(limit, value)
++        yield name, documentation, labels, bounds, state, classic_buckets
++
++
++class HistogramStore:
++    """Transactional storage for the native and classic buckets of a worker.
++
++    Each labelset is stored in one row so that updates touch only that row.
++    Connections are scoped to their transactions and never stored on metrics
++    that may be inherited across a fork.
++    """
++
++    def __init__(self, directory: str, process_identifier: Callable[[], int], name: str, documentation: str,
++                 labels: Dict[str, str], bounds: Sequence[float], limit: int) -> None:
++        self._directory = os.path.abspath(directory)
++        self._process_identifier = process_identifier
++        self._key = json.dumps((name, documentation, labels, bounds, limit), sort_keys=True)
++        self._limit = limit
++        self._num_buckets = len(bounds)
++        self._write()
++
++    def _filename(self) -> str:
++        return os.path.join(self._directory, HISTOGRAM_STORE_FILE.format(self._process_identifier()))
++
++    def _empty(self) -> Tuple[NativeHistogramState, List[int]]:
++        return NativeHistogramState(self._limit), [0] * self._num_buckets
++
++    def _write(self, value: Optional[float] = None, bucket: Optional[int] = None) -> None:
++        from sqlite3 import connect
++
++        with closing(connect(self._filename())) as connection, connection:
++            # The OS page cache survives worker exits, as with the mmap files.
++            # Transactions still use SQLite's journal for rollback.
++            connection.execute('PRAGMA synchronous=OFF')
++            connection.execute('BEGIN IMMEDIATE')
++            connection.execute(_CREATE_TABLE)
++            row = connection.execute('SELECT value FROM histograms WHERE key = ?', (self._key,)).fetchone()
++            if row is not None and value is None:
++                return
++            state, classic_buckets = self._empty() if row is None else _decode(self._limit, row[0])
++            if value is not None:
++                state.observe(value)
++                if bucket is not None:
++                    classic_buckets[bucket] += 1
++            connection.execute('INSERT OR REPLACE INTO histograms VALUES (?, ?)', (self._key, _encode(state, classic_buckets)))
++
++    def observe(self, value: float, bucket: Optional[int]) -> None:
++        self._write(value, bucket)
++
++    def get(self) -> Tuple[NativeHistogramState, List[int]]:
++        filename = self._filename()
++        rows = _read_rows(filename, self._key) if os.path.exists(filename) else []
++        return _decode(self._limit, rows[0][1]) if rows else self._empty()
+diff --git a/prometheus_client/_native_histogram.py b/prometheus_client/_native_histogram.py
+new file mode 100644
+index 0000000..27292f6
+--- /dev/null
++++ b/prometheus_client/_native_histogram.py
+@@ -0,0 +1,133 @@
++from bisect import bisect_left
++import math
++import sys
++from typing import Dict, Iterable, Optional, Tuple
++
++from .samples import BucketSpan, NativeHistogram
++
++_MAX_SCHEMA = 8
++_MIN_SCHEMA = -4
++_FINE_BUCKETS_PER_OCTAVE = 1 << _MAX_SCHEMA
++# Work with a normalized significand so that bucket selection also works for
++# subnormal values, whose unscaled boundaries may round to the same float.
++_FINE_BOUNDS = tuple(2.0 ** (i / _FINE_BUCKETS_PER_OCTAVE) for i in range(_FINE_BUCKETS_PER_OCTAVE))
++_FINE_INFINITY_INDEX = (sys.float_info.max_exp << _MAX_SCHEMA) + 1
++
++
++def _bucket_index(magnitude: float, schema: int) -> int:
++    if math.isinf(magnitude):
++        index = _FINE_INFINITY_INDEX
++    else:
++        fraction, exponent = math.frexp(magnitude)
++        index = ((exponent - 1) << _MAX_SCHEMA) + bisect_left(_FINE_BOUNDS, fraction * 2)
++    # The upper boundary is inclusive, so downscaling divides with rounding up.
++    return -(-index >> (_MAX_SCHEMA - schema))
++
++
++def _encode_buckets(buckets: Iterable[Tuple[int, int]]) -> Tuple[Optional[Tuple[BucketSpan, ...]], Optional[Tuple[int, ...]]]:
++    spans = []
++    deltas = []
++    previous_index = -1
++    previous_count = 0
++    for index, count in sorted(buckets):
++        gap = index - previous_index - 1
++        if spans and gap == 0:
++            last_span = spans[-1]
++            spans[-1] = BucketSpan(last_span.offset, last_span.length + 1)
++        else:
++            spans.append(BucketSpan(gap, 1))
++        deltas.append(count - previous_count)
++        previous_index = index
++        previous_count = count
++    return tuple(spans) or None, tuple(deltas) or None
++
++
++class NativeHistogramState:
++    """Occupied buckets at the finest resolution that fits the bucket budget."""
++
++    def __init__(self, limit: int) -> None:
++        self.limit = limit
++        self.schema = _MAX_SCHEMA
++        self.count = 0
++        self.sum = 0.0
++        self.zero_count = 0
++        # A widened zero bucket is always aligned to a boundary at _MIN_SCHEMA.
++        self.zero_index: Optional[int] = None
++        # Keyed by (is_negative, index). Both signs share the bucket budget.
++        self.buckets: Dict[Tuple[bool, int], int] = {}
++
++    def observe(self, value: float) -> None:
++        self.sum += value
++        self.count += 1
++        if math.isnan(value):
++            return  # NaN contributes to the count and sum.
++        if value == 0:
++            self.zero_count += 1
++            return
++
++        index = _bucket_index(abs(value), self.schema)
++        if self.zero_index is not None and index <= self.zero_index:
++            self.zero_count += 1
++            return
++
++        key = (value < 0, index)
++        self.buckets[key] = self.buckets.get(key, 0) + 1
++        self._compact()
++
++    def _downscale(self, schema: int) -> None:
++        if self.schema == schema:
++            return
++        shift = self.schema - schema
++        buckets: Dict[Tuple[bool, int], int] = {}
++        for (negative, index), count in self.buckets.items():
++            key = (negative, -(-index >> shift))
++            buckets[key] = buckets.get(key, 0) + count
++        self.schema = schema
++        self.buckets = buckets
++
++    def _widen_zero(self, index: int) -> None:
++        self.zero_index = index
++        for key in list(self.buckets):
++            if key[1] <= index:
++                self.zero_count += self.buckets.pop(key)
++
++    def _compact(self) -> None:
++        while len(self.buckets) > self.limit and self.schema > _MIN_SCHEMA:
++            self._downscale(self.schema - 1)
++        excess = len(self.buckets) - self.limit
++        if excess > 0:
++            # Each occupied bucket uses a slot, including ties across signs.
++            # At most two buckets contain infinities, so this boundary is finite.
++            indexes = sorted(index for _, index in self.buckets)
++            self._widen_zero(indexes[excess - 1])
++
++    def merge(self, other: 'NativeHistogramState') -> None:
++        if not other.count:
++            return
++        self.limit = min(self.limit, other.limit) if self.count else other.limit
++        self.count += other.count
++        self.sum += other.sum
++        self.zero_count += other.zero_count
++
++        # Any finer schema or narrower zero bucket rejected by a contributor
++        # also exceeds the pooled budget, which is at most that worker's limit.
++        self._downscale(min(self.schema, other.schema))
++        shift = other.schema - self.schema
++        for (negative, index), count in other.buckets.items():
++            key = (negative, -(-index >> shift))
++            self.buckets[key] = self.buckets.get(key, 0) + count
++        zero_index = self.zero_index
++        if other.zero_index is not None and (zero_index is None or other.zero_index > zero_index):
++            zero_index = other.zero_index
++        if zero_index is not None:
++            self._widen_zero(zero_index)
++        self._compact()
++
++    def sample(self) -> NativeHistogram:
++        threshold = 0.0
++        if self.zero_index is not None:
++            exponent = self.zero_index << -_MIN_SCHEMA
++            threshold = sys.float_info.max if exponent == sys.float_info.max_exp else math.ldexp(1.0, exponent)
++        pos_spans, pos_deltas = _encode_buckets((index, count) for (negative, index), count in self.buckets.items() if not negative)
++        neg_spans, neg_deltas = _encode_buckets((index, count) for (negative, index), count in self.buckets.items() if negative)
++        return NativeHistogram(self.count, self.sum, self.schema, threshold, self.zero_count, pos_spans, neg_spans, pos_deltas, neg_deltas)
+diff --git a/prometheus_client/bridge/graphite.py b/prometheus_client/bridge/graphite.py
+index 235324b..324dd75 100755
+--- a/prometheus_client/bridge/graphite.py
++++ b/prometheus_client/bridge/graphite.py
+@@ -69,6 +69,8 @@ class GraphiteBridge:
+ 
+         for metric in self._registry.collect():
+             for s in metric.samples:
++                if s.native_histogram is not None:
++                    continue
+                 if s.labels:
+                     if self._tags:
+                         sep = ';'
+diff --git a/prometheus_client/exposition.py b/prometheus_client/exposition.py
+index 0b63f6f..dd3a339 100644
+--- a/prometheus_client/exposition.py
++++ b/prometheus_client/exposition.py
+@@ -339,6 +339,8 @@ def generate_latest(registry: Collector = REGISTRY, escaping: str = openmetrics.
+ 
+             om_samples: Dict[str, List[str]] = {}
+             for s in metric.samples:
++                if s.native_histogram is not None:
++                    continue
+                 for suffix in ['_created', '_gsum', '_gcount']:
+                     if s.name == metric.name + suffix:
+                         # OpenMetrics specific sample, put in a gauge at the end.
+diff --git a/prometheus_client/metrics.py b/prometheus_client/metrics.py
+index e3fe532..a7050e2 100644
+--- a/prometheus_client/metrics.py
++++ b/prometheus_client/metrics.py
+@@ -9,6 +9,8 @@ from typing import (
+ import warnings
+ 
+ from . import values  # retain this import style for testability
++from ._histogram_storage import HistogramStore
++from ._native_histogram import NativeHistogramState
+ from .context_managers import ExceptionCounter, InprogressTracker, Timer
+ from .metrics_core import Metric
+ from .registry import Collector, CollectorRegistry, REGISTRY
+@@ -608,6 +610,10 @@ class Histogram(MetricWrapperBase):
+ 
+     The default buckets are intended to cover a typical web/rpc request from milliseconds to seconds.
+     They can be overridden by passing `buckets` keyword argument to `Histogram`.
++
++    Set `native_bucket_limit` to an integer of at least two to also record a
++    native histogram for each labelset. OpenMetrics 2.0 exposes it alongside
++    the classic buckets.
+     """
+     _type = 'histogram'
+     _reserved_labelnames = ['le']
+@@ -623,7 +629,15 @@ class Histogram(MetricWrapperBase):
+                  registry: Optional[CollectorRegistry] = REGISTRY,
+                  _labelvalues: Optional[Sequence[str]] = None,
+                  buckets: Sequence[Union[float, str]] = DEFAULT_BUCKETS,
++                 *,
++                 native_bucket_limit: Optional[int] = None,
+                  ):
++        if native_bucket_limit is not None:
++            if not isinstance(native_bucket_limit, int):
++                raise TypeError('native_bucket_limit must be an integer')
++            if native_bucket_limit < 2:
++                raise ValueError('native_bucket_limit must be at least two')
++        self._native_bucket_limit = native_bucket_limit
+         self._prepare_buckets(buckets)
+         super().__init__(
+             name=name,
+@@ -636,6 +650,8 @@ class Histogram(MetricWrapperBase):
+             _labelvalues=_labelvalues,
+         )
+         self._kwargs['buckets'] = buckets
++        if native_bucket_limit is not None:
++            self._kwargs['native_bucket_limit'] = native_bucket_limit
+ 
+     def _prepare_buckets(self, source_buckets: Sequence[Union[float, str]]) -> None:
+         buckets = [float(b) for b in source_buckets]
+@@ -650,8 +666,22 @@ class Histogram(MetricWrapperBase):
+         self._upper_bounds = buckets
+ 
+     def _metric_init(self) -> None:
+-        self._buckets: List[values.ValueClass] = []
+         self._created = time.time()
++        if self._native_bucket_limit is not None:
++            self._native_store: Optional[HistogramStore] = None
++            if values.ValueClass._multiprocess:
++                self._native_store = values.ValueClass._histogram_store(
++                    self._name, self._documentation, dict(zip(self._labelnames, self._labelvalues)),
++                    self._upper_bounds, self._native_bucket_limit,
++                )
++            else:
++                self._native_lock = Lock()
++                self._native_state = NativeHistogramState(self._native_bucket_limit)
++                self._classic_counts = [0] * len(self._upper_bounds)
++                self._exemplars: Dict[int, Exemplar] = {}
++            return
++
++        self._buckets: List[values.ValueClass] = []
+         bucket_labelnames = self._labelnames + ('le',)
+         self._sum = values.ValueClass(self._type, self._name, self._name + '_sum', self._labelnames, self._labelvalues, self._documentation)
+         for b in self._upper_bounds:
+@@ -675,6 +705,10 @@ class Histogram(MetricWrapperBase):
+         for details.
+         """
+         self._raise_if_not_observable()
++        if self._native_bucket_limit is not None:
++            self._observe_native(amount, exemplar)
++            return
++
+         self._sum.inc(amount)
+         for i, bound in enumerate(self._upper_bounds):
+             if amount <= bound:
+@@ -684,6 +718,23 @@ class Histogram(MetricWrapperBase):
+                     self._buckets[i].set_exemplar(Exemplar(exemplar, amount, time.time()))
+                 break
+ 
++    def _observe_native(self, amount: float, exemplar: Optional[Dict[str, str]]) -> None:
++        bucket = next((i for i, bound in enumerate(self._upper_bounds) if amount <= bound), None)
++        amount = float(amount)
++        if self._native_store is not None:
++            self._native_store.observe(amount, bucket)
++            if bucket is not None and exemplar:
++                _validate_exemplar(exemplar)
++            return
++
++        with self._native_lock:
++            self._native_state.observe(amount)
++            if bucket is not None:
++                self._classic_counts[bucket] += 1
++                if exemplar:
++                    _validate_exemplar(exemplar)
++                    self._exemplars[bucket] = Exemplar(exemplar, amount, time.time())
++
+     def time(self) -> Timer:
+         """Time a block of code or function, and observe the duration in seconds.
+ 
+@@ -693,13 +744,29 @@ class Histogram(MetricWrapperBase):
+ 
+     def _child_samples(self) -> Iterable[Sample]:
+         samples = []
++        native = None
++        bucket_values: Iterable[Tuple[float, Optional[Exemplar]]]
++        if self._native_bucket_limit is None:
++            bucket_values = ((bucket.get(), bucket.get_exemplar()) for bucket in self._buckets)
++        elif self._native_store is not None:
++            state, counts = self._native_store.get()
++            native = state.sample()
++            bucket_values = [(count, None) for count in counts]
++        else:
++            with self._native_lock:
++                native = self._native_state.sample()
++                bucket_values = [(count, self._exemplars.get(i)) for i, count in enumerate(self._classic_counts)]
++
++        if native is not None:
++            samples.append(Sample('', {}, 0.0, native_histogram=native))
++
+         acc = 0.0
+-        for i, bound in enumerate(self._upper_bounds):
+-            acc += self._buckets[i].get()
+-            samples.append(Sample('_bucket', {'le': floatToGoString(bound)}, acc, None, self._buckets[i].get_exemplar()))
++        for bound, (count, exemplar) in zip(self._upper_bounds, bucket_values):
++            acc += count
++            samples.append(Sample('_bucket', {'le': floatToGoString(bound)}, acc, exemplar=exemplar))
+         samples.append(Sample('_count', {}, acc, None, None))
+         if self._upper_bounds[0] >= 0:
+-            samples.append(Sample('_sum', {}, self._sum.get(), None, None))
++            samples.append(Sample('_sum', {}, self._sum.get() if native is None else native.sum_value))
+         if _use_created:
+             samples.append(Sample('_created', {}, self._created, None, None))
+         return tuple(samples)
+diff --git a/prometheus_client/multiprocess.py b/prometheus_client/multiprocess.py
+index db55874..5ef9376 100644
+--- a/prometheus_client/multiprocess.py
++++ b/prometheus_client/multiprocess.py
+@@ -1,15 +1,19 @@
+ from collections import defaultdict
++from fnmatch import fnmatch
+ import glob
+ import json
+ import os
+ import warnings
+ 
++from ._histogram_storage import HISTOGRAM_STORE_FILE, read_histograms
+ from .metrics import Gauge
+ from .metrics_core import Metric
+ from .mmap_dict import MmapedDict
+ from .samples import Sample
+ from .utils import floatToGoString
+ 
++_HISTOGRAM_STORE_GLOB = HISTOGRAM_STORE_FILE.format('*')
++
+ try:  # Python3
+     FileNotFoundError
+ except NameError:  # Python >= 2.5
+@@ -34,18 +38,19 @@ class MultiProcessCollector:
+ 
+     @staticmethod
+     def merge(files, accumulate=True):
+-        """Merge metrics from given mmap files.
++        """Merge metrics from given multiprocess files.
+ 
+-        By default, histograms are accumulated, as per prometheus wire format.
++        By default, classic histogram buckets are accumulated, as per prometheus wire format.
+         But if writing the merged data back to mmap files, use
+         accumulate=False to avoid compound accumulation.
+         """
+-        metrics = MultiProcessCollector._read_metrics(files)
+-        return MultiProcessCollector._accumulate_metrics(metrics, accumulate)
++        metrics, native_histograms = MultiProcessCollector._read_metrics(files)
++        return MultiProcessCollector._accumulate_metrics(metrics, accumulate, native_histograms)
+ 
+     @staticmethod
+     def _read_metrics(files):
+         metrics = {}
++        native_histograms = defaultdict(dict)
+         key_cache = {}
+ 
+         def _parse_key(key):
+@@ -57,7 +62,24 @@ class MultiProcessCollector:
+             return val
+ 
+         for f in files:
+-            parts = os.path.basename(f).split('_')
++            filename = os.path.basename(f)
++            if fnmatch(filename, _HISTOGRAM_STORE_GLOB):
++                for name, documentation, labels, bounds, state, counts in read_histograms(f):
++                    labels_key = tuple(sorted(labels.items()))
++                    metric = metrics.get(name)
++                    if metric is None:
++                        metric = metrics[name] = Metric(name, documentation, 'histogram')
++                    if bounds[0] >= 0:
++                        metric.add_sample(name + '_sum', labels_key, state.sum)
++                    for bound, count in zip(bounds, counts):
++                        metric.add_sample(name + '_bucket', labels_key + (('le', floatToGoString(bound)),), count)
++
++                    pooled = native_histograms[name].setdefault(labels_key, state)
++                    if pooled is not state:
++                        pooled.merge(state)
++                continue
++
++            parts = filename.split('_')
+             typ = parts[0]
+             try:
+                 file_values = MmapedDict.read_all_values_from_file(f)
+@@ -83,10 +105,10 @@ class MultiProcessCollector:
+                 else:
+                     # The duplicates and labels are fixed in the next for.
+                     metric.add_sample(name, labels_key, value)
+-        return metrics
++        return metrics, native_histograms
+ 
+     @staticmethod
+-    def _accumulate_metrics(metrics, accumulate):
++    def _accumulate_metrics(metrics, accumulate, native_histograms):
+         for metric in metrics.values():
+             samples = defaultdict(lambda: defaultdict(float))
+             sample_timestamps = defaultdict(lambda: defaultdict(float))
+@@ -161,13 +183,17 @@ class MultiProcessCollector:
+ 
+             # Convert to correct sample format.
+             metric.samples = []
+-            for _, samples_by_labels in samples.items():
+-                for (name_, labels), value in samples_by_labels.items():
+-                    metric.samples.append(Sample(name_, dict(labels), value))
++            native = native_histograms.get(metric.name, {})
++            for labels, samples_by_labels in samples.items():
++                if labels in native:
++                    metric.add_sample(metric.name, dict(labels), 0.0, native_histogram=native[labels].sample())
++                for (name_, sample_labels), value in samples_by_labels.items():
++                    metric.samples.append(Sample(name_, dict(sample_labels), value))
+         return metrics.values()
+ 
+     def collect(self):
+         files = glob.glob(os.path.join(self._path, '*.db'))
++        files.extend(glob.glob(os.path.join(self._path, _HISTOGRAM_STORE_GLOB)))
+         return self.merge(files, accumulate=True)
+ 
+ 
+diff --git a/prometheus_client/openmetrics/exposition.py b/prometheus_client/openmetrics/exposition.py
+index 5a7711b..86d0ade 100644
+--- a/prometheus_client/openmetrics/exposition.py
++++ b/prometheus_client/openmetrics/exposition.py
+@@ -61,18 +61,30 @@ def generate_latest(registry, escaping=UNDERSCORES, version="1.0.0"):
+     for metric in registry.collect():
+         try:
+             mname = metric.name
++            escaped_mname = escape_metric_name(mname, escaping)
+             output.append('# HELP {} {}\n'.format(
+-                escape_metric_name(mname, escaping), _escape(metric.documentation, ALLOWUTF8, _is_legacy_labelname_rune)))
+-            output.append(f'# TYPE {escape_metric_name(mname, escaping)} {metric.type}\n')
++                escaped_mname, _escape(metric.documentation, ALLOWUTF8, _is_legacy_labelname_rune)))
++            output.append(f'# TYPE {escaped_mname} {metric.type}\n')
+             if metric.unit:
+-                output.append(f'# UNIT {escape_metric_name(mname, escaping)} {metric.unit}\n')
++                output.append(f'# UNIT {escaped_mname} {metric.unit}\n')
+             for s in metric.samples:
+-                if escaping == ALLOWUTF8 and not _is_valid_legacy_metric_name(s.name):
+-                    labelstr = escape_metric_name(s.name, escaping)
++                # Legacy OpenMetrics versions only expose the classic series.
++                if s.native_histogram and parse_version(version) < (2, 0, 0):
++                    continue
++
++                sample_name = escape_metric_name(s.name, escaping)
++                if escaping == ALLOWUTF8 and sample_name.startswith('"'):
++                    labelstr = sample_name
++                    sample_name = ''
+                     if s.labels:
+                         labelstr += ','
+                 else:
+                     labelstr = ''
++                    if metric.type == 'histogram' and s.name.startswith(mname):
++                        suffix = s.name[len(mname):]
++                        if suffix in ('', '_bucket', '_count', '_sum', '_created'):
++                            # The protocol suffix follows the escaped family name.
++                            sample_name = escaped_mname + suffix
+ 
+                 if s.labels:
+                     items = sorted(s.labels.items())
+@@ -90,11 +102,6 @@ def generate_latest(registry, escaping=UNDERSCORES, version="1.0.0"):
+                 timestamp = ''
+                 if s.timestamp is not None:
+                     timestamp = f' {s.timestamp}'
+-                
+-                # Skip native histogram samples entirely if version < 2.0.0
+-                if s.native_histogram and parse_version(version) < (2, 0, 0):
+-                    continue
+-                
+                 native_histogram = ''
+                 negative_spans = ''
+                 negative_deltas = ''
+@@ -147,21 +154,7 @@ def generate_latest(registry, escaping=UNDERSCORES, version="1.0.0"):
+                     value = native_histogram
+                 elif s.value is not None:
+                     value = floatToGoString(s.value)
+-                if (escaping != ALLOWUTF8) or _is_valid_legacy_metric_name(s.name):
+-                    output.append('{}{} {}{}{}\n'.format(
+-                        _escape(s.name, escaping, _is_legacy_labelname_rune),
+-                        labelstr,
+-                        value,
+-                        timestamp,
+-                        exemplarstr
+-                    ))
+-                else:
+-                    output.append('{} {}{}{}\n'.format(
+-                        labelstr,
+-                        value,
+-                        timestamp,
+-                        exemplarstr
+-                    ))
++                output.append(f'{sample_name}{labelstr} {value}{timestamp}{exemplarstr}\n')
+         except Exception as exception:
+             exception.args = (exception.args or ('',)) + (metric,)
+             raise
+diff --git a/prometheus_client/openmetrics/parser.py b/prometheus_client/openmetrics/parser.py
+index 0c5c9c4..3801dce 100644
+--- a/prometheus_client/openmetrics/parser.py
++++ b/prometheus_client/openmetrics/parser.py
+@@ -231,83 +231,47 @@ def _parse_remaining_text(text):
+     return val, ts, exemplar
+ 
+ 
+-def _parse_nh_sample(text, suffixes):
++def _parse_nh_sample(text, family_name):
+     """Determines if the line has a native histogram sample, and parses it if so."""
+-    labels_start = _next_unquoted_char(text, '{')
+-    labels_end = -1
+-
+-    # Finding a native histogram sample requires careful parsing of
+-    # possibly-quoted text, which can appear in metric names, label names, and
+-    # values.
+-    # 
+-    # First, we need to determine if there are metric labels. Find the space
+-    # between the metric definition and the rest of the line. Look for unquoted
+-    # space or {.
+-    i = 0
+-    has_metric_labels = False
+-    i = _next_unquoted_char(text, ' {')
+-    if i == -1:
++    name_end = _next_unquoted_char(text, ' {')
++    if name_end == -1:
+         return
+ 
+-    # If the first unquoted char was a {, then that is the metric labels (which
+-    # could contain a UTF-8 metric name).
+-    if text[i] == '{':
+-        has_metric_labels = True
+-        # Consume the labels -- jump ahead to the close bracket.
+-        labels_end = i = _next_unquoted_char(text, '}', i)
++    labels_end = name_end
++    has_labels = text[name_end] == '{'
++    if has_labels:
++        labels_end = _next_unquoted_char(text, '}', name_end)
+         if labels_end == -1:
+             raise ValueError
+-    
+-    # If there is no subsequent unquoted {, then it's definitely not a nh.
+-    nh_value_start = _next_unquoted_char(text, '{', i + 1)
++
++    # A brace after the optional labels may start a sample value or an exemplar.
++    nh_value_start = _next_unquoted_char(text, '{', labels_end + 1)
+     if nh_value_start == -1:
+         return
+-    
+-    # Edge case: if there is an unquoted # between the metric definition and the {,
+-    # then this is actually an exemplar
+-    exemplar = _next_unquoted_char(text, '#', i + 1)
++    exemplar = _next_unquoted_char(text, '#', labels_end + 1)
+     if exemplar != -1 and exemplar < nh_value_start:
+         return
+-    
+-    nh_value_end = _next_unquoted_char(text, '}', nh_value_start)
+-    if nh_value_end == -1:
+-        raise ValueError
+-    
+-    if has_metric_labels:
+-        labelstext = text[labels_start + 1:labels_end]
+-        labels = parse_labels(labelstext, True)
+-        name_end = labels_start
+-        name = text[:name_end]
+-        if name.endswith(suffixes):
+-            raise ValueError("the sample name of a native histogram with labels should have no suffixes", name)
++    if _next_unquoted_char(text, '}', nh_value_start) == -1:
++        raise ValueError("Unclosed native histogram value: " + text)
++
++    name = text[:name_end]
++    labels = None
++    if has_labels:
++        labels = parse_labels(text[name_end + 1:labels_end], True)
+         if not name:
+             # Name might be in the labels
+-            if '__name__' not in labels:
+-                raise ValueError
+-            name = labels['__name__']
+-            del labels['__name__']
+-            # Edge case: the only "label" is the name definition.
+-            if not labels:
+-                labels = None
+-             
+-        nh_value = text[nh_value_start:]
+-        nat_hist_value = _parse_nh_struct(nh_value)
+-        return Sample(name, labels, None, None, None, nat_hist_value)
+-    # check if it's a native histogram
+-    else:
+-        nh_value = text[nh_value_start:]
+-        name_end = nh_value_start - 1
+-        name = text[:name_end]
+-        if name.endswith(suffixes):
+-            raise ValueError("the sample name of a native histogram should have no suffixes", name)
+-        # Not possible for UTF-8 name here, that would have been caught as having a labelset.
+-        nat_hist_value = _parse_nh_struct(nh_value)
+-        return Sample(name, None, None, None, None, nat_hist_value)      
++            name = labels.pop('__name__', '')
++            labels = labels or None
++        elif '__name__' in labels:
++            raise ValueError("metric name specified more than once")
++    if name != family_name:
++        raise ValueError("Native histogram sample does not match its family: " + name)
++    return Sample(name, labels, None, native_histogram=_parse_nh_struct(text[nh_value_start:]))
+ 
+ 
+ def _parse_nh_struct(text):
+     pattern = r'(\w+):\s*([^,}]+)'
+-    re_spans = re.compile(r'(positive_spans|negative_spans):\[(\d+:\d+(,\d+:\d+)*)\]')
++    re_spans = re.compile(r'(positive_spans|negative_spans):\[(-?\d+:\d+(?:,-?\d+:\d+)*)\]')
+     re_deltas = re.compile(r'(positive_deltas|negative_deltas):\[(-?\d+(?:,-?\d+)*)\]')
+ 
+     items = dict(re.findall(pattern, text))
+@@ -401,6 +365,10 @@ def _group_for_sample(sample, name, typ):
+ def _check_histogram(samples, name):
+     group = None
+     timestamp = None
++    native_sums = {
++        frozenset((s.labels or {}).items()): s.native_histogram.sum_value
++        for s in samples if s.native_histogram is not None
++    }
+ 
+     def do_checks():
+         if bucket != float('+Inf'):
+@@ -411,8 +379,9 @@ def _check_histogram(samples, name):
+             raise ValueError("_count must be present if _sum is present: " + name)
+         if has_gsum and count is None:
+             raise ValueError("_gcount must be present if _gsum is present: " + name)
+-        if not (has_sum or has_gsum) and count is not None:
+-            raise ValueError("_sum/_gsum must be present if _count is present: " + name)
++        if count is not None and not (has_sum or has_gsum):
++            if not has_negative_buckets or frozenset(group.items()) not in native_sums:
++                raise ValueError("_sum/_gsum must be present if _count is present: " + name)
+         if has_negative_buckets and has_sum:
+             raise ValueError("Cannot have _sum with negative buckets: " + name)
+         if not has_negative_buckets and has_negative_gsum:
+@@ -448,8 +417,14 @@ def _check_histogram(samples, name):
+             value = s.value
+         elif suffix in ['_count', '_gcount']:
+             count = s.value
+-        elif suffix in ['_sum']:
++        elif suffix == '_sum':
+             has_sum = True
++            # Hybrid histograms can carry a signed or NaN observation sum.
++            # Keep classic-only validation for groups without a matching sum.
++            if math.isnan(s.value) or s.value < 0:
++                native_sum = native_sums.get(frozenset(g.items()))
++                if native_sum is None or not (s.value == native_sum or (math.isnan(s.value) and math.isnan(native_sum))):
++                    raise ValueError("Invalid histogram sum: " + name)
+         elif suffix in ['_gsum']:
+             has_gsum = True
+             if s.value < 0:
+@@ -504,7 +479,6 @@ def text_fd_to_metric_families(fd):
+         metric.samples = samples
+         return metric
+ 
+-    is_nh = False
+     typ = None
+     for line in fd:
+         if line[-1] == '\n':
+@@ -561,17 +535,12 @@ def text_fd_to_metric_families(fd):
+                 raise ValueError("Invalid line: " + line)
+         else:
+             if typ == 'histogram':
+-                # set to true to account for native histograms naming exceptions/sanitizing differences
+-                is_nh = True
+-                sample = _parse_nh_sample(line, tuple(type_suffixes['histogram']))
+-                # It's not a native histogram
+-                if sample is None:
+-                    is_nh = False
+-                    sample = _parse_sample(line)              
+-            else:
+-                is_nh = False
+-                sample = _parse_sample(line)
+-            if sample.name not in allowed_names and not is_nh:
++                sample = _parse_nh_sample(line, name)
++                if sample is not None:
++                    samples.append(sample)
++                    continue
++            sample = _parse_sample(line)
++            if sample.name not in allowed_names:
+                 if name is not None:
+                     yield build_metric(name, documentation, typ, unit, samples)
+                 # Start an unknown metric.
+@@ -606,29 +575,26 @@ def text_fd_to_metric_families(fd):
+                          or _isUncanonicalNumber(sample.labels['quantile']))):
+                 raise ValueError("Invalid quantile label: " + line)
+ 
+-            if not is_nh:
+-                g = tuple(sorted(_group_for_sample(sample, name, typ).items()))
+-                if group is not None and g != group and g in seen_groups:
+-                    raise ValueError("Invalid metric grouping: " + line)
+-                if group is not None and g == group:
+-                    if (sample.timestamp is None) != (group_timestamp is None):
+-                        raise ValueError("Mix of timestamp presence within a group: " + line)
+-                    if group_timestamp is not None and group_timestamp > sample.timestamp and typ != 'info':
+-                        raise ValueError("Timestamps went backwards within a group: " + line)
+-                else:
+-                    group_timestamp_samples = set()
+-
+-                series_id = (sample.name, tuple(sorted(sample.labels.items())))
+-                if sample.timestamp != group_timestamp or series_id not in group_timestamp_samples:
+-                    # Not a duplicate due to timestamp truncation.
+-                    samples.append(sample)
+-                group_timestamp_samples.add(series_id)
+-
+-                group = g
+-                group_timestamp = sample.timestamp
+-                seen_groups.add(g)
++            g = tuple(sorted(_group_for_sample(sample, name, typ).items()))
++            if group is not None and g != group and g in seen_groups:
++                raise ValueError("Invalid metric grouping: " + line)
++            if group is not None and g == group:
++                if (sample.timestamp is None) != (group_timestamp is None):
++                    raise ValueError("Mix of timestamp presence within a group: " + line)
++                if group_timestamp is not None and group_timestamp > sample.timestamp and typ != 'info':
++                    raise ValueError("Timestamps went backwards within a group: " + line)
+             else:
++                group_timestamp_samples = set()
++
++            series_id = (sample.name, tuple(sorted(sample.labels.items())))
++            if sample.timestamp != group_timestamp or series_id not in group_timestamp_samples:
++                # Not a duplicate due to timestamp truncation.
+                 samples.append(sample)
++            group_timestamp_samples.add(series_id)
++
++            group = g
++            group_timestamp = sample.timestamp
++            seen_groups.add(g)
+ 
+             if typ == 'stateset' and sample.value not in [0, 1]:
+                 raise ValueError("Stateset samples can only have values zero and one: " + line)
+@@ -636,11 +602,12 @@ def text_fd_to_metric_families(fd):
+                 raise ValueError("Info samples can only have value one: " + line)
+             if typ == 'summary' and name == sample.name and sample.value < 0:
+                 raise ValueError("Quantile values cannot be negative: " + line)
+-            if sample.name[len(name):] in ['_total', '_sum', '_count', '_bucket', '_gcount', '_gsum'] and math.isnan(
+-                    sample.value):
+-                raise ValueError("Counter-like samples cannot be NaN: " + line)
+-            if sample.name[len(name):] in ['_total', '_sum', '_count', '_bucket', '_gcount'] and sample.value < 0:
+-                raise ValueError("Counter-like samples cannot be negative: " + line)
++            suffix = sample.name[len(name):]
++            if typ != 'histogram' or suffix != '_sum':  # Histogram sums are checked in _check_histogram.
++                if suffix in ['_total', '_sum', '_count', '_bucket', '_gcount', '_gsum'] and math.isnan(sample.value):
++                    raise ValueError("Counter-like samples cannot be NaN: " + line)
++                if suffix in ['_total', '_sum', '_count', '_bucket', '_gcount'] and sample.value < 0:
++                    raise ValueError("Counter-like samples cannot be negative: " + line)
+             if sample.exemplar and not (
+                     (typ in ['histogram', 'gaugehistogram'] and sample.name.endswith('_bucket'))
+                     or (typ in ['counter'] and sample.name.endswith('_total'))):
+diff --git a/prometheus_client/values.py b/prometheus_client/values.py
+index 16c745e..799ec73 100644
+--- a/prometheus_client/values.py
++++ b/prometheus_client/values.py
+@@ -3,6 +3,7 @@ from threading import Lock
+ from typing import Callable, List
+ import warnings
+ 
++from ._histogram_storage import HistogramStore
+ from .mmap_dict import mmap_key, MmapedDict
+ 
+ _multi_process_cleanups: List[Callable[[], None]] = []
+@@ -14,6 +15,13 @@ def close_all_multiprocess_files():
+     _multi_process_cleanups.clear()
+ 
+ 
++def _use_legacy_multiprocess_dir():
++    # This deprecation warning can go away when removing the compatibility.
++    if 'prometheus_multiproc_dir' in os.environ and 'PROMETHEUS_MULTIPROC_DIR' not in os.environ:
++        os.environ['PROMETHEUS_MULTIPROC_DIR'] = os.environ['prometheus_multiproc_dir']
++        warnings.warn("prometheus_multiproc_dir variable has been deprecated in favor of the upper case naming PROMETHEUS_MULTIPROC_DIR", DeprecationWarning)
++
++
+ class MutexValue:
+     """A float protected by a mutex."""
+ 
+@@ -75,15 +83,17 @@ def MultiProcessValue(process_identifier=os.getpid):
+ 
+         def __init__(self, typ, metric_name, name, labelnames, labelvalues, help_text, multiprocess_mode='', **kwargs):
+             self._params = typ, metric_name, name, labelnames, labelvalues, help_text, multiprocess_mode
+-            # This deprecation warning can go away in a few releases when removing the compatibility
+-            if 'prometheus_multiproc_dir' in os.environ and 'PROMETHEUS_MULTIPROC_DIR' not in os.environ:
+-                os.environ['PROMETHEUS_MULTIPROC_DIR'] = os.environ['prometheus_multiproc_dir']
+-                warnings.warn("prometheus_multiproc_dir variable has been deprecated in favor of the upper case naming PROMETHEUS_MULTIPROC_DIR", DeprecationWarning)
++            _use_legacy_multiprocess_dir()
+             with lock:
+                 self.__check_for_pid_change()
+                 self.__reset()
+                 values.append(self)
+ 
++        @staticmethod
++        def _histogram_store(name, documentation, labels, bounds, limit):
++            _use_legacy_multiprocess_dir()
++            return HistogramStore(os.environ['PROMETHEUS_MULTIPROC_DIR'], process_identifier, name, documentation, labels, bounds, limit)
++
+         def __reset(self):
+             typ, metric_name, name, labelnames, labelvalues, help_text, multiprocess_mode = self._params
+             if typ == 'gauge':

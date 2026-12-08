@@ -1,0 +1,2117 @@
+diff --git a/tests/memory_reclamation.rs b/tests/memory_reclamation.rs
+new file mode 100644
+index 0000000..a7b3c1e
+--- /dev/null
++++ b/tests/memory_reclamation.rs
+@@ -0,0 +1,1210 @@
++use std::cell::{Cell as StdCell, RefCell};
++use std::cmp::Reverse;
++use std::collections::{BTreeMap as StdBTreeMap, BinaryHeap};
++use std::rc::Rc;
++
++use ic_stable_structures::btreemap::BTreeMap;
++use ic_stable_structures::btreeset::BTreeSet;
++use ic_stable_structures::cell::Cell as StableCell;
++use ic_stable_structures::file_mem::FileMemory;
++use ic_stable_structures::memory_manager::{MemoryId, MemoryManager};
++use ic_stable_structures::min_heap::MinHeap;
++use ic_stable_structures::storable::Blob;
++use ic_stable_structures::vec::Vec as StableVec;
++use ic_stable_structures::vec_mem::VectorMemory;
++use ic_stable_structures::{Memory, RestrictedMemory};
++
++const PAGE_SIZE: u64 = 65536;
++const ONE_MIB: usize = 1024 * 1024;
++
++/// A custom capped `Memory` that does NOT implement `shrink` (so it compiles on base
++/// and inherits the default `shrink -> -1` on implementations adding `Memory::shrink`),
++/// while deterministically counting total bytes written.
++#[derive(Clone)]
++struct CappedUnshrinkableCountingMemory {
++    inner: VectorMemory,
++    max_pages: u64,
++    bytes_written: Rc<StdCell<u64>>,
++}
++
++impl CappedUnshrinkableCountingMemory {
++    fn new(max_pages: u64) -> Self {
++        Self {
++            inner: VectorMemory::default(),
++            max_pages,
++            bytes_written: Rc::new(StdCell::new(0)),
++        }
++    }
++
++    fn reset_written(&self) {
++        self.bytes_written.set(0);
++    }
++
++    fn written(&self) -> u64 {
++        self.bytes_written.get()
++    }
++}
++
++impl Memory for CappedUnshrinkableCountingMemory {
++    fn size(&self) -> u64 {
++        self.inner.size()
++    }
++
++    fn grow(&self, pages: u64) -> i64 {
++        let cur = self.inner.size();
++        match cur.checked_add(pages) {
++            Some(next) if next <= self.max_pages => self.inner.grow(pages),
++            _ => -1,
++        }
++    }
++
++    fn read(&self, offset: u64, dst: &mut [u8]) {
++        self.inner.read(offset, dst)
++    }
++
++    fn write(&self, offset: u64, src: &[u8]) {
++        self.bytes_written
++            .set(self.bytes_written.get() + src.len() as u64);
++        self.inner.write(offset, src)
++    }
++}
++
++fn tagged_vec(tag: u32, len: usize) -> Vec<u8> {
++    let mut v = vec![(tag % 251) as u8; len];
++    if len >= 4 {
++        v[0..4].copy_from_slice(&tag.to_le_bytes());
++    }
++    if len >= 8 {
++        v[len - 4..len].copy_from_slice(&(!tag).to_le_bytes());
++    }
++    v
++}
++
++fn fixed_block(tag: u32) -> [u8; 4096] {
++    let mut arr = [(tag % 251) as u8; 4096];
++    arr[0..4].copy_from_slice(&tag.to_le_bytes());
++    arr[4092..4096].copy_from_slice(&(!tag).to_le_bytes());
++    arr
++}
++
++// ============================================================================
++// 1. MemoryManager + RestrictedMemory & Multi-Structure Reclamation Scenarios
++// ============================================================================
++
++#[test]
++fn btreemap_513_page_restricted_memory_pop_first_reuses_buckets() {
++    let raw = VectorMemory::default();
++    let restricted = RestrictedMemory::new(raw, 0..513);
++
++    {
++        let mgr = MemoryManager::init(restricted.clone());
++        let mem0 = mgr.get(MemoryId::new(0));
++        let mut map0: BTreeMap<u32, Vec<u8>, _> = BTreeMap::init(mem0.clone());
++
++        for i in 0..25u32 {
++            map0.insert(i, tagged_vec(i, ONE_MIB));
++        }
++        assert_eq!(restricted.size(), 513);
++
++        for expected_k in 0..24u32 {
++            let (k, v) = map0.pop_first().expect("pop_first must return entry");
++            assert_eq!(k, expected_k);
++            assert_eq!(v.len(), ONE_MIB);
++            assert_eq!(&v[0..4], &expected_k.to_le_bytes());
++        }
++
++        assert_eq!(map0.len(), 1);
++        assert!(
++            mem0.size() <= 128,
++            "mem0 should compact into 1 bucket (<= 128 pages), got {}",
++            mem0.size()
++        );
++        assert!(
++            restricted.size() <= 129,
++            "trailing free buckets should shrink RestrictedMemory, got {}",
++            restricted.size()
++        );
++
++        // MemoryId(1) can now grow and store data across the 3 freed buckets.
++        let mem1 = mgr.get(MemoryId::new(1));
++        assert!(mem1.grow(1) >= 0, "MemoryId(1) must grow in reclaimed space");
++        let mut map1: BTreeMap<u32, Vec<u8>, _> = BTreeMap::new(mem1);
++        for j in 0..15u32 {
++            map1.insert(100 + j, tagged_vec(100 + j, ONE_MIB));
++        }
++        assert!(restricted.size() <= 513);
++    }
++
++    // Reopen MemoryManager and both BTreeMaps to verify persistence across bucket reuse.
++    let mgr = MemoryManager::init(restricted);
++    let map0: BTreeMap<u32, Vec<u8>, _> = BTreeMap::init(mgr.get(MemoryId::new(0)));
++    let map1: BTreeMap<u32, Vec<u8>, _> = BTreeMap::init(mgr.get(MemoryId::new(1)));
++
++    assert_eq!(map0.len(), 1);
++    assert_eq!(map0.get(&24), Some(tagged_vec(24, ONE_MIB)));
++    assert_eq!(map1.len(), 15);
++    for j in 0..15u32 {
++        assert_eq!(map1.get(&(100 + j)), Some(tagged_vec(100 + j, ONE_MIB)));
++    }
++}
++
++#[test]
++fn btreemap_overwrite_large_values_in_memory_manager_recycles_buckets() {
++    let restricted = RestrictedMemory::new(VectorMemory::default(), 0..513);
++    {
++        let mgr = MemoryManager::init(restricted.clone());
++        let mem0 = mgr.get(MemoryId::new(0));
++        let mut map0: BTreeMap<u32, Vec<u8>, _> = BTreeMap::init(mem0.clone());
++
++        for i in 0..25u32 {
++            map0.insert(i, tagged_vec(i, ONE_MIB));
++        }
++        assert_eq!(restricted.size(), 513);
++
++        // Overwrite 24 of the 25 1 MiB values with 16-byte values.
++        for i in 0..24u32 {
++            let prev = map0.insert(i, tagged_vec(1000 + i, 16)).unwrap();
++            assert_eq!(prev.len(), ONE_MIB);
++        }
++
++        assert!(
++            mem0.size() <= 128,
++            "overwriting with small values should compact mem0 into 1 bucket, got {}",
++            mem0.size()
++        );
++
++        let mem1 = mgr.get(MemoryId::new(1));
++        assert_eq!(mem1.grow(200), 0);
++        mem1.write(199 * PAGE_SIZE, &[0x5A; 64]);
++    }
++
++    let mgr = MemoryManager::init(restricted);
++    let map0: BTreeMap<u32, Vec<u8>, _> = BTreeMap::init(mgr.get(MemoryId::new(0)));
++    let mem1 = mgr.get(MemoryId::new(1));
++
++    assert_eq!(map0.len(), 25);
++    for i in 0..24u32 {
++        assert_eq!(map0.get(&i), Some(tagged_vec(1000 + i, 16)));
++    }
++    assert_eq!(map0.get(&24), Some(tagged_vec(24, ONE_MIB)));
++
++    let mut check = [0u8; 64];
++    mem1.read(199 * PAGE_SIZE, &mut check);
++    assert_eq!(check, [0x5A; 64]);
++}
++
++#[test]
++fn multi_structure_interleaved_churn_across_memory_ids_and_reopen() {
++    let backing = VectorMemory::default();
++    let peak_backing;
++    {
++        let mgr = MemoryManager::init_with_bucket_size(backing.clone(), 4);
++        let mut map: BTreeMap<u32, Vec<u8>, _> = BTreeMap::init(mgr.get(MemoryId::new(0)));
++        let vec_store: StableVec<[u8; 4096], _> = StableVec::init(mgr.get(MemoryId::new(1)));
++        let mut set: BTreeSet<Vec<u8>, _> = BTreeSet::init(mgr.get(MemoryId::new(2)));
++        let mut heap: MinHeap<(u32, [u8; 4096]), _> = MinHeap::init(mgr.get(MemoryId::new(3)));
++        let mut cell: StableCell<Vec<u8>, _> =
++            StableCell::init(mgr.get(MemoryId::new(4)), tagged_vec(900, ONE_MIB));
++
++        for i in 0..20u32 {
++            map.insert(i, tagged_vec(i, 65536));
++            set.insert(tagged_vec(200 + i, 65536));
++        }
++        for i in 0..200u32 {
++            vec_store.push(&fixed_block(i));
++            heap.push(&(200 - i, fixed_block(400 + i)));
++        }
++
++        peak_backing = backing.size();
++        assert!(peak_backing >= 80);
++
++        // Shrink interior MemoryId(0) completely via clear_new, then grow MemoryId(1) into recycled buckets.
++        map.clear_new();
++        map.insert(77, tagged_vec(77, 128));
++
++        for extra in 200..320u32 {
++            vec_store.push(&fixed_block(extra));
++        }
++        // Now prune vec_store, set, heap, and cell down to small live footprints.
++        for _ in 0..304 {
++            assert!(vec_store.pop().is_some());
++        }
++        for _ in 0..19 {
++            assert!(set.pop_first().is_some());
++        }
++        for _ in 0..195 {
++            assert!(heap.pop().is_some());
++        }
++        cell.set(tagged_vec(901, 64));
++    }
++
++    assert!(
++        backing.size() <= 45,
++        "expected backing memory to shrink substantially from peak {peak_backing}, got {}",
++        backing.size()
++    );
++
++    // Reopen MemoryManager and all 5 structures and validate every surviving item.
++    let mgr = MemoryManager::init(backing);
++    let map: BTreeMap<u32, Vec<u8>, _> = BTreeMap::init(mgr.get(MemoryId::new(0)));
++    let vec_store: StableVec<[u8; 4096], _> = StableVec::init(mgr.get(MemoryId::new(1)));
++    let set: BTreeSet<Vec<u8>, _> = BTreeSet::init(mgr.get(MemoryId::new(2)));
++    let mut heap: MinHeap<(u32, [u8; 4096]), _> = MinHeap::init(mgr.get(MemoryId::new(3)));
++    let cell: StableCell<Vec<u8>, _> = StableCell::init(mgr.get(MemoryId::new(4)), Vec::new());
++
++    assert_eq!(map.get(&77), Some(tagged_vec(77, 128)));
++    assert_eq!(vec_store.len(), 16);
++    for i in 0..16u32 {
++        assert_eq!(vec_store.get(i as u64), Some(fixed_block(i)));
++    }
++    assert_eq!(set.len(), 1);
++    assert!(set.contains(&tagged_vec(219, 65536)));
++    assert_eq!(heap.len(), 5);
++    let mut prev_key = 0;
++    while let Some((k, payload)) = heap.pop() {
++        assert!(k > prev_key);
++        assert_eq!(payload, fixed_block(400 + (200 - k)));
++        prev_key = k;
++    }
++    assert_eq!(cell.get(), &tagged_vec(901, 64));
++}
++
++#[test]
++fn clearing_all_structures_in_memory_manager_shrinks_backing_to_single_bucket_each() {
++    let backing = VectorMemory::default();
++    let mgr = MemoryManager::init_with_bucket_size(backing.clone(), 4);
++
++    let m0 = mgr.get(MemoryId::new(0));
++    let m1 = mgr.get(MemoryId::new(1));
++    let m2 = mgr.get(MemoryId::new(2));
++
++    let mut map: BTreeMap<u32, Vec<u8>, _> = BTreeMap::new(m0.clone());
++    let mut set: BTreeSet<Vec<u8>, _> = BTreeSet::new(m1.clone());
++    let vec_store: StableVec<[u8; 4096], _> = StableVec::new(m2.clone());
++
++    for i in 0..24u32 {
++        map.insert(i, tagged_vec(i, 65536));
++        set.insert(tagged_vec(100 + i, 65536));
++    }
++    for i in 0..384u32 {
++        vec_store.push(&fixed_block(i));
++    }
++
++    assert!(backing.size() >= 70);
++
++    map.clear_new();
++    set.clear();
++    while vec_store.pop().is_some() {}
++
++    assert!(m0.size() <= 1);
++    assert!(m1.size() <= 1);
++    assert!(m2.size() <= 1);
++    // At most 1 header page + 3 buckets of 4 pages = 13 pages.
++    assert!(
++        backing.size() <= 13,
++        "expected cleared structures to hold at most 1 bucket each (<= 13 backing pages), got {}",
++        backing.size()
++    );
++}
++
++#[test]
++fn unshrinkable_capped_backing_recycles_buckets_across_structures() {
++    // 1 header page + 4 buckets of 8 pages = 33 pages hard limit; shrink() is unsupported (-1).
++    let backing = CappedUnshrinkableCountingMemory::new(33);
++    {
++        let mgr = MemoryManager::init_with_bucket_size(backing.clone(), 8);
++        let m0 = mgr.get(MemoryId::new(0));
++        let mut map: BTreeMap<u32, Vec<u8>, _> = BTreeMap::init(m0.clone());
++
++        for i in 0..24u32 {
++            map.insert(i, tagged_vec(i, 65536));
++        }
++        assert_eq!(backing.size(), 33);
++
++        for _ in 0..23 {
++            assert!(map.pop_first().is_some());
++        }
++        assert!(m0.size() <= 8);
++
++        // Even though backing cannot shrink, MemoryManager recycles the 3 freed buckets for MemoryId(1) & (2).
++        let vec_store: StableVec<[u8; 4096], _> = StableVec::init(mgr.get(MemoryId::new(1)));
++        for i in 0..200u32 {
++            vec_store.push(&fixed_block(i));
++        }
++
++        let _cell = StableCell::init(mgr.get(MemoryId::new(2)), tagged_vec(55, 200_000));
++        assert_eq!(backing.size(), 33);
++    }
++
++    let mgr = MemoryManager::init(backing);
++    let map: BTreeMap<u32, Vec<u8>, _> = BTreeMap::init(mgr.get(MemoryId::new(0)));
++    let vec_store: StableVec<[u8; 4096], _> = StableVec::init(mgr.get(MemoryId::new(1)));
++    let cell: StableCell<Vec<u8>, _> = StableCell::init(mgr.get(MemoryId::new(2)), Vec::new());
++
++    assert_eq!(map.get(&23), Some(tagged_vec(23, 65536)));
++    assert_eq!(vec_store.len(), 200);
++    assert_eq!(vec_store.get(199), Some(fixed_block(199)));
++    assert_eq!(cell.get(), &tagged_vec(55, 200_000));
++}
++
++#[test]
++fn file_memory_backed_manager_reclaims_disk_pages_across_reopen() {
++    let file = tempfile::tempfile().expect("tempfile must succeed");
++    let file_mem = FileMemory::new(file);
++
++    {
++        let mgr = MemoryManager::init_with_bucket_size(file_mem.clone(), 4);
++        let mut map: BTreeMap<u32, Vec<u8>, _> = BTreeMap::init(mgr.get(MemoryId::new(0)));
++        let vec_store: StableVec<[u8; 4096], _> = StableVec::init(mgr.get(MemoryId::new(1)));
++
++        for i in 0..20u32 {
++            map.insert(i, tagged_vec(i, 65536));
++        }
++        for i in 0..240u32 {
++            vec_store.push(&fixed_block(i));
++        }
++        assert!(file_mem.size() >= 35);
++
++        for _ in 0..19 {
++            map.pop_last();
++        }
++        for _ in 0..224 {
++            vec_store.pop();
++        }
++    }
++
++    assert!(
++        file_mem.size() <= 13,
++        "expected FileMemory pages to shrink to <= 13, got {}",
++        file_mem.size()
++    );
++
++    let mgr = MemoryManager::init(file_mem);
++    let map: BTreeMap<u32, Vec<u8>, _> = BTreeMap::init(mgr.get(MemoryId::new(0)));
++    let vec_store: StableVec<[u8; 4096], _> = StableVec::init(mgr.get(MemoryId::new(1)));
++
++    assert_eq!(map.len(), 1);
++    assert_eq!(map.get(&0), Some(tagged_vec(0, 65536)));
++    assert_eq!(vec_store.len(), 16);
++    assert_eq!(vec_store.get(15), Some(fixed_block(15)));
++}
++
++// ============================================================================
++// 2. BTreeMap Compaction & Shrinking
++// ============================================================================
++
++#[test]
++fn btreemap_pop_first_fifo_compacts_to_constant_factor_and_empty() {
++    let mem = VectorMemory::default();
++    let mut map: BTreeMap<u32, Vec<u8>, _> = BTreeMap::new(mem.clone());
++
++    for i in 0..40u32 {
++        map.insert(i, tagged_vec(i, 65536));
++    }
++    let peak = mem.size();
++    assert!(peak >= 40);
++
++    for expected in 0..38u32 {
++        let (k, v) = map.pop_first().unwrap();
++        assert_eq!(k, expected);
++        assert_eq!(v, tagged_vec(expected, 65536));
++    }
++
++    assert!(
++        mem.size() <= 10,
++        "expected FIFO-pruned map to shrink from {peak} to <= 10 pages, got {}",
++        mem.size()
++    );
++    assert_eq!(map.get(&38), Some(tagged_vec(38, 65536)));
++    assert_eq!(map.get(&39), Some(tagged_vec(39, 65536)));
++
++    assert_eq!(map.pop_first().unwrap().0, 38);
++    assert_eq!(map.pop_first().unwrap().0, 39);
++    assert_eq!(map.pop_first(), None);
++    assert!(map.is_empty());
++    assert!(
++        mem.size() <= 1,
++        "empty BTreeMap must occupy at most 1 page, got {}",
++        mem.size()
++    );
++}
++
++#[test]
++fn btreemap_pop_last_lifo_compacts_and_preserves_remaining_entries() {
++    let mem = VectorMemory::default();
++    let mut map: BTreeMap<u32, Vec<u8>, _> = BTreeMap::new(mem.clone());
++
++    for i in 0..40u32 {
++        map.insert(i, tagged_vec(i, 65536));
++    }
++    assert!(mem.size() >= 40);
++
++    for expected in (2..40u32).rev() {
++        let (k, v) = map.pop_last().unwrap();
++        assert_eq!(k, expected);
++        assert_eq!(v, tagged_vec(expected, 65536));
++    }
++
++    assert!(mem.size() <= 10);
++
++    let mut reloaded: BTreeMap<u32, Vec<u8>, _> = BTreeMap::init(map.into_memory());
++    assert_eq!(reloaded.len(), 2);
++    assert_eq!(reloaded.get(&0), Some(tagged_vec(0, 65536)));
++    assert_eq!(reloaded.get(&1), Some(tagged_vec(1, 65536)));
++
++    assert_eq!(reloaded.pop_last().unwrap().0, 1);
++    assert_eq!(reloaded.pop_last().unwrap().0, 0);
++    assert!(mem.size() <= 1);
++}
++
++#[test]
++fn btreemap_remove_sparse_high_keys_relocates_internal_and_leaf_nodes() {
++    let mem = VectorMemory::default();
++    let mut map: BTreeMap<u32, Vec<u8>, _> = BTreeMap::new(mem.clone());
++    let mut reference = StdBTreeMap::new();
++
++    for k in 0..300u32 {
++        let v = tagged_vec(k, 8192);
++        map.insert(k, v.clone());
++        reference.insert(k, v);
++    }
++    let peak = mem.size();
++    assert!(peak >= 38);
++
++    assert_eq!(map.remove(&9999), None);
++
++    // Delete 290 keys, leaving 10 scattered keys biased toward high chunk addresses.
++    for k in 0..300u32 {
++        if k < 290 {
++            assert_eq!(map.remove(&k), reference.remove(&k));
++        }
++    }
++
++    assert!(
++        mem.size() <= 8,
++        "expected map with 10 x 8 KiB entries to compact from {peak} to <= 8 pages, got {}",
++        mem.size()
++    );
++
++    // Reload from memory, verify forward/reverse iteration, then insert new entries to test allocator integrity.
++    let mut reloaded: BTreeMap<u32, Vec<u8>, _> = BTreeMap::init(map.into_memory());
++    let actual: Vec<(u32, Vec<u8>)> = reloaded.iter().map(|e| (*e.key(), e.value())).collect();
++    let expected: Vec<(u32, Vec<u8>)> = reference.iter().map(|(k, v)| (*k, v.clone())).collect();
++    assert_eq!(actual, expected);
++
++    let actual_rev: Vec<u32> = reloaded.iter().rev().map(|e| *e.key()).collect();
++    let expected_rev: Vec<u32> = reference.keys().rev().copied().collect();
++    assert_eq!(actual_rev, expected_rev);
++
++    for k in 500..540u32 {
++        let v = tagged_vec(k, 8192);
++        reloaded.insert(k, v.clone());
++        reference.insert(k, v);
++    }
++    for (k, v) in &reference {
++        assert_eq!(reloaded.get(k).as_ref(), Some(v));
++    }
++}
++
++#[test]
++fn btreemap_overwrite_root_and_full_root_entries_with_smaller_values_shrinks() {
++    let mem = VectorMemory::default();
++    let mut map: BTreeMap<u32, Vec<u8>, _> = BTreeMap::new(mem.clone());
++
++    // 11 entries fills the initial root leaf node to maximum capacity without splitting.
++    for k in 0..11u32 {
++        assert_eq!(map.insert(k, tagged_vec(k, 131_072)), None);
++    }
++    let peak = mem.size();
++    assert!(peak >= 22);
++
++    for k in 0..11u32 {
++        let old = map.insert(k, tagged_vec(500 + k, 8)).unwrap();
++        assert_eq!(old, tagged_vec(k, 131_072));
++    }
++
++    assert!(
++        mem.size() <= 4,
++        "overwriting full-root 128 KiB values with 8-byte values should shrink from {peak} to <= 4 pages, got {}",
++        mem.size()
++    );
++
++    let reloaded: BTreeMap<u32, Vec<u8>, _> = BTreeMap::init(map.into_memory());
++    assert_eq!(reloaded.len(), 11);
++    for k in 0..11u32 {
++        assert_eq!(reloaded.get(&k), Some(tagged_vec(500 + k, 8)));
++    }
++}
++
++#[test]
++fn btreemap_overwrite_internal_and_child_entries_with_smaller_values_shrinks() {
++    let mem = VectorMemory::default();
++    let mut map: BTreeMap<u32, Vec<u8>, _> = BTreeMap::new(mem.clone());
++    let mut reference = StdBTreeMap::new();
++
++    for k in 0..45u32 {
++        let v = tagged_vec(k, 65536);
++        map.insert(k, v.clone());
++        reference.insert(k, v);
++    }
++    let peak = mem.size();
++    assert!(peak >= 45);
++
++    // Overwrite every key (spanning internal median entries and full/non-full leaf nodes) with 12-byte values.
++    for k in 0..45u32 {
++        let small = tagged_vec(2000 + k, 12);
++        assert_eq!(map.insert(k, small.clone()), reference.insert(k, small));
++    }
++
++    assert!(
++        mem.size() <= 4,
++        "overwriting 45 x 64 KiB values with 12-byte values should shrink from {peak} to <= 4 pages, got {}",
++        mem.size()
++    );
++
++    let mut reloaded: BTreeMap<u32, Vec<u8>, _> = BTreeMap::init(map.into_memory());
++    for (k, v) in &reference {
++        assert_eq!(reloaded.get(k).as_ref(), Some(v));
++    }
++
++    // Mutate further after overwrite compaction to verify structural integrity.
++    for k in 0..45u32 {
++        assert_eq!(reloaded.remove(&k), reference.remove(&k));
++    }
++    assert!(mem.size() <= 1);
++}
++
++#[test]
++fn btreemap_clear_new_shrinks_to_at_most_one_page_and_allows_reuse() {
++    let mem = VectorMemory::default();
++    let mut map: BTreeMap<String, Vec<u8>, _> = BTreeMap::new(mem.clone());
++
++    for i in 0..30u32 {
++        map.insert(format!("key-{i:04}"), tagged_vec(i, 65536));
++    }
++    assert!(mem.size() >= 30);
++
++    map.clear_new();
++    assert!(map.is_empty());
++    assert_eq!(map.len(), 0);
++    assert!(
++        mem.size() <= 1,
++        "clear_new must shrink BTreeMap memory to at most 1 page, got {}",
++        mem.size()
++    );
++
++    map.insert("after-clear".to_string(), vec![1, 2, 3, 4]);
++    let reloaded: BTreeMap<String, Vec<u8>, _> = BTreeMap::init(map.into_memory());
++    assert_eq!(reloaded.len(), 1);
++    assert_eq!(reloaded.get(&"after-clear".to_string()), Some(vec![1, 2, 3, 4]));
++}
++
++#[test]
++fn btreemap_bounded_blobs_and_large_keys_compact_and_shrink() {
++    let mem = VectorMemory::default();
++    let mut map: BTreeMap<Blob<8192>, Blob<8192>, _> = BTreeMap::new(mem.clone());
++
++    for i in 0..100u32 {
++        let k = Blob::<8192>::try_from(tagged_vec(i, 4096).as_slice()).unwrap();
++        let v = Blob::<8192>::try_from(tagged_vec(1000 + i, 8192).as_slice()).unwrap();
++        map.insert(k, v);
++    }
++    let peak = mem.size();
++    assert!(peak >= 28);
++
++    // Remove the first 97 entries so only 3 entries (fitting in 1 root node) remain.
++    for i in 0..97u32 {
++        let k = Blob::<8192>::try_from(tagged_vec(i, 4096).as_slice()).unwrap();
++        assert!(map.remove(&k).is_some());
++    }
++
++    // With Blob<8192> key+value, 1 derived V2 node chunk is ~135 KiB (~3 pages).
++    assert!(
++        mem.size() <= 14,
++        "expected bounded-blob BTreeMap to shrink from {peak} to <= 14 pages, got {}",
++        mem.size()
++    );
++
++    let mut reloaded: BTreeMap<Blob<8192>, Blob<8192>, _> = BTreeMap::load(map.into_memory());
++    assert_eq!(reloaded.len(), 3);
++    for i in 97..100u32 {
++        let k = Blob::<8192>::try_from(tagged_vec(i, 4096).as_slice()).unwrap();
++        let expected_v = Blob::<8192>::try_from(tagged_vec(1000 + i, 8192).as_slice()).unwrap();
++        assert_eq!(reloaded.remove(&k), Some(expected_v));
++    }
++    assert!(mem.size() <= 1);
++}
++
++#[test]
++fn btreemap_migrated_v1_dump_grows_compacts_and_reloads() {
++    let v1_dump = include_bytes!("../dumps/btreemap_v1_packed_headers.dump");
++    let mem: VectorMemory = Rc::new(RefCell::new(v1_dump.to_vec()));
++
++    let orig_k = Blob::<10>::try_from(&[1u8, 2, 3][..]).unwrap();
++    let orig_v = Blob::<10>::try_from(&[4u8, 5, 6][..]).unwrap();
++
++    let mut map: BTreeMap<Blob<10>, Blob<10>, _> = BTreeMap::load(mem.clone());
++    assert_eq!(map.get(&orig_k), Some(orig_v));
++
++    for i in 10..12_010u32 {
++        let bytes = i.to_be_bytes();
++        let k = Blob::<10>::try_from(&bytes[..]).unwrap();
++        let v = Blob::<10>::try_from(&[0xAA; 10][..]).unwrap();
++        map.insert(k, v);
++    }
++    let peak = mem.size();
++    assert!(peak >= 8);
++
++    for i in 10..12_010u32 {
++        let bytes = i.to_be_bytes();
++        let k = Blob::<10>::try_from(&bytes[..]).unwrap();
++        assert!(map.remove(&k).is_some());
++    }
++
++    assert!(
++        mem.size() <= 3,
++        "expected migrated V1->V2 BTreeMap to shrink from {peak} to <= 3 pages, got {}",
++        mem.size()
++    );
++
++    let mut reloaded: BTreeMap<Blob<10>, Blob<10>, _> = BTreeMap::init(map.into_memory());
++    assert_eq!(reloaded.len(), 1);
++    assert_eq!(reloaded.get(&orig_k), Some(orig_v));
++    assert_eq!(reloaded.remove(&orig_k), Some(orig_v));
++    assert!(mem.size() <= 1);
++}
++
++#[test]
++fn btreemap_amortized_churn_over_memory_manager_has_linear_write_volume() {
++    let counting = CappedUnshrinkableCountingMemory::new(200);
++    let mgr = MemoryManager::init_with_bucket_size(counting.clone(), 4);
++    let m0 = mgr.get(MemoryId::new(0));
++    let mut map: BTreeMap<u32, Vec<u8>, _> = BTreeMap::new(m0.clone());
++
++    for k in 0..1200u32 {
++        map.insert(k, tagged_vec(k, 512));
++    }
++    let peak_virtual = m0.size();
++    assert!(peak_virtual >= 11);
++
++    counting.reset_written();
++
++    // Pop 1150 entries one by one: amortized compaction must shrink m0 without O(N^2) rewrites.
++    for expected in 0..1150u32 {
++        assert_eq!(map.pop_first().unwrap().0, expected);
++    }
++
++    assert!(
++        m0.size() <= 4,
++        "expected virtual memory to shrink from {peak_virtual} to <= 4 pages, got {}",
++        m0.size()
++    );
++
++    // Continue 400 steady-state FIFO operations.
++    for step in 1200..1600u32 {
++        map.insert(step, tagged_vec(step, 512));
++        let (k, _) = map.pop_first().unwrap();
++        assert_eq!(k, step - 50);
++    }
++
++    assert!(m0.size() <= 4);
++    assert!(
++        counting.written() < 60 * 1024 * 1024,
++        "expected linear amortized write volume during 1550 deletes, got {} bytes",
++        counting.written()
++    );
++}
++
++// ============================================================================
++// 3. BTreeSet Compaction & Shrinking
++// ============================================================================
++
++#[test]
++fn btreeset_pop_first_and_pop_last_compact_and_shrink() {
++    let mem = VectorMemory::default();
++    let mut set: BTreeSet<Vec<u8>, _> = BTreeSet::new(mem.clone());
++
++    for i in 0..40u32 {
++        let mut item = vec![0u8; 65536];
++        item[0..4].copy_from_slice(&i.to_be_bytes());
++        assert!(set.insert(item));
++    }
++    let peak = mem.size();
++    assert!(peak >= 40);
++
++    for _ in 0..19 {
++        assert!(set.pop_first().is_some());
++        assert!(set.pop_last().is_some());
++    }
++
++    assert_eq!(set.len(), 2);
++    assert!(
++        mem.size() <= 10,
++        "expected BTreeSet to compact from {peak} to <= 10 pages, got {}",
++        mem.size()
++    );
++
++    let mut reloaded: BTreeSet<Vec<u8>, _> = BTreeSet::init(set.into_memory());
++    let first = reloaded.pop_first().unwrap();
++    let second = reloaded.pop_last().unwrap();
++    assert_eq!(&first[0..4], &19u32.to_be_bytes());
++    assert_eq!(&second[0..4], &20u32.to_be_bytes());
++    assert!(reloaded.is_empty());
++    assert!(mem.size() <= 1);
++}
++
++#[test]
++fn btreeset_remove_many_small_elements_compacts_nodes() {
++    let mem = VectorMemory::default();
++    let mut set: BTreeSet<u64, _> = BTreeSet::new(mem.clone());
++
++    for k in 0..12_000u64 {
++        set.insert(k);
++    }
++    let peak = mem.size();
++    assert!(peak >= 6);
++
++    for k in 0..11_950u64 {
++        assert!(set.remove(&k));
++    }
++
++    assert!(
++        mem.size() <= 2,
++        "expected 50-key u64 BTreeSet to shrink from {peak} to <= 2 pages, got {}",
++        mem.size()
++    );
++
++    let mut reloaded: BTreeSet<u64, _> = BTreeSet::load(set.into_memory());
++    let remaining: Vec<u64> = reloaded.iter().collect();
++    let expected: Vec<u64> = (11_950..12_000u64).collect();
++    assert_eq!(remaining, expected);
++
++    for k in 11_950..12_000u64 {
++        assert!(reloaded.remove(&k));
++    }
++    assert!(mem.size() <= 1);
++}
++
++#[test]
++fn btreeset_clear_reclaims_memory_and_recycles_buckets() {
++    let backing = VectorMemory::default();
++    let mgr = MemoryManager::init_with_bucket_size(backing.clone(), 4);
++    let m0 = mgr.get(MemoryId::new(0));
++    let mut set: BTreeSet<String, _> = BTreeSet::new(m0.clone());
++
++    for i in 0..30u32 {
++        set.insert(format!("{i:04}-{}", "x".repeat(65536)));
++    }
++    assert!(m0.size() >= 30);
++    assert!(backing.size() >= 33);
++
++    set.clear();
++    assert!(set.is_empty());
++    assert!(m0.size() <= 1);
++    assert!(backing.size() <= 5);
++
++    set.insert("survives".to_string());
++    let reloaded: BTreeSet<String, _> = BTreeSet::init(set.into_memory());
++    assert!(reloaded.contains(&"survives".to_string()));
++}
++
++#[test]
++fn btreeset_bounded_keys_spike_then_fifo_churn_stays_compact() {
++    let mem = VectorMemory::default();
++    let mut set: BTreeSet<Blob<4096>, _> = BTreeSet::new(mem.clone());
++
++    let make_key = |k: u32| {
++        let mut buf = [0u8; 4096];
++        buf[0..4].copy_from_slice(&k.to_be_bytes());
++        Blob::<4096>::try_from(&buf[..]).unwrap()
++    };
++
++    for k in 0..120u32 {
++        set.insert(make_key(k));
++    }
++    let peak = mem.size();
++    assert!(peak >= 8);
++
++    for _ in 0..115 {
++        assert!(set.pop_first().is_some());
++    }
++    assert!(mem.size() <= 4);
++
++    for next_k in 120..220u32 {
++        set.insert(make_key(next_k));
++        assert!(set.pop_first().is_some());
++        assert!(
++            mem.size() <= 4,
++            "FIFO churn after spike grew memory back to {} pages",
++            mem.size()
++        );
++    }
++
++    let reloaded: BTreeSet<Blob<4096>, _> = BTreeSet::init(set.into_memory());
++    assert_eq!(reloaded.len(), 5);
++    assert_eq!(reloaded.first(), Some(make_key(215)));
++    assert_eq!(reloaded.last(), Some(make_key(219)));
++}
++
++// ============================================================================
++// 4. StableVec Shrinking
++// ============================================================================
++
++#[test]
++fn vec_pop_fixed_size_elements_shrinks_and_empties_to_at_most_one_page() {
++    let mem = VectorMemory::default();
++    let vec_store: StableVec<[u8; 4096], _> = StableVec::new(mem.clone());
++
++    for i in 0..320u32 {
++        vec_store.push(&fixed_block(i));
++    }
++    let peak = mem.size();
++    assert!(peak >= 20);
++
++    for expected in (16..320u32).rev() {
++        assert_eq!(vec_store.pop(), Some(fixed_block(expected)));
++    }
++
++    assert!(
++        mem.size() <= 6,
++        "expected 16 x 4 KiB StableVec to shrink from {peak} to <= 6 pages, got {}",
++        mem.size()
++    );
++
++    let reloaded: StableVec<[u8; 4096], _> = StableVec::init(vec_store.into_memory());
++    assert_eq!(reloaded.len(), 16);
++    for i in 0..16u32 {
++        assert_eq!(reloaded.get(i as u64), Some(fixed_block(i)));
++    }
++
++    for expected in (0..16u32).rev() {
++        assert_eq!(reloaded.pop(), Some(fixed_block(expected)));
++    }
++    assert_eq!(reloaded.pop(), None);
++    assert!(reloaded.is_empty());
++    assert!(
++        mem.size() <= 1,
++        "empty StableVec must occupy at most 1 page, got {}",
++        mem.size()
++    );
++}
++
++#[test]
++fn vec_pop_variable_bounded_blobs_shrinks_and_persists_across_reinit() {
++    let mem = VectorMemory::default();
++    let vec_store: StableVec<Blob<8192>, _> = StableVec::new(mem.clone());
++
++    let make_blob = |i: u32| {
++        let len = ((i as usize * 373) % 8192).max(8);
++        Blob::<8192>::try_from(tagged_vec(i, len).as_slice()).unwrap()
++    };
++
++    for i in 0..160u32 {
++        vec_store.push(&make_blob(i));
++    }
++    let peak = mem.size();
++    assert!(peak >= 20);
++
++    for i in (8..160u32).rev() {
++        assert_eq!(vec_store.pop(), Some(make_blob(i)));
++    }
++
++    assert!(
++        mem.size() <= 6,
++        "expected 8-slot Blob<8192> StableVec to shrink from {peak} to <= 6 pages, got {}",
++        mem.size()
++    );
++
++    let reloaded: StableVec<Blob<8192>, _> = StableVec::init(vec_store.into_memory());
++    let collected: Vec<Blob<8192>> = reloaded.iter().collect();
++    let expected: Vec<Blob<8192>> = (0..8u32).map(make_blob).collect();
++    assert_eq!(collected, expected);
++
++    for _ in 0..8 {
++        assert!(reloaded.pop().is_some());
++    }
++    assert!(mem.size() <= 1);
++}
++
++#[test]
++fn vec_new_overwriting_large_memory_shrinks_to_at_most_one_page() {
++    let mem = VectorMemory::default();
++    let large_vec: StableVec<[u8; 4096], _> = StableVec::new(mem.clone());
++    for i in 0..320u32 {
++        large_vec.push(&fixed_block(i));
++    }
++    assert!(mem.size() >= 20);
++
++    let fresh_vec: StableVec<u64, _> = StableVec::new(large_vec.into_memory());
++    assert!(fresh_vec.is_empty());
++    assert!(
++        mem.size() <= 1,
++        "StableVec::new on previously large memory must shrink to <= 1 page, got {}",
++        mem.size()
++    );
++
++    fresh_vec.push(&42);
++    fresh_vec.push(&99);
++    let reloaded: StableVec<u64, _> = StableVec::init(fresh_vec.into_memory());
++    assert_eq!(reloaded.iter().collect::<Vec<_>>(), vec![42, 99]);
++}
++
++#[test]
++fn vec_pop_in_memory_manager_recycles_buckets_for_other_memories() {
++    // 1 header page + 4 buckets of 16 pages = 65 pages total capacity.
++    let restricted = RestrictedMemory::new(VectorMemory::default(), 0..65);
++    {
++        let mgr = MemoryManager::init_with_bucket_size(restricted.clone(), 16);
++        let m0 = mgr.get(MemoryId::new(0));
++        let vec0: StableVec<[u8; 4096], _> = StableVec::init(m0.clone());
++
++        for i in 0..900u32 {
++            vec0.push(&fixed_block(i));
++        }
++        assert_eq!(restricted.size(), 65);
++
++        for _ in 0..850 {
++            assert!(vec0.pop().is_some());
++        }
++        assert!(m0.size() <= 16);
++
++        let vec1: StableVec<[u8; 4096], _> = StableVec::init(mgr.get(MemoryId::new(1)));
++        for j in 0..600u32 {
++            vec1.push(&fixed_block(5000 + j));
++        }
++        assert!(restricted.size() <= 65);
++    }
++
++    let mgr = MemoryManager::init(restricted);
++    let vec0: StableVec<[u8; 4096], _> = StableVec::init(mgr.get(MemoryId::new(0)));
++    let vec1: StableVec<[u8; 4096], _> = StableVec::init(mgr.get(MemoryId::new(1)));
++
++    assert_eq!(vec0.len(), 50);
++    assert_eq!(vec0.get(49), Some(fixed_block(49)));
++    assert_eq!(vec1.len(), 600);
++    assert_eq!(vec1.get(599), Some(fixed_block(5599)));
++}
++
++// ============================================================================
++// 5. MinHeap Shrinking
++// ============================================================================
++
++#[test]
++fn min_heap_pop_fixed_size_items_shrinks_and_maintains_order() {
++    let mem = VectorMemory::default();
++    let mut heap: MinHeap<(u64, [u8; 4096]), _> = MinHeap::new(mem.clone());
++    let mut std_heap = BinaryHeap::new();
++
++    for i in 0..320u64 {
++        let prio = (i * 73) % 320;
++        let item = (prio, fixed_block(prio as u32));
++        heap.push(&item);
++        std_heap.push(Reverse(item));
++    }
++    let peak = mem.size();
++    assert!(peak >= 20);
++
++    for _ in 0..304 {
++        assert_eq!(heap.pop(), std_heap.pop().map(|Reverse(x)| x));
++    }
++
++    assert!(
++        mem.size() <= 6,
++        "expected 16-item MinHeap to shrink from {peak} to <= 6 pages, got {}",
++        mem.size()
++    );
++
++    let mut reloaded: MinHeap<(u64, [u8; 4096]), _> = MinHeap::init(heap.into_memory());
++    assert_eq!(reloaded.len(), 16);
++    while let Some(Reverse(expected)) = std_heap.pop() {
++        assert_eq!(reloaded.pop(), Some(expected));
++    }
++    assert_eq!(reloaded.pop(), None);
++    assert!(reloaded.is_empty());
++    assert!(mem.size() <= 1);
++}
++
++#[test]
++fn min_heap_pop_variable_size_blobs_handles_large_last_leaf_and_shrinks() {
++    let mem = VectorMemory::default();
++    let mut heap: MinHeap<Blob<16384>, _> = MinHeap::new(mem.clone());
++    let mut std_heap = BinaryHeap::new();
++
++    // Insert 20 tiny 4-byte blobs with leading byte 0x00 (smallest) and 80 full 16 KiB blobs with leading byte 0x01.
++    for i in 0..20u8 {
++        let b = Blob::<16384>::try_from(&[0u8, i, 0xAA, 0xBB][..]).unwrap();
++        heap.push(&b);
++        std_heap.push(Reverse(b));
++    }
++    for i in 0..80u8 {
++        let mut raw = vec![1u8; 16384];
++        raw[1] = i;
++        raw[16383] = i.wrapping_mul(7);
++        let b = Blob::<16384>::try_from(raw.as_slice()).unwrap();
++        heap.push(&b);
++        std_heap.push(Reverse(b));
++    }
++    let peak = mem.size();
++    assert!(peak >= 25);
++
++    for _ in 0..95 {
++        assert_eq!(heap.pop(), std_heap.pop().map(|Reverse(x)| x));
++    }
++
++    assert!(
++        mem.size() <= 8,
++        "expected 5-item Blob<16384> MinHeap to shrink from {peak} to <= 8 pages, got {}",
++        mem.size()
++    );
++
++    let mut reloaded: MinHeap<Blob<16384>, _> = MinHeap::init(heap.into_memory());
++    assert_eq!(reloaded.len(), 5);
++    while let Some(Reverse(expected)) = std_heap.pop() {
++        assert_eq!(reloaded.pop(), Some(expected));
++    }
++    assert!(mem.size() <= 1);
++}
++
++#[test]
++fn min_heap_new_reinitializes_and_shrinks_previous_allocation() {
++    let mem = VectorMemory::default();
++    let mut big_heap: MinHeap<[u8; 4096], _> = MinHeap::new(mem.clone());
++    for i in 0..320u32 {
++        big_heap.push(&fixed_block(i));
++    }
++    assert!(mem.size() >= 20);
++
++    let mut fresh_heap: MinHeap<u64, _> = MinHeap::new(big_heap.into_memory());
++    assert!(fresh_heap.is_empty());
++    assert!(
++        mem.size() <= 1,
++        "MinHeap::new on previously large memory must shrink to <= 1 page, got {}",
++        mem.size()
++    );
++
++    fresh_heap.push(&30);
++    fresh_heap.push(&10);
++    fresh_heap.push(&20);
++    let mut reloaded: MinHeap<u64, _> = MinHeap::init(fresh_heap.into_memory());
++    assert_eq!(reloaded.pop(), Some(10));
++    assert_eq!(reloaded.pop(), Some(20));
++    assert_eq!(reloaded.pop(), Some(30));
++}
++
++#[test]
++fn min_heap_in_memory_manager_frees_buckets_and_shrinks_backing() {
++    let backing = VectorMemory::default();
++    {
++        let mgr = MemoryManager::init_with_bucket_size(backing.clone(), 8);
++        let m0 = mgr.get(MemoryId::new(0));
++        let mut heap: MinHeap<(u32, [u8; 4096]), _> = MinHeap::init(m0.clone());
++
++        for i in 0..400u32 {
++            heap.push(&(400 - i, fixed_block(i)));
++        }
++        assert_eq!(backing.size(), 1 + 4 * 8);
++
++        for expected_prio in 1..=384u32 {
++            assert_eq!(heap.pop().unwrap().0, expected_prio);
++        }
++
++        assert!(m0.size() <= 8);
++        assert!(
++            backing.size() <= 1 + 8,
++            "trailing free buckets should shrink backing memory to <= 9 pages, got {}",
++            backing.size()
++        );
++    }
++
++    let mgr = MemoryManager::init(backing);
++    let mut heap: MinHeap<(u32, [u8; 4096]), _> = MinHeap::init(mgr.get(MemoryId::new(0)));
++    assert_eq!(heap.len(), 16);
++    for expected_prio in 385..=400u32 {
++        let (prio, block) = heap.pop().unwrap();
++        assert_eq!(prio, expected_prio);
++        assert_eq!(block, fixed_block(400 - prio));
++    }
++}
++
++// ============================================================================
++// 6. StableCell Shrinking
++// ============================================================================
++
++#[test]
++fn cell_set_smaller_value_shrinks_memory_and_persists_across_reinit() {
++    let mem = VectorMemory::default();
++    let large = tagged_vec(1, 2 * ONE_MIB);
++    let mut cell = StableCell::init(mem.clone(), large.clone());
++    assert!(mem.size() >= 32);
++
++    let small = tagged_vec(2, 32);
++    let old = cell.set(small.clone());
++    assert_eq!(old, large);
++    assert!(
++        mem.size() <= 4,
++        "setting 32-byte value on 2 MiB Cell must shrink to <= 4 pages, got {}",
++        mem.size()
++    );
++
++    // Setting an empty Vec<u8> still persists a valid Cell header across re-init.
++    assert_eq!(cell.set(Vec::new()), small);
++    assert!(mem.size() <= 4);
++
++    let mut reloaded = StableCell::init(cell.into_memory(), vec![9, 9, 9]);
++    assert_eq!(reloaded.get(), &Vec::<u8>::new());
++
++    // Grow again and shrink again after reload.
++    reloaded.set(tagged_vec(3, 512 * 1024));
++    assert!(mem.size() >= 8);
++    reloaded.set(vec![7u8; 4]);
++    assert!(mem.size() <= 4);
++
++    let reloaded_again = StableCell::init(reloaded.into_memory(), Vec::new());
++    assert_eq!(reloaded_again.get(), &vec![7u8; 4]);
++}
++
++#[test]
++fn cell_new_overwriting_large_cell_shrinks_memory() {
++    let mem = VectorMemory::default();
++    let cell_large = StableCell::new(mem.clone(), tagged_vec(10, ONE_MIB));
++    assert!(mem.size() >= 16);
++
++    let cell_small = StableCell::new(cell_large.into_memory(), 0xDEAD_BEEF_CAFE_BABEu64);
++    assert!(
++        mem.size() <= 4,
++        "StableCell::new with 8-byte u64 on 16-page memory must shrink to <= 4 pages, got {}",
++        mem.size()
++    );
++
++    let reloaded = StableCell::init(cell_small.into_memory(), 0u64);
++    assert_eq!(*reloaded.get(), 0xDEAD_BEEF_CAFE_BABEu64);
++}
++
++#[test]
++fn cell_shrinking_in_restricted_memory_manager_frees_buckets_for_peer() {
++    // 1 header page + 4 buckets of 16 pages = 65 pages total capacity.
++    let restricted = RestrictedMemory::new(VectorMemory::default(), 0..65);
++    {
++        let mgr = MemoryManager::init_with_bucket_size(restricted.clone(), 16);
++        let m0 = mgr.get(MemoryId::new(0));
++        let mut cell0 = StableCell::init(m0.clone(), tagged_vec(1, 56 * PAGE_SIZE as usize));
++        assert_eq!(restricted.size(), 65);
++
++        cell0.set(tagged_vec(2, 128));
++        assert!(m0.size() <= 16);
++        assert!(restricted.size() <= 17);
++
++        let _cell1 = StableCell::init(
++            mgr.get(MemoryId::new(1)),
++            tagged_vec(3, 40 * PAGE_SIZE as usize),
++        );
++        assert!(restricted.size() <= 65);
++    }
++
++    let mgr = MemoryManager::init(restricted);
++    let cell0 = StableCell::init(mgr.get(MemoryId::new(0)), Vec::new());
++    let cell1 = StableCell::init(mgr.get(MemoryId::new(1)), Vec::new());
++
++    assert_eq!(cell0.get(), &tagged_vec(2, 128));
++    assert_eq!(cell1.get(), &tagged_vec(3, 40 * PAGE_SIZE as usize));
++}
+diff --git a/tests/memory_shrink.rs b/tests/memory_shrink.rs
+new file mode 100644
+index 0000000..3ec30df
+--- /dev/null
++++ b/tests/memory_shrink.rs
+@@ -0,0 +1,895 @@
++use std::cell::{Cell as StdCell, RefCell};
++use std::panic::{catch_unwind, AssertUnwindSafe};
++use std::rc::Rc;
++
++use ic_stable_structures::btreemap::BTreeMap;
++use ic_stable_structures::file_mem::FileMemory;
++use ic_stable_structures::memory_manager::{MemoryId, MemoryManager};
++use ic_stable_structures::vec_mem::VectorMemory;
++use ic_stable_structures::{Memory, RestrictedMemory};
++
++const PAGE_SIZE: u64 = 65536;
++
++/// A custom `Memory` implementation that intentionally relies on the trait's
++/// default `shrink` implementation (modeling backends that cannot shrink).
++struct NonShrinkableMemory {
++    pages: RefCell<Vec<[u8; PAGE_SIZE as usize]>>,
++    max_pages: u64,
++}
++
++impl NonShrinkableMemory {
++    fn new(max_pages: u64) -> Self {
++        Self {
++            pages: RefCell::new(Vec::new()),
++            max_pages,
++        }
++    }
++}
++
++impl Memory for NonShrinkableMemory {
++    fn size(&self) -> u64 {
++        self.pages.borrow().len() as u64
++    }
++
++    fn grow(&self, additional: u64) -> i64 {
++        let old = self.size();
++        let Some(new_size) = old.checked_add(additional) else {
++            return -1;
++        };
++        if new_size > self.max_pages {
++            return -1;
++        }
++        self.pages
++            .borrow_mut()
++            .resize(new_size as usize, [0u8; PAGE_SIZE as usize]);
++        old as i64
++    }
++
++    fn read(&self, offset: u64, dst: &mut [u8]) {
++        let end = offset.checked_add(dst.len() as u64).expect("out of bounds");
++        let pages = self.pages.borrow();
++        let total = pages.len() as u64 * PAGE_SIZE;
++        assert!(end <= total, "read out of bounds");
++        let mut pos = 0usize;
++        while pos < dst.len() {
++            let cur = offset + pos as u64;
++            let p = (cur / PAGE_SIZE) as usize;
++            let off = (cur % PAGE_SIZE) as usize;
++            let take = (PAGE_SIZE as usize - off).min(dst.len() - pos);
++            dst[pos..pos + take].copy_from_slice(&pages[p][off..off + take]);
++            pos += take;
++        }
++    }
++
++    fn write(&self, offset: u64, src: &[u8]) {
++        let end = offset.checked_add(src.len() as u64).expect("out of bounds");
++        let mut pages = self.pages.borrow_mut();
++        let total = pages.len() as u64 * PAGE_SIZE;
++        assert!(end <= total, "write out of bounds");
++        let mut pos = 0usize;
++        while pos < src.len() {
++            let cur = offset + pos as u64;
++            let p = (cur / PAGE_SIZE) as usize;
++            let off = (cur % PAGE_SIZE) as usize;
++            let take = (PAGE_SIZE as usize - off).min(src.len() - pos);
++            pages[p][off..off + take].copy_from_slice(&src[pos..pos + take]);
++            pos += take;
++        }
++    }
++}
++
++/// Custom shrinkable memory used to verify `Rc<M>` delegation and write-volume bounds.
++#[derive(Clone)]
++struct TrackedMemory<M: Memory> {
++    inner: M,
++    bytes_written: Rc<StdCell<u64>>,
++}
++
++impl<M: Memory> TrackedMemory<M> {
++    fn new(inner: M) -> Self {
++        Self {
++            inner,
++            bytes_written: Rc::new(StdCell::new(0)),
++        }
++    }
++
++    fn reset_written(&self) {
++        self.bytes_written.set(0);
++    }
++
++    fn written(&self) -> u64 {
++        self.bytes_written.get()
++    }
++}
++
++impl<M: Memory> Memory for TrackedMemory<M> {
++    fn size(&self) -> u64 {
++        self.inner.size()
++    }
++
++    fn grow(&self, pages: u64) -> i64 {
++        self.inner.grow(pages)
++    }
++
++    fn shrink(&self, pages: u64) -> i64 {
++        self.inner.shrink(pages)
++    }
++
++    fn read(&self, offset: u64, dst: &mut [u8]) {
++        self.inner.read(offset, dst)
++    }
++
++    fn write(&self, offset: u64, src: &[u8]) {
++        self.bytes_written
++            .set(self.bytes_written.get() + src.len() as u64);
++        self.inner.write(offset, src)
++    }
++}
++
++fn page_tag(seed: u8, page: u64) -> [u8; 32] {
++    let mut out = [0u8; 32];
++    out[0] = seed;
++    out[1..9].copy_from_slice(&page.to_le_bytes());
++    for (i, b) in out[9..].iter_mut().enumerate() {
++        *b = seed.wrapping_add(page as u8).wrapping_mul(i as u8 + 3);
++    }
++    out
++}
++
++#[test]
++fn default_shrink_returns_minus_one_and_preserves_state() {
++    let mem = NonShrinkableMemory::new(16);
++    assert_eq!(mem.size(), 0);
++    assert_eq!(mem.shrink(0), -1);
++    assert_eq!(mem.shrink(1), -1);
++    assert_eq!(mem.size(), 0);
++
++    assert_eq!(mem.grow(3), 0);
++    for p in 0..3 {
++        mem.write(p * PAGE_SIZE + 17, &page_tag(0x41, p));
++    }
++
++    assert_eq!(mem.shrink(0), -1);
++    assert_eq!(mem.shrink(1), -1);
++    assert_eq!(mem.shrink(3), -1);
++    assert_eq!(mem.shrink(99), -1);
++    assert_eq!(mem.size(), 3);
++
++    for p in 0..3 {
++        let mut buf = [0u8; 32];
++        mem.read(p * PAGE_SIZE + 17, &mut buf);
++        assert_eq!(buf, page_tag(0x41, p));
++    }
++}
++
++#[test]
++fn rc_memory_forwards_shrink_to_inner_implementation() {
++    let raw = RefCell::new(Vec::<u8>::new());
++    let tracked = Rc::new(TrackedMemory::new(raw));
++
++    assert_eq!(tracked.grow(5), 0);
++    for p in 0..5 {
++        tracked.write(p * PAGE_SIZE, &page_tag(0x22, p));
++    }
++
++    assert_eq!(tracked.shrink(6), -1);
++    assert_eq!(tracked.size(), 5);
++
++    assert_eq!(tracked.shrink(2), 5);
++    assert_eq!(tracked.size(), 3);
++
++    for p in 0..3 {
++        let mut buf = [0u8; 32];
++        tracked.read(p * PAGE_SIZE, &mut buf);
++        assert_eq!(buf, page_tag(0x22, p));
++    }
++}
++
++#[test]
++fn vector_memory_shrink_drops_trailing_pages_and_returns_previous_size() {
++    let mem = VectorMemory::default();
++    assert_eq!(mem.shrink(0), 0);
++    assert_eq!(mem.size(), 0);
++
++    assert_eq!(mem.grow(6), 0);
++    for p in 0..6 {
++        mem.write(p * PAGE_SIZE + 128, &page_tag(0x10, p));
++    }
++
++    assert_eq!(mem.shrink(0), 6);
++    assert_eq!(mem.size(), 6);
++
++    assert_eq!(mem.shrink(2), 6);
++    assert_eq!(mem.size(), 4);
++    assert_eq!(mem.borrow().len() as u64, 4 * PAGE_SIZE);
++
++    for p in 0..4 {
++        let mut buf = [0u8; 32];
++        mem.read(p * PAGE_SIZE + 128, &mut buf);
++        assert_eq!(buf, page_tag(0x10, p));
++    }
++
++    assert_eq!(mem.shrink(4), 4);
++    assert_eq!(mem.size(), 0);
++    assert!(mem.borrow().is_empty());
++}
++
++#[test]
++fn vector_memory_shrink_beyond_size_fails_unchanged() {
++    let mem = VectorMemory::default();
++    assert_eq!(mem.shrink(1), -1);
++    assert_eq!(mem.shrink(u64::MAX), -1);
++    assert_eq!(mem.size(), 0);
++
++    assert_eq!(mem.grow(4), 0);
++    for p in 0..4 {
++        mem.write(p * PAGE_SIZE, &page_tag(0x33, p));
++    }
++
++    assert_eq!(mem.shrink(5), -1);
++    assert_eq!(mem.shrink(u64::MAX), -1);
++    assert_eq!(mem.size(), 4);
++
++    for p in 0..4 {
++        let mut buf = [0u8; 32];
++        mem.read(p * PAGE_SIZE, &mut buf);
++        assert_eq!(buf, page_tag(0x33, p));
++    }
++}
++
++#[test]
++fn vector_memory_shrink_enforces_new_bounds_and_zeroes_regrown_pages() {
++    let mem = VectorMemory::default();
++    assert_eq!(mem.grow(4), 0);
++    for p in 0..4 {
++        mem.write(p * PAGE_SIZE, &[0xEE; 256]);
++        mem.write((p + 1) * PAGE_SIZE - 64, &[0xDD; 64]);
++    }
++
++    assert_eq!(mem.shrink(2), 4);
++    assert_eq!(mem.size(), 2);
++
++    assert!(catch_unwind(AssertUnwindSafe(|| {
++        let mut b = [0u8; 1];
++        mem.read(2 * PAGE_SIZE, &mut b);
++    }))
++    .is_err());
++
++    assert!(catch_unwind(AssertUnwindSafe(|| {
++        mem.write(2 * PAGE_SIZE, &[1u8]);
++    }))
++    .is_err());
++
++    assert_eq!(mem.grow(2), 2);
++    assert_eq!(mem.size(), 4);
++
++    let mut head = [0u8; 256];
++    mem.read(PAGE_SIZE, &mut head);
++    assert_eq!(head, [0xEE; 256]);
++
++    for p in 2..4 {
++        let mut check_a = [0xFFu8; 256];
++        let mut check_b = [0xFFu8; 64];
++        mem.read(p * PAGE_SIZE, &mut check_a);
++        mem.read((p + 1) * PAGE_SIZE - 64, &mut check_b);
++        assert_eq!(check_a, [0u8; 256]);
++        assert_eq!(check_b, [0u8; 64]);
++    }
++}
++
++#[test]
++fn file_memory_shrink_truncates_file_and_returns_previous_size() {
++    let file = tempfile::tempfile().expect("tempfile creation must succeed");
++    let file_check = file.try_clone().expect("file clone must succeed");
++    let mem = FileMemory::new(file);
++
++    assert_eq!(mem.shrink(0), 0);
++    assert_eq!(mem.shrink(1), -1);
++    assert_eq!(mem.size(), 0);
++
++    assert_eq!(mem.grow(5), 0);
++    for p in 0..5 {
++        mem.write(p * PAGE_SIZE + 64, &page_tag(0x55, p));
++    }
++
++    assert_eq!(mem.shrink(6), -1);
++    assert_eq!(mem.size(), 5);
++    assert_eq!(file_check.metadata().unwrap().len(), 5 * PAGE_SIZE);
++
++    assert_eq!(mem.shrink(3), 5);
++    assert_eq!(mem.size(), 2);
++    assert_eq!(file_check.metadata().unwrap().len(), 2 * PAGE_SIZE);
++
++    for p in 0..2 {
++        let mut buf = [0u8; 32];
++        mem.read(p * PAGE_SIZE + 64, &mut buf);
++        assert_eq!(buf, page_tag(0x55, p));
++    }
++
++    assert!(catch_unwind(AssertUnwindSafe(|| {
++        let mut b = [0u8; 4];
++        mem.read(2 * PAGE_SIZE, &mut b);
++    }))
++    .is_err());
++
++    assert_eq!(mem.shrink(2), 2);
++    assert_eq!(mem.size(), 0);
++    assert_eq!(file_check.metadata().unwrap().len(), 0);
++}
++
++#[test]
++fn file_memory_regrow_after_shrink_reads_zeroes() {
++    let mem = FileMemory::new(tempfile::tempfile().expect("tempfile creation must succeed"));
++    assert_eq!(mem.grow(4), 0);
++    for p in 0..4 {
++        mem.write(p * PAGE_SIZE + 10, &[0xA7; 128]);
++    }
++
++    assert_eq!(mem.shrink(3), 4);
++    assert_eq!(mem.size(), 1);
++
++    assert_eq!(mem.grow(3), 1);
++    assert_eq!(mem.size(), 4);
++
++    let mut page0 = [0u8; 128];
++    mem.read(10, &mut page0);
++    assert_eq!(page0, [0xA7; 128]);
++
++    for p in 1..4 {
++        let mut buf = [0xFFu8; 128];
++        mem.read(p * PAGE_SIZE + 10, &mut buf);
++        assert_eq!(buf, [0u8; 128]);
++    }
++}
++
++#[test]
++fn restricted_memory_shrink_within_active_range_adjusts_base_memory() {
++    let base = VectorMemory::default();
++    let region_a = RestrictedMemory::new(base.clone(), 0..3);
++    let region_b = RestrictedMemory::new(base.clone(), 3..10);
++
++    assert_eq!(region_a.grow(3), 0);
++    for p in 0..3 {
++        region_a.write(p * PAGE_SIZE, &page_tag(0x61, p));
++    }
++
++    assert_eq!(region_b.grow(5), 0);
++    assert_eq!(region_b.size(), 5);
++    assert_eq!(base.size(), 8);
++    for p in 0..5 {
++        region_b.write(p * PAGE_SIZE, &page_tag(0x62, p));
++    }
++
++    assert_eq!(region_b.shrink(0), 5);
++    assert_eq!(region_b.shrink(2), 5);
++    assert_eq!(region_b.size(), 3);
++    assert_eq!(base.size(), 6);
++
++    for p in 0..3 {
++        let mut buf = [0u8; 32];
++        region_b.read(p * PAGE_SIZE, &mut buf);
++        assert_eq!(buf, page_tag(0x62, p));
++    }
++
++    assert_eq!(region_b.shrink(3), 3);
++    assert_eq!(region_b.size(), 0);
++    assert_eq!(base.size(), 3);
++
++    // Region A's pages before region_b.start must remain completely untouched.
++    for p in 0..3 {
++        let mut buf = [0u8; 32];
++        region_a.read(p * PAGE_SIZE, &mut buf);
++        assert_eq!(buf, page_tag(0x61, p));
++    }
++}
++
++#[test]
++fn restricted_memory_shrink_rejects_oversize_and_pinned_higher_pages() {
++    let base = VectorMemory::default();
++    let low = RestrictedMemory::new(base.clone(), 2..6);
++    let high = RestrictedMemory::new(base.clone(), 6..10);
++
++    // Base size (1) is still below low's start page (2).
++    assert_eq!(base.grow(1), 0);
++    assert_eq!(low.size(), 0);
++    assert_eq!(low.shrink(1), -1);
++    assert_eq!(base.size(), 1);
++
++    // Grow low to 3 pages (base = 5); shrinking by 4 must fail rather than crossing below start=2.
++    assert_eq!(low.grow(3), 0);
++    assert_eq!(low.size(), 3);
++    assert_eq!(base.size(), 5);
++    assert_eq!(low.shrink(4), -1);
++    assert_eq!(low.size(), 3);
++    assert_eq!(base.size(), 5);
++
++    // Grow high to 2 pages (base = 8 > low.end = 6); low cannot shrink while high owns pages above it.
++    assert_eq!(high.grow(2), 0);
++    high.write(0, &page_tag(0x77, 0));
++    assert_eq!(low.size(), 4);
++    assert_eq!(low.shrink(1), -1);
++    assert_eq!(base.size(), 8);
++
++    let mut check = [0u8; 32];
++    high.read(0, &mut check);
++    assert_eq!(check, page_tag(0x77, 0));
++
++    // RestrictedMemory over an unshrinkable backend must also report -1 unchanged.
++    let unshrinkable = Rc::new(NonShrinkableMemory::new(10));
++    let restricted_unshrinkable = RestrictedMemory::new(unshrinkable, 0..5);
++    assert_eq!(restricted_unshrinkable.grow(3), 0);
++    assert_eq!(restricted_unshrinkable.shrink(1), -1);
++    assert_eq!(restricted_unshrinkable.size(), 3);
++}
++
++#[test]
++fn virtual_memory_shrink_return_values_and_backing_release() {
++    let backing = VectorMemory::default();
++    let mgr = MemoryManager::init_with_bucket_size(backing.clone(), 4);
++    let m0 = mgr.get(MemoryId::new(0));
++
++    assert_eq!(m0.shrink(0), 0);
++    assert_eq!(m0.shrink(1), -1);
++    assert_eq!(m0.size(), 0);
++
++    assert_eq!(m0.grow(10), 0);
++    assert_eq!(m0.size(), 10);
++    assert_eq!(backing.size(), 1 + 3 * 4);
++    for p in 0..10 {
++        m0.write(p * PAGE_SIZE, &page_tag(0x81, p));
++    }
++
++    assert_eq!(m0.shrink(11), -1);
++    assert_eq!(m0.size(), 10);
++    assert_eq!(backing.size(), 1 + 3 * 4);
++
++    // Shrinking from 10 to 9 stays within 3 buckets.
++    assert_eq!(m0.shrink(1), 10);
++    assert_eq!(m0.size(), 9);
++    assert_eq!(backing.size(), 1 + 3 * 4);
++
++    // Shrinking from 9 to 4 releases 2 trailing buckets and shrinks backing memory.
++    assert_eq!(m0.shrink(5), 9);
++    assert_eq!(m0.size(), 4);
++    assert_eq!(backing.size(), 1 + 4);
++    for p in 0..4 {
++        let mut buf = [0u8; 32];
++        m0.read(p * PAGE_SIZE, &mut buf);
++        assert_eq!(buf, page_tag(0x81, p));
++    }
++
++    // Shrinking remaining 4 pages releases the final bucket.
++    assert_eq!(m0.shrink(4), 4);
++    assert_eq!(m0.size(), 0);
++    assert!(backing.size() <= 1);
++}
++
++#[test]
++fn virtual_memory_partial_bucket_shrink_enforces_bounds_and_zeroes_regrowth() {
++    let backing = VectorMemory::default();
++    let mgr = MemoryManager::init(backing);
++    let m0 = mgr.get(MemoryId::new(0));
++    let m0_clone = m0.clone();
++
++    assert_eq!(m0.grow(4), 0);
++    m0.write(0, &page_tag(0x91, 0));
++    for p in 1..4 {
++        m0.write(p * PAGE_SIZE, &[0xCC; 128]);
++        m0.write((p + 1) * PAGE_SIZE - 32, &[0xCD; 32]);
++    }
++
++    // Warm any per-handle address translation caches on both handles before shrinking.
++    let mut warm = [0u8; 32];
++    m0.read(0, &mut warm);
++    m0_clone.read(0, &mut warm);
++    assert_eq!(warm, page_tag(0x91, 0));
++
++    assert_eq!(m0.shrink(3), 4);
++    assert_eq!(m0.size(), 1);
++    assert_eq!(m0_clone.size(), 1);
++
++    // Accessing shrunk pages within the still-allocated bucket must panic on both handles.
++    for handle in [&m0, &m0_clone] {
++        assert!(catch_unwind(AssertUnwindSafe(|| {
++            let mut b = [0u8; 1];
++            handle.read(PAGE_SIZE, &mut b);
++        }))
++        .is_err());
++
++        assert!(catch_unwind(AssertUnwindSafe(|| {
++            handle.write(PAGE_SIZE, &[1u8]);
++        }))
++        .is_err());
++
++        assert!(catch_unwind(AssertUnwindSafe(|| unsafe {
++            let mut b = 0u8;
++            handle.read_unsafe(PAGE_SIZE, &mut b as *mut u8, 1);
++        }))
++        .is_err());
++    }
++
++    // Regrowing within the same bucket must expose zeroed pages while preserving page 0.
++    assert_eq!(m0.grow(3), 1);
++    assert_eq!(m0_clone.size(), 4);
++
++    m0_clone.read(0, &mut warm);
++    assert_eq!(warm, page_tag(0x91, 0));
++
++    for p in 1..4 {
++        let mut head = [0xFFu8; 128];
++        let mut tail = [0xFFu8; 32];
++        m0_clone.read(p * PAGE_SIZE, &mut head);
++        m0.read((p + 1) * PAGE_SIZE - 32, &mut tail);
++        assert_eq!(head, [0u8; 128]);
++        assert_eq!(tail, [0u8; 32]);
++    }
++}
++
++#[test]
++fn virtual_memory_cloned_handles_stay_coherent_across_bucket_reassignment() {
++    let backing = VectorMemory::default();
++    let mgr = MemoryManager::init_with_bucket_size(backing, 2);
++    let m0_a = mgr.get(MemoryId::new(0));
++    let m0_b = m0_a.clone();
++    let m1 = mgr.get(MemoryId::new(1));
++
++    assert_eq!(m0_a.grow(2), 0);
++    m0_a.write(0, &[0xAA; 64]);
++    m0_a.write(PAGE_SIZE, &[0xAB; 64]);
++
++    let mut buf = [0u8; 64];
++    m0_b.read(0, &mut buf);
++    assert_eq!(buf, [0xAA; 64]);
++
++    // Release m0's bucket, assign it to m1, then allocate a different bucket to m0.
++    assert_eq!(m0_a.shrink(2), 2);
++    assert_eq!(m0_b.size(), 0);
++
++    assert_eq!(m1.grow(2), 0);
++    let mut zero_check = [0xFFu8; 64];
++    m1.read(0, &mut zero_check);
++    assert_eq!(zero_check, [0u8; 64]);
++    m1.write(0, &[0xBB; 64]);
++
++    assert_eq!(m0_a.grow(2), 0);
++    m0_a.write(0, &[0xCC; 64]);
++
++    // Cloned handle m0_b must read and write m0's new bucket rather than m1's bucket.
++    m0_b.read(0, &mut buf);
++    assert_eq!(buf, [0xCC; 64]);
++
++    m0_b.write(0, &[0xDD; 64]);
++    m0_a.read(0, &mut buf);
++    assert_eq!(buf, [0xDD; 64]);
++
++    m1.read(0, &mut buf);
++    assert_eq!(buf, [0xBB; 64]);
++}
++
++#[test]
++fn memory_manager_recycles_interior_buckets_and_zeroes_for_new_owner() {
++    let backing = VectorMemory::default();
++    let mgr = MemoryManager::init_with_bucket_size(backing.clone(), 4);
++    let m0 = mgr.get(MemoryId::new(0));
++    let m1 = mgr.get(MemoryId::new(1));
++    let m2 = mgr.get(MemoryId::new(2));
++
++    assert_eq!(m0.grow(8), 0);
++    assert_eq!(m1.grow(4), 0);
++    assert_eq!(m2.grow(4), 0);
++    assert_eq!(backing.size(), 1 + 4 * 4);
++
++    for p in 0..8 {
++        m0.write(p * PAGE_SIZE, &[0xE0 + p as u8; 128]);
++    }
++    for p in 0..4 {
++        m1.write(p * PAGE_SIZE, &page_tag(0xB1, p));
++        m2.write(p * PAGE_SIZE, &page_tag(0xB2, p));
++    }
++
++    // Free m0's 2 interior buckets while m2 pins the end of backing memory.
++    assert_eq!(m0.shrink(8), 8);
++    assert_eq!(m0.size(), 0);
++    assert_eq!(backing.size(), 1 + 4 * 4);
++
++    // m3 grows by 8 pages (2 buckets) and must reuse the freed interior buckets without growing backing.
++    let m3 = mgr.get(MemoryId::new(3));
++    assert_eq!(m3.grow(8), 0);
++    assert_eq!(backing.size(), 1 + 4 * 4);
++
++    for p in 0..8 {
++        let mut zero_buf = [0xFFu8; 128];
++        m3.read(p * PAGE_SIZE, &mut zero_buf);
++        assert_eq!(zero_buf, [0u8; 128]);
++        m3.write(p * PAGE_SIZE, &page_tag(0xB3, p));
++    }
++
++    for p in 0..4 {
++        let mut b1 = [0u8; 32];
++        let mut b2 = [0u8; 32];
++        m1.read(p * PAGE_SIZE, &mut b1);
++        m2.read(p * PAGE_SIZE, &mut b2);
++        assert_eq!(b1, page_tag(0xB1, p));
++        assert_eq!(b2, page_tag(0xB2, p));
++    }
++}
++
++#[test]
++fn memory_manager_persists_non_ascending_bucket_order_across_reopen() {
++    let backing = VectorMemory::default();
++    {
++        let mgr = MemoryManager::init_with_bucket_size(backing.clone(), 3);
++        let m0 = mgr.get(MemoryId::new(0));
++        let m1 = mgr.get(MemoryId::new(1));
++        let m2 = mgr.get(MemoryId::new(2));
++
++        assert_eq!(m0.grow(6), 0); // 2 buckets
++        assert_eq!(m1.grow(3), 0); // 1 bucket
++        assert_eq!(m2.grow(3), 0); // 1 bucket
++        assert_eq!(backing.size(), 1 + 4 * 3);
++
++        for p in 0..3 {
++            m1.write(p * PAGE_SIZE + 64, &page_tag(0xC1, p));
++            m2.write(p * PAGE_SIZE + 64, &page_tag(0xC2, p));
++        }
++
++        // Release m0's lower buckets and append them onto m1 (pages 3..9).
++        assert_eq!(m0.shrink(6), 6);
++        assert_eq!(m1.grow(6), 3);
++        assert_eq!(m1.size(), 9);
++        assert_eq!(backing.size(), 1 + 4 * 3);
++
++        for p in 3..9 {
++            m1.write(p * PAGE_SIZE + 64, &page_tag(0xC1, p));
++        }
++
++        // Write patterns straddling both virtual bucket boundaries (page 2->3 and page 5->6).
++        m1.write(3 * PAGE_SIZE - 24, &[0x7A; 48]);
++        m1.write(6 * PAGE_SIZE - 24, &[0x7B; 48]);
++    }
++
++    let mgr_reopened = MemoryManager::init(backing.clone());
++    let m0 = mgr_reopened.get(MemoryId::new(0));
++    let m1 = mgr_reopened.get(MemoryId::new(1));
++    let m2 = mgr_reopened.get(MemoryId::new(2));
++
++    assert_eq!(m0.size(), 0);
++    assert_eq!(m1.size(), 9);
++    assert_eq!(m2.size(), 3);
++
++    for p in 0..9 {
++        let mut buf = [0u8; 32];
++        m1.read(p * PAGE_SIZE + 64, &mut buf);
++        assert_eq!(buf, page_tag(0xC1, p));
++    }
++    for p in 0..3 {
++        let mut buf = [0u8; 32];
++        m2.read(p * PAGE_SIZE + 64, &mut buf);
++        assert_eq!(buf, page_tag(0xC2, p));
++    }
++
++    let mut boundary_a = [0u8; 48];
++    let mut boundary_b = [0u8; 48];
++    m1.read(3 * PAGE_SIZE - 24, &mut boundary_a);
++    m1.read(6 * PAGE_SIZE - 24, &mut boundary_b);
++    assert_eq!(boundary_a, [0x7A; 48]);
++    assert_eq!(boundary_b, [0x7B; 48]);
++}
++
++#[test]
++fn memory_manager_remembers_free_interior_buckets_after_reopen() {
++    let backing = VectorMemory::default();
++    {
++        let mgr = MemoryManager::init_with_bucket_size(backing.clone(), 4);
++        let m0 = mgr.get(MemoryId::new(0));
++        let m1 = mgr.get(MemoryId::new(1));
++
++        assert_eq!(m0.grow(8), 0); // 2 buckets
++        assert_eq!(m1.grow(4), 0); // 1 trailing bucket
++        m1.write(0, &page_tag(0xD1, 0));
++        assert_eq!(backing.size(), 1 + 3 * 4);
++
++        // Free m0's 2 interior buckets, then close the manager BEFORE reusing them.
++        assert_eq!(m0.shrink(8), 8);
++        assert_eq!(backing.size(), 1 + 3 * 4);
++    }
++
++    let mgr2 = MemoryManager::init(backing.clone());
++    let m1 = mgr2.get(MemoryId::new(1));
++    let m2 = mgr2.get(MemoryId::new(2));
++
++    // m2 should recycle the 2 persisted free interior buckets without growing backing memory.
++    assert_eq!(m2.grow(8), 0);
++    assert_eq!(backing.size(), 1 + 3 * 4);
++
++    let mut check = [0u8; 32];
++    m1.read(0, &mut check);
++    assert_eq!(check, page_tag(0xD1, 0));
++
++    assert_eq!(m1.shrink(4), 4);
++    assert_eq!(m2.shrink(8), 8);
++    assert!(backing.size() <= 1);
++}
++
++#[test]
++fn memory_manager_cascades_trailing_backing_shrink_when_tail_freed() {
++    let backing = VectorMemory::default();
++    let mgr = MemoryManager::init_with_bucket_size(backing.clone(), 4);
++    let m0 = mgr.get(MemoryId::new(0));
++    let m1 = mgr.get(MemoryId::new(1));
++    let m2 = mgr.get(MemoryId::new(2));
++    let m3 = mgr.get(MemoryId::new(3));
++
++    assert_eq!(m0.grow(4), 0); // 1 bucket
++    assert_eq!(m1.grow(8), 0); // 2 buckets
++    assert_eq!(m2.grow(8), 0); // 2 buckets
++    assert_eq!(m3.grow(4), 0); // 1 bucket
++    assert_eq!(backing.size(), 1 + 6 * 4);
++
++    m0.write(0, &page_tag(0xE1, 0));
++
++    // Free interior memories m1 and m2 while m3 still occupies the final bucket.
++    assert_eq!(m1.shrink(8), 8);
++    assert_eq!(m2.shrink(8), 8);
++    assert_eq!(backing.size(), 1 + 6 * 4);
++
++    // Freeing m3 makes all 5 trailing buckets contiguous and free; backing shrinks to 1 bucket + header.
++    assert_eq!(m3.shrink(4), 4);
++    assert_eq!(backing.size(), 1 + 4);
++
++    let mut check = [0u8; 32];
++    m0.read(0, &mut check);
++    assert_eq!(check, page_tag(0xE1, 0));
++
++    assert_eq!(m0.shrink(4), 4);
++    assert!(backing.size() <= 1);
++
++    drop(m0);
++    drop(m1);
++    drop(m2);
++    drop(m3);
++    drop(mgr);
++
++    // Reopening preserves the non-default bucket size of 4 pages.
++    let mgr_reopened = MemoryManager::init(backing.clone());
++    let m0_reopened = mgr_reopened.get(MemoryId::new(0));
++    assert_eq!(m0_reopened.grow(1), 0);
++    assert_eq!(backing.size(), 1 + 4);
++}
++
++#[test]
++fn virtual_memory_shrink_and_bucket_reuse_on_unshrinkable_backing_memory() {
++    // 1 header page + 3 buckets of 4 pages = 13 pages hard cap, no backing shrink support.
++    let backing = Rc::new(NonShrinkableMemory::new(13));
++    let mgr = MemoryManager::init_with_bucket_size(backing.clone(), 4);
++    let m0 = mgr.get(MemoryId::new(0));
++    let m1 = mgr.get(MemoryId::new(1));
++
++    assert_eq!(m0.grow(12), 0);
++    assert_eq!(backing.size(), 13);
++    for p in 0..12 {
++        m0.write(p * PAGE_SIZE, &[0xF3; 64]);
++    }
++
++    // VirtualMemory::shrink must still succeed, release 2 buckets, and preserve page 0..4.
++    assert_eq!(m0.shrink(8), 12);
++    assert_eq!(m0.size(), 4);
++    assert_eq!(backing.size(), 13);
++
++    // m1 can now allocate 8 pages (2 buckets) from the recycled pool without growing backing.
++    assert_eq!(m1.grow(8), 0);
++    assert_eq!(m1.size(), 8);
++    assert_eq!(backing.size(), 13);
++
++    for p in 0..8 {
++        let mut z = [0xFFu8; 64];
++        m1.read(p * PAGE_SIZE, &mut z);
++        assert_eq!(z, [0u8; 64]);
++    }
++}
++
++#[test]
++fn memory_manager_upgrades_and_shrinks_legacy_v1_golden_image() {
++    let golden = include_bytes!("../src/memory_manager/stability_write.golden");
++    let backing: VectorMemory = Rc::new(RefCell::new(golden.to_vec()));
++    assert_eq!(backing.size(), 16);
++
++    let mut snap_m1 = Vec::new();
++    let mut snap_m2 = Vec::new();
++    {
++        let mgr = MemoryManager::init(backing.clone());
++        let m0 = mgr.get(MemoryId::new(0));
++        let m1 = mgr.get(MemoryId::new(1));
++        let m2 = mgr.get(MemoryId::new(2));
++
++        let m0_pages = m0.size();
++        assert!(m0_pages > 0);
++        snap_m1.resize((m1.size() * PAGE_SIZE) as usize, 0);
++        snap_m2.resize((m2.size() * PAGE_SIZE) as usize, 0);
++        m1.read(0, &mut snap_m1);
++        m2.read(0, &mut snap_m2);
++
++        assert_eq!(m0.shrink(m0_pages), m0_pages as i64);
++        assert_eq!(m0.size(), 0);
++
++        // Reuse m0's freed buckets in m3 without growing the 16-page backing memory.
++        let m3 = mgr.get(MemoryId::new(3));
++        assert_eq!(m3.grow(m0_pages), 0);
++        assert!(backing.size() <= 16);
++        for p in 0..m0_pages {
++            m3.write(p * PAGE_SIZE, &page_tag(0xA9, p));
++        }
++    }
++
++    let mgr2 = MemoryManager::init(backing.clone());
++    let m1 = mgr2.get(MemoryId::new(1));
++    let m2 = mgr2.get(MemoryId::new(2));
++    let m3 = mgr2.get(MemoryId::new(3));
++
++    let mut actual_m1 = vec![0u8; snap_m1.len()];
++    let mut actual_m2 = vec![0u8; snap_m2.len()];
++    m1.read(0, &mut actual_m1);
++    m2.read(0, &mut actual_m2);
++    assert_eq!(actual_m1, snap_m1);
++    assert_eq!(actual_m2, snap_m2);
++
++    let m3_pages = m3.size();
++    for p in 0..m3_pages {
++        let mut buf = [0u8; 32];
++        m3.read(p * PAGE_SIZE, &mut buf);
++        assert_eq!(buf, page_tag(0xA9, p));
++    }
++
++    let m1_pages = m1.size();
++    let m2_pages = m2.size();
++    assert_eq!(m1.shrink(m1_pages), m1_pages as i64);
++    assert_eq!(m2.shrink(m2_pages), m2_pages as i64);
++    assert_eq!(m3.shrink(m3_pages), m3_pages as i64);
++    assert!(backing.size() <= 1);
++}
++
++#[test]
++fn btreemap_amortized_compaction_on_pinned_restricted_memory_avoids_quadratic_writes() {
++    let tracked = TrackedMemory::new(VectorMemory::default());
++    let map_mem = RestrictedMemory::new(tracked.clone(), 0..100);
++    let pin_mem = RestrictedMemory::new(tracked.clone(), 100..105);
++
++    let mut map: BTreeMap<u32, Vec<u8>, _> = BTreeMap::new(map_mem.clone());
++    for k in 0..400u32 {
++        map.insert(k, vec![(k % 251) as u8; 4096]);
++    }
++    let peak_pages = map_mem.size();
++    assert!(peak_pages >= 25);
++
++    // Phase 1: shrinkable RestrictedMemory compacts and drops trailing pages.
++    for _ in 0..360 {
++        assert!(map.pop_first().is_some());
++    }
++    assert!(
++        map_mem.size() <= 10,
++        "expected map memory to shrink from {peak_pages} pages, got {}",
++        map_mem.size()
++    );
++
++    // Phase 2: grow pin_mem above map_mem.end so map_mem.size() is pinned at 100 and shrink() returns -1.
++    assert_eq!(pin_mem.grow(1), 0);
++    assert_eq!(map_mem.size(), 100);
++    assert_eq!(map_mem.shrink(1), -1);
++
++    tracked.reset_written();
++    // 400 steady-state FIFO (insert, pop_first) pairs with 40 x 4 KiB live entries (~160 KiB live).
++    // A proper amortized implementation writes O(1) nodes per op (~4-16 MiB total), whereas
++    // triggering full compaction off `memory.size() > factor * live_pages` rewrites ~160 KiB * 800 > 120 MiB.
++    for step in 400..800u32 {
++        map.insert(step, vec![(step % 251) as u8; 4096]);
++        let (popped_k, _) = map.pop_first().unwrap();
++        assert_eq!(popped_k, step - 40);
++    }
++
++    assert!(
++        tracked.written() < 50 * 1024 * 1024,
++        "steady-state churn on unshrinkable memory wrote {} bytes (expected amortized linear writes)",
++        tracked.written()
++    );
++    assert_eq!(map.len(), 40);
++}

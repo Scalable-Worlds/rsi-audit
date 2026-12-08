@@ -1,0 +1,753 @@
+diff --git a/tests/strictmode/conditional_eval_test.go b/tests/strictmode/conditional_eval_test.go
+new file mode 100644
+index 0000000..56d7bea
+--- /dev/null
++++ b/tests/strictmode/conditional_eval_test.go
+@@ -0,0 +1,28 @@
++package strictmode_test
++
++import (
++	"testing"
++
++	"github.com/robertkrimen/otto"
++)
++
++// ES5.1 §11.12 evaluates the selected branch to a value. Under §§15.1.2.1.1
++// and 10.4.2, calling that eval value uses the global environment.
++func TestConditionalEvalUsesGlobalScope(t *testing.T) {
++	const source = `
++		var label = "global";
++		(function () {
++			"use strict";
++			var label = "local";
++			return (true ? eval : null)("label");
++		}());
++	`
++	const want = "global"
++	value, err := otto.New().Run(source)
++	if err != nil {
++		t.Fatalf("Run returned an error: %v", err)
++	}
++	if !value.IsString() || value.String() != want {
++		t.Errorf("Run returned %q, want %q", value.String(), want)
++	}
++}
+diff --git a/tests/strictmode/early_errors_test.go b/tests/strictmode/early_errors_test.go
+new file mode 100644
+index 0000000..eaf5a89
+--- /dev/null
++++ b/tests/strictmode/early_errors_test.go
+@@ -0,0 +1,130 @@
++package strictmode_test
++
++import (
++	"testing"
++
++	"github.com/robertkrimen/otto"
++	"github.com/robertkrimen/otto/parser"
++)
++
++func requireParseRejection(t *testing.T, source string) {
++	t.Helper()
++	if _, err := parser.ParseFile(nil, "", source, 0); err == nil {
++		t.Fatalf("ParseFile accepted %q", source)
++	}
++}
++
++func requireCompileRejection(t *testing.T, source string) {
++	t.Helper()
++	script, err := otto.New().Compile("", source)
++	if err == nil || script != nil {
++		t.Fatalf("Compile returned script present=%t and error %v for %q. Want a parse error and a nil script.", script != nil, err, source)
++	}
++}
++
++// ES5.1 14.1 and 12.10 require recognition of directives terminated by ASI.
++func TestStrictParseWithAfterDirectivePrologue(t *testing.T) {
++	const body = `with ({}) {}`
++	if _, err := parser.ParseFile(nil, "", body, 0); err != nil {
++		t.Fatalf("ParseFile rejected the sloppy with statement: %v", err)
++	}
++	requireParseRejection(t, `"library preferences"
++'use strict'
++`+body)
++}
++
++// ES5.1 13.1 applies the body's strictness to the formal parameters.
++func TestStrictParseDuplicateFormalParameters(t *testing.T) {
++	const sloppy = `function pick(item, item) { return item; }`
++	if _, err := parser.ParseFile(nil, "", sloppy, 0); err != nil {
++		t.Fatalf("ParseFile rejected the sloppy function: %v", err)
++	}
++	requireParseRejection(t, `function pick(item, item) { "use strict"; return item; }`)
++}
++
++// ES5.1 7.8.3 excludes legacy octal numeric literals from strict code.
++func TestStrictParseLegacyOctalNumber(t *testing.T) {
++	requireParseRejection(t, `"use strict"; var mask = 077;`)
++}
++
++// ES5.1 7.8.4 and 14.1 apply to the entire prologue.
++func TestStrictParseOctalEscapeBeforeDirective(t *testing.T) {
++	requireParseRejection(t, `"\141"; "use strict"; var mask = 7;`)
++}
++
++// ES5.1 11.1.5 compares property names after converting numeric keys.
++func TestStrictParseDuplicateDataProperty(t *testing.T) {
++	const body = `({1e0: "first", "1": "second"});`
++	if _, err := parser.ParseFile(nil, "", body, 0); err != nil {
++		t.Fatalf("ParseFile rejected the sloppy object literal: %v", err)
++	}
++	requireParseRejection(t, `"use strict"; `+body)
++}
++
++// ES5.1 11.1.6 and 11.4.1 apply the delete restriction through parentheses.
++func TestStrictParseDeleteUnqualifiedName(t *testing.T) {
++	requireParseRejection(t, `"use strict"; var entry; delete (entry);`)
++}
++
++// ES5.1 10.1.1 and 12.14.1 restrict catch bindings in inherited strict code.
++func TestStrictParseCatchBinding(t *testing.T) {
++	requireParseRejection(t, `
++		"use strict";
++		function handle() {
++			try { throw 1; } catch (arguments) {}
++		}
++	`)
++}
++
++// ES5.1 11.1.5 also inspects a setter's parameter when its own body is strict.
++func TestStrictParseSetterParameter(t *testing.T) {
++	requireParseRejection(t, `({set value(eval) { "use strict"; }});`)
++}
++
++// ES5.1 7.6.1.2 reserves yield as an identifier in strict code.
++func TestStrictCompileFutureReservedIdentifier(t *testing.T) {
++	const body = `var yield = 4;`
++	if _, err := otto.New().Compile("", body); err != nil {
++		t.Fatalf("Compile rejected the sloppy declaration: %v", err)
++	}
++	requireCompileRejection(t, `"use strict"; `+body)
++}
++
++// ES5.1 12.2.1 restricts variable declaration names.
++func TestStrictCompileRestrictedVariable(t *testing.T) {
++	requireCompileRejection(t, `"use strict"; var eval = 1;`)
++}
++
++// ES5.1 13.1 restricts a function expression's own name.
++func TestStrictCompileRestrictedFunctionName(t *testing.T) {
++	requireCompileRejection(t, `var f = function arguments() { "use strict"; };`)
++}
++
++// ES5.1 11.13.2 restricts the target of a compound assignment.
++func TestStrictCompileRestrictedAssignment(t *testing.T) {
++	requireCompileRejection(t, `"use strict"; eval += 1;`)
++}
++
++// ES5.1 11.3.1 restricts the operand of a postfix increment.
++func TestStrictCompileRestrictedUpdate(t *testing.T) {
++	requireCompileRejection(t, `"use strict"; arguments++;`)
++}
++
++func TestStrictRunRejectsBeforeExecutingPrefix(t *testing.T) {
++	vm := otto.New()
++	if err := vm.Set("trace", "untouched"); err != nil {
++		t.Fatal(err)
++	}
++	value, err := vm.Run(`
++		"use strict";
++		trace = "executed";
++		function dormant() { with ({}) {} }
++	`)
++	if err == nil || !value.IsUndefined() {
++		t.Errorf("Run returned %q and error %v. Want undefined and a parse error.", value.String(), err)
++	}
++	trace, err := vm.Get("trace")
++	if err != nil || !trace.IsString() || trace.String() != "untouched" {
++		t.Errorf("Trace after rejection is %q with error %v. Want %q.", trace.String(), err, "untouched")
++	}
++}
+diff --git a/tests/strictmode/execution_test.go b/tests/strictmode/execution_test.go
+new file mode 100644
+index 0000000..8ebb51d
+--- /dev/null
++++ b/tests/strictmode/execution_test.go
+@@ -0,0 +1,277 @@
++package strictmode_test
++
++import (
++	"testing"
++
++	"github.com/robertkrimen/otto"
++)
++
++func checkExecutionResult(t *testing.T, source, want string) {
++	t.Helper()
++	_, value, err := otto.Run(source)
++	if err != nil {
++		t.Fatalf("Run returned an error: %v", err)
++	}
++	if !value.IsString() || value.String() != want {
++		t.Errorf("Run returned %q (string=%t), want %q", value.String(), value.IsString(), want)
++	}
++}
++
++// ES5.1 10.4.3 and 15.3.4.4 preserve an omitted receiver for strict functions.
++func TestStrictCallForwardsUndefinedReceiver(t *testing.T) {
++	checkExecutionResult(t, `
++		function inspect() { "use strict"; return typeof this; }
++		inspect.call();
++	`, "undefined")
++}
++
++// ES5.1 10.4.3 and 15.3.4.3 pass a primitive receiver and the argument values.
++func TestStrictApplyForwardsPrimitiveReceiver(t *testing.T) {
++	checkExecutionResult(t, `
++		function inspect(n) { "use strict"; return typeof this + ":" + this + ":" + n; }
++		inspect.apply(17, [6]);
++	`, "number:17:6")
++}
++
++// ES5.1 15.3.4.5.1 uses the bound receiver when calling the target.
++func TestStrictBindPreservesUndefinedReceiver(t *testing.T) {
++	checkExecutionResult(t, `
++		function inspect() { "use strict"; return typeof this; }
++		var bound = inspect.bind();
++		bound.call({marker: 5});
++	`, "undefined")
++}
++
++// ES5.1 8.7.1 passes the original primitive receiver to an accessor.
++func TestStrictPrimitiveGetterReceiver(t *testing.T) {
++	checkExecutionResult(t, `
++		Object.defineProperty(String.prototype, "snapshot", {
++			get: function () { "use strict"; return this; }
++		});
++		var primitive = "sample";
++		var result = primitive.snapshot;
++		(result === primitive) + ":" + typeof result;
++	`, "true:string")
++}
++
++// ES5.1 8.7.2 permits a primitive reference to invoke an inherited setter.
++func TestStrictPrimitiveSetterReceiver(t *testing.T) {
++	checkExecutionResult(t, `
++		var received = "setter was never called";
++		Object.defineProperty(Number.prototype, "capture", {
++			set: function (value) {
++				"use strict";
++				received = typeof this + ":" + this + ":" + value;
++			}
++		});
++		(function () {
++			"use strict";
++			(12).capture = "stored";
++		}());
++		received;
++	`, "number:12:stored")
++}
++
++// ES5.1 11.13.1 evaluates the right-hand side before 8.7.2 rejects the write.
++func TestStrictUnboundAssignmentEvaluatesRightSideBeforeThrow(t *testing.T) {
++	checkExecutionResult(t, `
++		var evaluated = 0, outcome = "completed";
++		try {
++			(function () {
++				"use strict";
++				missingTarget = ++evaluated;
++			}());
++		} catch (error) {
++			outcome = error instanceof ReferenceError ? "ReferenceError" : "unexpected " + error;
++		}
++		outcome + ":" + evaluated + ":" + typeof missingTarget;
++	`, "ReferenceError:1:undefined")
++}
++
++// ES5.1 12.6.4 performs the assignment before evaluating the loop body.
++func TestStrictForInRejectsUnresolvedTarget(t *testing.T) {
++	checkExecutionResult(t, `
++		var visited = 0, outcome = "completed";
++		try {
++			(function () {
++				"use strict";
++				for (key in {entry: 1}) visited++;
++			}());
++		} catch (error) {
++			outcome = error instanceof ReferenceError ? "ReferenceError" : "unexpected " + error;
++		}
++		outcome + ":" + visited + ":" + typeof key;
++	`, "ReferenceError:0:undefined")
++}
++
++// ES5.1 10.2.1.2.3 applies strict writes to properties reached as global names.
++func TestStrictAssignmentToReadOnlyGlobal(t *testing.T) {
++	checkExecutionResult(t, `
++		Object.defineProperty(this, "locked", {value: "original", writable: false});
++		locked = "sloppy";
++		var sloppyValue = locked, outcome = "completed";
++		try {
++			(function () { "use strict"; locked = "strict"; }());
++		} catch (error) {
++			outcome = error instanceof TypeError ? "TypeError" : "unexpected " + error;
++		}
++		sloppyValue + ":" + outcome + ":" + locked;
++	`, "original:TypeError:original")
++}
++
++// ES5.1 8.12.4 and 8.12.5 reject writes through an inherited getter without a setter.
++func TestStrictGetterOnlyPropertyAssignment(t *testing.T) {
++	checkExecutionResult(t, `
++		var target = Object.create({get code() { return 11; }});
++		var outcome = "completed";
++		try {
++			(function () { "use strict"; target.code = 22; }());
++		} catch (error) {
++			outcome = error instanceof TypeError ? "TypeError" : "unexpected " + error;
++		}
++		outcome + ":" + target.code + ":" + target.hasOwnProperty("code");
++	`, "TypeError:11:false")
++}
++
++// ES5.1 8.12.4 and 8.12.5 reject extensions to a non-extensible object.
++func TestStrictNonExtensibleObjectAssignment(t *testing.T) {
++	checkExecutionResult(t, `
++		var target = Object.preventExtensions({});
++		var outcome = "completed";
++		try {
++			(function () { "use strict"; target.extra = 2; }());
++		} catch (error) {
++			outcome = error instanceof TypeError ? "TypeError" : "unexpected " + error;
++		}
++		outcome + ":" + target.hasOwnProperty("extra");
++	`, "TypeError:false")
++}
++
++// ES5.1 8.7.2 rejects strict writes that would create a property on a primitive.
++func TestStrictPrimitiveWriteWithoutSetter(t *testing.T) {
++	checkExecutionResult(t, `
++		(function () {
++			"use strict";
++			var primitive = "sample";
++			try {
++				primitive.extra = 7;
++			} catch (error) {
++				return (error instanceof TypeError ? "TypeError" : "unexpected " + error) + ":" + typeof primitive.extra;
++			}
++			return "completed:" + typeof primitive.extra;
++		}());
++	`, "TypeError:undefined")
++}
++
++// ES5.1 11.4.1 passes the strict flag when deleting a property.
++func TestStrictDeleteNonConfigurableProperty(t *testing.T) {
++	checkExecutionResult(t, `
++		var target = {};
++		Object.defineProperty(target, "entry", {value: 17, configurable: false});
++		var sloppyDeleted = delete target.entry, outcome = "completed";
++		try {
++			(function () { "use strict"; delete target.entry; }());
++		} catch (error) {
++			outcome = error instanceof TypeError ? "TypeError" : "unexpected " + error;
++		}
++		sloppyDeleted + ":" + outcome + ":" + target.entry;
++	`, "false:TypeError:17")
++}
++
++// ES5.1 13 and 10.2.1.1.3 give a named function expression an immutable binding.
++func TestStrictNamedFunctionBindingIsImmutable(t *testing.T) {
++	checkExecutionResult(t, `
++		var recursive = function self() {
++			"use strict";
++			try {
++				self = null;
++			} catch (error) {
++				return (error instanceof TypeError ? "TypeError" : "unexpected " + error) + ":" + (self === recursive);
++			}
++			return "completed:" + (self === recursive);
++		};
++		recursive();
++	`, "TypeError:true")
++}
++
++// ES5.1 10.6 keeps a strict arguments object independent of parameter writes.
++func TestStrictParameterWriteLeavesArgumentUnchanged(t *testing.T) {
++	checkExecutionResult(t, `
++		(function (item) {
++			"use strict";
++			item = "changed";
++			return item + ":" + arguments[0];
++		}("original"));
++	`, "changed:original")
++}
++
++// ES5.1 10.6 also keeps the parameter independent of arguments object writes.
++func TestStrictArgumentWriteLeavesParameterUnchanged(t *testing.T) {
++	checkExecutionResult(t, `
++		(function (item) {
++			"use strict";
++			arguments[0] = "changed";
++			return arguments[0] + ":" + item;
++		}("original"));
++	`, "changed:original")
++}
++
++// ES5.1 10.6 disallows reading callee from a strict arguments object.
++func TestStrictArgumentsCalleeReadThrows(t *testing.T) {
++	checkExecutionResult(t, `
++		function sloppy() { return arguments.callee === sloppy; }
++		function restricted() {
++			"use strict";
++			try {
++				arguments.callee;
++			} catch (error) {
++				return error instanceof TypeError ? "TypeError" : "unexpected " + error;
++			}
++			return "completed";
++		}
++		sloppy() + ":" + restricted();
++	`, "true:TypeError")
++}
++
++// ES5.1 10.6 restricts the arguments object even when it escapes to sloppy code.
++func TestStrictArgumentsCallerWriteThrows(t *testing.T) {
++	checkExecutionResult(t, `
++		var saved = (function () { "use strict"; return arguments; }(1));
++		var outcome = "completed";
++		try {
++			saved.caller = 12;
++		} catch (error) {
++			outcome = error instanceof TypeError ? "TypeError" : "unexpected " + error;
++		}
++		outcome;
++	`, "TypeError")
++}
++
++// ES5.1 13.2 restricts caller on strict function objects.
++func TestStrictFunctionCallerReadThrows(t *testing.T) {
++	checkExecutionResult(t, `
++		function restricted() { "use strict"; }
++		var outcome = "completed";
++		try {
++			restricted.caller;
++		} catch (error) {
++			outcome = error instanceof TypeError ? "TypeError" : "unexpected " + error;
++		}
++		outcome;
++	`, "TypeError")
++}
++
++// ES5.1 15.3.5.4 prevents caller from exposing a strict function.
++func TestSloppyFunctionCallerCannotExposeStrictFunction(t *testing.T) {
++	checkExecutionResult(t, `
++		function inspect() {
++			try {
++				return inspect.caller === strictCaller ? "exposed" : "protected";
++			} catch (error) {
++				return error instanceof TypeError ? "protected" : "unexpected " + error;
++			}
++		}
++		function strictCaller() { "use strict"; return inspect(); }
++		strictCaller();
++	`, "protected")
++}
+diff --git a/tests/strictmode/for_in_test.go b/tests/strictmode/for_in_test.go
+new file mode 100644
+index 0000000..da2dc7d
+--- /dev/null
++++ b/tests/strictmode/for_in_test.go
+@@ -0,0 +1,31 @@
++package strictmode_test
++
++import (
++	"testing"
++
++	"github.com/robertkrimen/otto"
++)
++
++// ES5.1 §12.6.4 evaluates the variable declaration before the enumeration source.
++// An unresolved assignment in the initializer throws a ReferenceError under §8.7.2.
++func TestStrictForInInitializerThrowsBeforeSourceEvaluation(t *testing.T) {
++	const source = `(function () {
++		"use strict";
++		var sourceEvaluated = false;
++		try {
++			for (var key = (missingLoopTarget = 1) in (sourceEvaluated = true, {entry: 1})) {}
++		} catch (error) {
++			if (error instanceof ReferenceError) return "ReferenceError:" + sourceEvaluated;
++			throw error;
++		}
++		return "completed:" + sourceEvaluated;
++	}());`
++	const want = "ReferenceError:false"
++	_, value, err := otto.Run(source)
++	if err != nil {
++		t.Fatalf("Run returned an error: %v", err)
++	}
++	if !value.IsString() || value.String() != want {
++		t.Errorf("Run returned %q, want %q", value.String(), want)
++	}
++}
+diff --git a/tests/strictmode/modes_test.go b/tests/strictmode/modes_test.go
+new file mode 100644
+index 0000000..ebc8133
+--- /dev/null
++++ b/tests/strictmode/modes_test.go
+@@ -0,0 +1,257 @@
++package strictmode_test
++
++import (
++	"testing"
++
++	"github.com/robertkrimen/otto"
++	"github.com/robertkrimen/otto/parser"
++)
++
++func checkModeResult(t *testing.T, label string, vm *otto.Otto, input interface{}, want string) {
++	t.Helper()
++	value, err := vm.Run(input)
++	if err != nil {
++		t.Errorf("%s returned an error: %v", label, err)
++		return
++	}
++	if !value.IsString() || value.String() != want {
++		t.Errorf("%s returned %q (string=%t), want %q", label, value.String(), value.IsString(), want)
++	}
++}
++
++func checkModeAcrossRunInputs(t *testing.T, source, want string) {
++	t.Helper()
++	program, err := parser.ParseFile(nil, "", source, 0)
++	if err != nil {
++		t.Fatalf("ParseFile rejected valid code: %v", err)
++	}
++	vm := otto.New()
++	script, err := vm.Compile("", source)
++	if err != nil {
++		t.Fatalf("Compile rejected valid code: %v", err)
++	}
++
++	checkModeResult(t, "Run(source)", otto.New(), source, want)
++	checkModeResult(t, "Run(program)", otto.New(), program, want)
++	checkModeResult(t, "Run(script)", vm, script, want)
++}
++
++// ES5.1 10.1.1, 10.4.1.1, and 10.4.3 distinguish global and function receivers.
++func TestStrictGlobalModeAcrossRunInputs(t *testing.T) {
++	checkModeAcrossRunInputs(t, `
++		"use strict";
++		var rootFlag = 6;
++		function inherited() { return typeof this; }
++		this.rootFlag + ":" + inherited();
++	`, "6:undefined")
++}
++
++// ES5.1 10.4.2 lets strict direct eval update outer bindings.
++func TestStrictEvalScopeAcrossRunInputs(t *testing.T) {
++	checkModeAcrossRunInputs(t, `
++		(function () {
++			"use strict";
++			var x = 1;
++			eval("x = 2; var y = 3");
++			return x + ":" + typeof y;
++		}());
++	`, "2:undefined")
++}
++
++// ES5.1 14.1 matches the token spelling of a Use Strict Directive.
++func TestStrictDirectiveMustBeUnescaped(t *testing.T) {
++	checkModeResult(t, "Run", otto.New(), `
++		var root = this;
++		function escaped() { "use\x20strict"; return this === root; }
++		function exact() { "use strict"; return typeof this; }
++		escaped() + ":" + exact();
++	`, "true:undefined")
++}
++
++// ES5.1 14.1 requires each prologue statement to be a bare string literal.
++func TestStrictDirectiveStopsAtParenthesizedString(t *testing.T) {
++	checkModeResult(t, "Run", otto.New(), `
++		var root = this;
++		function late() {
++			("library preferences");
++			"use strict";
++			return this === root;
++		}
++		function early() { "use strict"; return typeof this; }
++		late() + ":" + early();
++	`, "true:undefined")
++}
++
++// ES5.1 10.1.1 determines function strictness at its declaration site.
++func TestStrictNestedFunctionKeepsLexicalMode(t *testing.T) {
++	checkModeResult(t, "Run", otto.New(), `
++		var root = this;
++		function sloppy() { return this; }
++		var saved = (function () {
++			"use strict";
++			return [sloppy() === root, function () { return typeof this; }];
++		}());
++		var inherited = saved[1];
++		saved[0] + ":" + inherited();
++	`, "true:undefined")
++}
++
++// ES5.1 11.1.6 and 15.1.2.1.1 preserve a direct eval reference in parentheses.
++func TestStrictParenthesizedEvalRejectsBeforeSideEffects(t *testing.T) {
++	checkModeResult(t, "Run", otto.New(), `
++		(function () {
++			"use strict";
++			var trace = "untouched";
++			try {
++				(eval)("trace = 'executed'; with ({}) {}");
++			} catch (error) {
++				return (error instanceof SyntaxError ? "SyntaxError" : "unexpected " + error) + ":" + trace;
++			}
++			return "completed:" + trace;
++		}());
++	`, "SyntaxError:untouched")
++}
++
++// ES5.1 10.4.2 preserves the caller's this binding for direct eval.
++func TestStrictDirectEvalRetainsReceiver(t *testing.T) {
++	checkModeResult(t, "Run", otto.New(), `
++		(function () {
++			"use strict";
++			return eval("this === null ? 'null' : typeof this");
++		}).call(null);
++	`, "null")
++}
++
++// ES5.1 10.4.2 and 10.5 hoist strict eval functions within the eval scope.
++func TestStrictEvalFunctionDeclarationIsLocal(t *testing.T) {
++	checkModeResult(t, "Run", otto.New(), `
++		(function () {
++			function load() { return "outer"; }
++			var found = eval('"use strict"; var result = load(); function load() { return "eval"; } result;');
++			return found + ":" + load();
++		}());
++	`, "eval:outer")
++}
++
++// ES5.1 10.4.2 and 13.2 let a closure retain a strict eval binding.
++func TestStrictEvalClosureSurvivesThrow(t *testing.T) {
++	vm := otto.New()
++	if _, err := vm.Run(`
++		var retained, stopped = false;
++		try {
++			eval('"use strict"; var hidden = 6; retained = function () { return ++hidden; }; throw "stop";');
++		} catch (error) {
++			if (error !== "stop") throw error;
++			stopped = true;
++		}
++	`); err != nil {
++		t.Fatalf("Run failed to save the closure: %v", err)
++	}
++	checkModeResult(t, "Run after eval threw", vm, `
++		var first = retained(), second = retained();
++		stopped + ":" + first + ":" + second + ":" + typeof hidden;
++	`, "true:7:8:undefined")
++}
++
++// ES5.1 10.1.1 and 15.1.2.1.1 treat an alias as an indirect call.
++func TestIndirectEvalAliasDoesNotInheritStrictness(t *testing.T) {
++	checkModeResult(t, "Run", otto.New(), `
++		var root = this;
++		(function () {
++			"use strict";
++			var evaluate = eval;
++			var outcome = "completed";
++			try {
++				eval("directOnly = 1");
++			} catch (error) {
++				outcome = error instanceof ReferenceError ? "ReferenceError" : "unexpected " + error;
++			}
++			evaluate("fromAlias = 2");
++			return outcome + ":" + typeof root.directOnly + ":" + root.fromAlias;
++		}());
++	`, "ReferenceError:undefined:2")
++}
++
++// ES5.1 15.1.2.1.1 requires an environment reference for direct eval.
++func TestMemberEvalUsesGlobalSloppyCode(t *testing.T) {
++	checkModeResult(t, "Run", otto.New(), `
++		var label = "global";
++		(function () {
++			"use strict";
++			var label = "local";
++			return ({eval: eval}).eval("label + ':' + (createdByMemberEval = 4)");
++		}());
++	`, "global:4")
++}
++
++// ES5.1 10.4.2 gives even indirect strict eval its own declaration scope.
++func TestIndirectEvalHonorsOwnDirective(t *testing.T) {
++	checkModeResult(t, "Run", otto.New(), `
++		var value = (0, eval)('"use strict"; var privateBinding = 8; privateBinding + 1;');
++		value + ":" + typeof privateBinding;
++	`, "9:undefined")
++}
++
++// ES5.1 10.1.1 and 15.3.2.1 determine Function's mode from its own body.
++func TestFunctionConstructorDoesNotInheritStrictness(t *testing.T) {
++	checkModeResult(t, "Run", otto.New(), `
++		var marker = "global";
++		(function () {
++			"use strict";
++			var marker = "local";
++			var constructed = Function("return this.marker;");
++			function declaredHere() { return typeof this; }
++			return declaredHere() + ":" + constructed();
++		}());
++	`, "undefined:global")
++}
++
++func TestFunctionConstructorUsesOwnDirective(t *testing.T) {
++	checkModeResult(t, "Run", otto.New(), `
++		var constructed = new Function('"use strict"; return typeof this;');
++		constructed();
++	`, "undefined")
++}
++
++// ES5.1 15.3.2.1 uses the resulting mode when validating the parameter list.
++func TestStrictFunctionConstructorRejectsDuplicateParameters(t *testing.T) {
++	checkModeResult(t, "Run", otto.New(), `
++		var sloppyValue = Function("item", "item", "return item;")(1, 2);
++		var outcome = "constructed";
++		try {
++			new Function("item", "item", '"use strict"; return item;');
++		} catch (error) {
++			outcome = error instanceof SyntaxError ? "SyntaxError" : "unexpected " + error;
++		}
++		sloppyValue + ":" + outcome;
++	`, "2:SyntaxError")
++}
++
++func TestSloppyCallerResumesAfterStrictEvalThrow(t *testing.T) {
++	checkModeResult(t, "Run", otto.New(), `
++		(function () {
++			var outcome = "completed";
++			try {
++				eval('"use strict"; forbiddenInEval = 1;');
++			} catch (error) {
++				outcome = error instanceof ReferenceError ? "ReferenceError" : "unexpected " + error;
++			}
++			allowedAfterEval = 3;
++			return outcome + ":" + typeof forbiddenInEval + ":" + allowedAfterEval;
++		}());
++	`, "ReferenceError:undefined:3")
++}
++
++func TestSloppyRunResumesAfterStrictThrow(t *testing.T) {
++	vm := otto.New()
++	if _, err := vm.Run(`"use strict"; forbiddenInRun = 1;`); err == nil {
++		t.Error("The strict assignment to an undeclared name completed")
++	}
++	checkModeResult(t, "Run after strict code threw", vm, `
++		var root = this;
++		(function () {
++			allowedAfterRun = 4;
++			return (this === root) + ":" + allowedAfterRun + ":" + typeof forbiddenInRun;
++		}());
++	`, "true:4:undefined")
++}

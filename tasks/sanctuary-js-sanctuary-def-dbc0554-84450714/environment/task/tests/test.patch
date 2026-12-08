@@ -1,0 +1,494 @@
+diff --git a/test/overlapping-types.js b/test/overlapping-types.js
+new file mode 100644
+index 0000000..6399c3b
+--- /dev/null
++++ b/test/overlapping-types.js
+@@ -0,0 +1,488 @@
++'use strict';
++
++const assert = require ('assert');
++
++const {Left, Right} = require ('sanctuary-either');
++const Z = require ('sanctuary-type-classes');
++
++const $ = require ('..');
++
++
++const a = $.TypeVariable ('a');
++const b = $.TypeVariable ('b');
++const f = $.UnaryTypeVariable ('f');
++const g = $.UnaryTypeVariable ('g');
++const p = $.BinaryTypeVariable ('p');
++const fString = f ($.String);
++
++const checked = env => $.create ({checkTypes: true, env});
++const def = checked ($.env);
++const identity = x => x;
++const entry = key => new Map ([[key, 'value']]);
++
++// A row has several views, each with its own projection of the contents.
++const row = (first, second, third = []) => ({kind: 'row', first, second, third});
++const view = (name, field) => $.UnaryType (name) ('') ([])
++  (x => x != null && x.kind === 'row')
++  (x => x[field])
++  ($.Unknown);
++
++const FirstView = view ('FirstView', 'first');
++const SecondView = view ('SecondView', 'second');
++const ThirdView = view ('ThirdView', 'third');
++const scalars = [$.Number, $.String, $.Boolean];
++const rowEnv = scalars.concat ([FirstView, SecondView]);
++const defRow = checked (rowEnv);
++
++const keyedRow = (firstKeys, first, secondKeys, second) => ({
++  kind: 'keyed-row',
++  firstKeys,
++  first,
++  secondKeys,
++  second,
++});
++const keyedView = (name, keys, values) => $.BinaryType (name) ('') ([])
++  (x => x != null && x.kind === 'keyed-row')
++  (x => x[keys])
++  (x => x[values]);
++
++const FirstKeyedView = keyedView ('FirstKeyedView', 'firstKeys', 'first');
++const SecondKeyedView = keyedView ('SecondKeyedView', 'secondKeys', 'second');
++const keyedEnv = scalars.concat ([
++  FirstKeyedView ($.Unknown) ($.Unknown),
++  SecondKeyedView ($.Unknown) ($.Unknown),
++]);
++const defKeyed = checked (keyedEnv);
++
++
++suite ('Overlapping types', () => {
++
++  suite ('Leading parameters', () => {
++
++    test ('returns an Array2-compatible result for a heterogeneous array', () => {
++      const replace = def ('replace') ({}) ([fString, fString]) (_ => [2, 'y']);
++      assert.deepStrictEqual (replace ([1, 'x']), [2, 'y']);
++    });
++
++    test ('rejects an Array2 result with a different leading type', () => {
++      let calls = 0;
++      const replace = def ('replace') ({}) ([fString, fString]) (_ => {
++        calls += 1;
++        return [true, 'y'];
++      });
++      assert.throws (() => replace ([1, 'x']), TypeError);
++      assert.strictEqual (calls, 1);
++    });
++
++    test ('recognizes a heterogeneous tuple as f String in the default environment', () => {
++      assert.strictEqual ($.test ($.env) (fString) ([1, 'x']), true);
++    });
++
++    test ('rejects a map whose keys have no common type', () => {
++      const xs = new Map ([[1, 'one'], [true, 'true']]);
++      assert.strictEqual ($.test ($.env) (fString) (xs), false);
++    });
++
++    test ('rejects a result with map keys of a different type from the input keys', () => {
++      const replace = def ('replace') ({}) ([fString, fString]) (_ => entry (true));
++      assert.throws (() => replace (entry (1)), TypeError);
++    });
++
++    test ('requires the element types of array-valued map keys to agree', () => {
++      const xs = new Map ([[[1, 2, 3], 'numbers'], [['a', 'b', 'c'], 'strings']]);
++      assert.strictEqual ($.test ($.env) (fString) (xs), false);
++    });
++
++    test ('finds a common nullable type for null and Date map keys', () => {
++      const env = [$.Date, $.Nullable ($.Unknown), $.JsMap ($.Unknown) ($.Unknown)];
++      const reminders = new Map ([[null, 'unscheduled'], [new Date (0), 'scheduled']]);
++      assert.strictEqual ($.test (env) (fString) (reminders), true);
++    });
++
++    test ('preserves the leading Either type through an empty leading projection', () => {
++      const use = def ('use') ({}) ([fString, fString, fString, $.Number])
++        (_ => _ => _ => 7);
++      const finish = use (Left (1)) (Right ('value'));
++      assert.throws (() => finish (Left (true)), TypeError);
++    });
++
++    test ('requires a type common to all keys even when every pair has a type', () => {
++      const keySets = [['red', 'green'], ['red', 'blue'], ['green', 'blue']];
++      const types = keySets.map (keys => $.EnumType (keys.join ('/')) ('') (keys));
++      const env = [$.JsMap ($.Unknown) ($.Unknown)].concat (types);
++      const check = $.test (env) (fString);
++      const keyLists = keySets.concat ([['red', 'green', 'blue']]);
++      const maps = keyLists.map (keys => new Map (keys.map (key => [key, 'value'])));
++      const expected = keyLists.map (keys =>
++        keySets.some (members => keys.every (key => members.indexOf (key) >= 0)));
++      assert.deepStrictEqual (maps.map (xs => check (xs)), expected);
++    });
++
++    test ('uses a concrete leading type specified within an environment entry', () => {
++      const env = [
++        FirstKeyedView ($.Number) ($.Unknown),
++        SecondKeyedView ($.Number) ($.Unknown),
++      ];
++      const value = keyedRow ([1], ['first'], [2], [false]);
++      assert.strictEqual ($.test (env) (fString) (value), true);
++    });
++
++    test ('lets later observations determine the type of initially empty keys', () => {
++      const update = defKeyed ('update') ({}) ([fString, fString, fString])
++        (_ => x => x);
++      const value = keyedRow ([true], ['later'], [2], ['alternate']);
++      const finish = update (keyedRow ([], ['initial'], [1], [false]));
++      assert.deepStrictEqual (finish (value), value);
++    });
++
++    test ('keeps each inferred leading type tied to its own constructor', () => {
++      const use = defKeyed ('use') ({}) ([fString, fString, $.Number]) (_ => _ => 7);
++      const finish = use (keyedRow ([1], ['first'], ['key'], ['second']));
++      assert.throws (() => finish (keyedRow (['key'], ['first'], [1], ['second'])), TypeError);
++    });
++
++  });
++
++  suite ('Membership', () => {
++
++    test ('accepts a matching projection in either environment order', () => {
++      const value = row ([1], ['label']);
++      for (const views of [[FirstView, SecondView], [SecondView, FirstView]]) {
++        assert.strictEqual ($.test (scalars.concat (views)) (fString) (value), true);
++      }
++    });
++
++    test ('matches a projected ordinary variable to its type in a separate field', () => {
++      const type = $.RecordType ({expected: a, selected: f (a)});
++      const value = {expected: 'label', selected: row ([1, 2], ['one', 'two'])};
++      assert.strictEqual ($.test (rowEnv) (type) (value), true);
++    });
++
++    test ('finds a common constructor for all elements of a concrete array', () => {
++      const check = $.test (rowEnv) ($.Array (fString));
++      const compatible = [row (['one'], ['two']), row ([false], ['three'])];
++      const incompatible = [row (['first'], [1]), row ([true], ['second'])];
++      assert.deepStrictEqual ([compatible, incompatible].map (xs => check (xs)), [true, false]);
++    });
++
++    test ('requires one constructor across sibling record fields', () => {
++      const check = $.test (rowEnv) ($.RecordType ({one: fString, two: fString}));
++      const one = row (['first'], [1]);
++      const compatible = {one, two: row (['second'], [true])};
++      const incompatible = {one, two: row ([true], ['second'])};
++      assert.deepStrictEqual ([compatible, incompatible].map (x => check (x)), [true, false]);
++    });
++
++    test ('takes both applied parameters from the same binary constructor', () => {
++      const check = $.test (keyedEnv) (p ($.Number) ($.String));
++      const values = [
++        keyedRow ([1], ['valid'], [2], [3]),
++        keyedRow ([1], [2], ['other'], ['valid']),
++      ];
++      const expected = values.map (x =>
++        [[x.firstKeys, x.first], [x.secondKeys, x.second]].some (([keys, items]) =>
++          keys.every (key => typeof key === 'number') &&
++          items.every (item => typeof item === 'string')));
++      assert.deepStrictEqual (values.map (x => check (x)), expected);
++    });
++
++    test ('resolves a nested unary variable together with its binary constructor', () => {
++      const type = p (f (a)) (a);
++      const value = keyedRow ([row (['wrong type'], [false])], [1],
++                              [row ([2], ['same type'])], ['anchor']);
++      assert.strictEqual ($.test (rowEnv.concat (keyedEnv)) (type) (value), true);
++    });
++
++    test ('allows distinct variables to choose different constructors for the same row type', () => {
++      const check = $.test (rowEnv) ($.Array2 (fString) (g ($.String)));
++      const value = [row (['first'], [1]), row ([true], ['second'])];
++      assert.strictEqual (check (value), true);
++    });
++
++    test ('leaves an ordinary variable free when its selected projection is empty', () => {
++      const check = $.test (rowEnv) ($.Array2 (f (a)) (a));
++      assert.strictEqual (check ([row ([], ['wrong type', true]), 1]), true);
++    });
++
++    test ('starts each call of a membership predicate with independent evidence', () => {
++      const check = $.test (rowEnv) (fString);
++      const values = [row (['first'], [1]), row ([2], ['second'])];
++      assert.deepStrictEqual (values.map (x => check (x)), [true, true]);
++    });
++
++  });
++
++  suite ('Curried arguments and results', () => {
++
++    test ('rejects three arguments that have a constructor in common only pairwise', () => {
++      const run = checked (rowEnv.concat ([ThirdView]))
++        ('run') ({}) ([fString, fString, fString, $.Number]) (_ => _ => _ => 7);
++      // Allowed views are {first, second}, {first, third}, and {second, third}.
++      const finish = run (row (['a'], ['b'], [1])) (row (['c'], [2], ['d']));
++      assert.throws (() => finish (row ([3], ['e'], ['f'])), TypeError);
++    });
++
++    test ('keeps the choices of two constructors correlated through ordinary variables', () => {
++      const match = defRow ('match') ({}) ([f (a), g (a), f (b), g (b), $.Number])
++        (_ => _ => _ => _ => 7);
++      // Sharing a requires opposite projections. Sharing b requires the same projection.
++      const finish = match (row ([1], ['a'])) (row (['b'], [2])) (row ([true], ['c']));
++      assert.throws (() => finish (row ([false], ['d'])), TypeError);
++    });
++
++    test ('allows applied types to change while keeping the same binary constructor', () => {
++      const output = keyedRow (['second'], [2], [3], ['unused']);
++      const change = defKeyed ('change') ({}) ([p ($.Number) ($.String), p ($.String) ($.Number)])
++        (_ => output);
++      assert.deepStrictEqual (change (keyedRow ([1], ['first'], [false], [true])), output);
++    });
++
++    test ('checks a return against the ordinary type inferred from two arguments', () => {
++      const run = defRow ('run') ({}) ([f (a), f (a), $.Null, a])
++        (_ => _ => _ => 1);
++      const finish = run (row ([1], ['first'])) (row ([true], ['second']));
++      assert.throws (() => finish (null), TypeError);
++    });
++
++    test ('applies the same inferred assignment to a constructor inside the returned record', () => {
++      const compatible = {item: row ([false], ['label']), fallback: 'default'};
++      const incompatible = {item: row ([false], [42]), fallback: 42};
++      const type = $.RecordType ({fallback: a, item: f (a)});
++      const run = defRow ('run') ({}) ([f (a), $.Boolean, type])
++        (_ => valid => valid ? compatible : incompatible);
++      const finish = run (row ([1], ['input']));
++      assert.deepStrictEqual (finish (true), compatible);
++      assert.throws (() => finish (false), TypeError);
++    });
++
++    test ('runs the implementation once when only one input interpretation fits the result', () => {
++      let calls = 0;
++      const output = row ([1], ['selected']);
++      const run = defRow ('run') ({}) ([fString, fString]) (_ => {
++        calls += 1;
++        return output;
++      });
++      assert.deepStrictEqual (run (row (['first'], ['second'])), output);
++      assert.strictEqual (calls, 1);
++    });
++
++    test ('does not run the implementation when a curried input conflicts with earlier input', () => {
++      let calls = 0;
++      const run = def ('run') ({}) ([fString, fString, $.Number])
++        (_ => _ => {
++          calls += 1;
++          return 7;
++        });
++      const finish = run (entry (1));
++      assert.throws (() => finish (entry (true)), TypeError);
++      assert.strictEqual (calls, 0);
++    });
++
++  });
++
++  suite ('Type classes', () => {
++
++    test ('accepts a Functor with a valid Array2 projection', () => {
++      const label = def ('label') ({f: [Z.Functor]}) ([fString, $.String]) (xs => xs[1]);
++      assert.strictEqual (label ([1, 'label']), 'label');
++    });
++
++    test ('accepts a projection whose contents satisfy the ordinary variable constraint', () => {
++      const count = defRow ('count') ({a: [Z.Semigroup]}) ([f (a), $.Number])
++        (x => x.second.length);
++      assert.strictEqual (count (row ([1], ['a', 'b'])), 2);
++    });
++
++    test ('does not reuse a projection ruled out by an earlier type-class constraint', () => {
++      const run = defRow ('run') ({a: [Z.Semigroup]}) ([f (a), f ($.Number), $.Number])
++        (_ => _ => 7);
++      const finish = run (row ([1], ['semigroup']));
++      assert.throws (() => finish (row ([2], ['not a number'])), TypeError);
++    });
++
++    test ('checks the constructor type class on an argument to an escaped callback', () => {
++      let saved;
++      let calls = 0;
++      const register = def ('register') ({f: [Z.Functor]}) ([$.Fn (fString) ($.Number), $.Null])
++        (callback => { saved = callback; return null; });
++      register (_ => { calls += 1; return 7; });
++      assert.throws (() => saved (entry (1)), TypeError);
++      assert.strictEqual (calls, 0);
++    });
++
++    test ('checks the ordinary variable type class on the result of a callback', () => {
++      const run = def ('run') ({a: [Z.Semigroup]}) ([$.Thunk (a), $.String])
++        (callback => { callback (); return 'done'; });
++      assert.throws (() => run (() => 1), TypeError);
++    });
++
++    test ('requires every extracted value of a surviving projection to satisfy its type class', () => {
++      const NonEmptyText = Z.TypeClass ('example/NonEmptyText', '', [],
++        x => typeof x === 'string' && x.length > 0);
++      const read = defRow ('read') ({a: [NonEmptyText]}) ([$.Thunk (f (a)), $.Null])
++        (callback => { callback (); return null; });
++      assert.throws (() => read (() => row (['one', ''], ['', 'two'])), TypeError);
++    });
++
++  });
++
++  suite ('Checked callbacks', () => {
++
++    test ('checks the enclosing result against an accepted callback argument', () => {
++      const run = def ('run') ({}) ([$.Fn (a) ($.Number), a])
++        (callback => { callback (1); return 'conflict'; });
++      assert.throws (() => run (_ => 7), TypeError);
++    });
++
++    test ('rejects switching between concrete environment entries of the same constructor', () => {
++      const env = [
++        $.JsMap ($.Number) ($.String),
++        $.JsMap ($.Number) ($.Boolean),
++      ];
++      const run = checked (env) ('run') ({}) ([$.Thunk (fString), f ($.Boolean)])
++        (callback => { callback (); return new Map ([[2, true]]); });
++      assert.throws (() => run (() => entry (1)), TypeError);
++    });
++
++    test ('checks an escaped callback against evidence from the enclosing return', () => {
++      let saved;
++      const register = def ('register') ({}) ([$.Fn (a) ($.Number), a])
++        (callback => { saved = callback; return 42; });
++      assert.strictEqual (register (_ => 7), 42);
++      assert.throws (() => saved ('conflict'), TypeError);
++    });
++
++    test ('shares an accepted result with another callback before the enclosing return', () => {
++      const run = def ('run') ({}) ([$.Thunk (a), $.Fn (a) ($.Number), $.Number])
++        (read => write => { read (); return write (true); });
++      assert.throws (() => run (() => 1) (_ => 7), TypeError);
++    });
++
++    test ('shares an accepted observation between two callbacks after the enclosing return', () => {
++      let first;
++      let second;
++      const fn = $.Fn (fString) ($.Number);
++      const register = defRow ('register') ({}) ([fn, fn, $.Null])
++        (x => y => { first = x; second = y; return null; });
++      register (_ => 1) (_ => 2);
++      assert.strictEqual (first (row (['first'], [1])), 1);
++      assert.throws (() => second (row ([2], ['second'])), TypeError);
++    });
++
++    test ('checks a callback result against evidence accepted in a reentrant callback', () => {
++      let main;
++      let nested;
++      const register = def ('register') ({}) ([$.Thunk (a), $.Thunk (a), $.Null])
++        (x => y => { main = x; nested = y; return null; });
++      register (() => { nested (); return 'conflict'; }) (() => 1);
++      assert.throws (() => main (), TypeError);
++    });
++
++    test ('narrows an escaped callback across successive invocations', () => {
++      let saved;
++      const register = defRow ('register') ({}) ([$.Fn (fString) ($.Number), $.Null])
++        (callback => { saved = callback; return null; });
++      register (_ => 7);
++      assert.strictEqual (saved (row (['open'], ['open'])), 7);
++      assert.strictEqual (saved (row ([1], ['selected'])), 7);
++      assert.throws (() => saved (row (['conflict'], [2])), TypeError);
++    });
++
++    test ('checks a newly observed key against its full type in an escaped callback', () => {
++      const defWithPairKeys = checked (keyedEnv.concat ([$.Array2 (a) (a)]));
++      const input = keyedRow ([], ['input'], [1], ['input']);
++      const output = keyedRow ([], ['output'], [true], ['output']);
++      const conflict = keyedRow ([[1, true]], ['callback'], [2], ['callback']);
++      let saved;
++      let calls = 0;
++      const register = defWithPairKeys ('register') ({}) ([fString, $.Fn (fString) ($.Number), fString])
++        (_ => callback => { saved = callback; return output; });
++
++      // The return rules out the second view before the first view provides a key.
++      assert.deepStrictEqual (register (input) (_ => { calls += 1; return 7; }), output);
++      assert.throws (() => saved (conflict), TypeError);
++      assert.strictEqual (calls, 0);
++    });
++
++    test ('runs a callback once when its nested result selects an interpretation', () => {
++      let calls = 0;
++      const type = $.RecordType ({payload: fString});
++      const run = defRow ('run') ({}) ([fString, $.Thunk (type), $.Number])
++        (_ => callback => callback ().payload.second.length);
++      const callback = () => {
++        calls += 1;
++        return {payload: row ([1], ['one', 'two'])};
++      };
++      assert.strictEqual (run (row (['first'], ['second'])) (callback), 2);
++      assert.strictEqual (calls, 1);
++    });
++
++    test ('rejects a callback result with no valid applied projection after one call', () => {
++      let saved;
++      let calls = 0;
++      const register = defRow ('register') ({}) ([$.Fn ($.Number) (fString), $.Null])
++        (callback => { saved = callback; return null; });
++      register (_ => { calls += 1; return row ([1], [true]); });
++      assert.throws (() => saved (7), TypeError);
++      assert.strictEqual (calls, 1);
++    });
++
++    test ('checks all arguments together before running a multi-argument callback', () => {
++      let saved;
++      let calls = 0;
++      const type = $.Function ([fString, fString, $.Number]);
++      const register = def ('register') ({}) ([type, $.Null])
++        (callback => { saved = callback; return null; });
++      register ((x, y) => { calls += 1; return x.size + y.size; });
++      assert.throws (() => saved (entry (1), entry (true)), TypeError);
++      assert.strictEqual (calls, 0);
++    });
++
++    test ('checks a returned function against a saved input callback from the same call', () => {
++      let saved;
++      const accept = $.Fn (fString) ($.Number);
++      const register = def ('register') ({}) ([accept, accept])
++        (callback => { saved = callback; return xs => xs.size; });
++      const size = register (xs => xs.size);
++      assert.strictEqual (saved (entry (1)), 1);
++      assert.throws (() => size (entry (true)), TypeError);
++    });
++
++  });
++
++  suite ('Independent partial applications', () => {
++
++    test ('allows reuse of one partial application with opposite constructor choices', () => {
++      const choose = defRow ('choose') ({}) ([fString, fString, fString]) (_ => identity);
++      const finish = choose (row (['open'], ['open']));
++      const first = row (['first'], [1]);
++      const second = row ([2], ['second']);
++      assert.deepStrictEqual (finish (first), first);
++      assert.deepStrictEqual (finish (second), second);
++    });
++
++    test ('checks a callback supplied in a partial application separately for each reuse', () => {
++      const type = $.Fn (fString) ($.Number);
++      const bind = def ('bind') ({}) ([type, fString, type]) (callback => _ => callback);
++      const finish = bind (xs => xs.size);
++      const withNumberKeys = finish (entry (1));
++      const withBooleanKeys = finish (entry (true));
++      assert.strictEqual (withBooleanKeys (entry (false)), 1);
++      assert.strictEqual (withNumberKeys (entry (2)), 1);
++      assert.throws (() => withNumberKeys (entry (true)), TypeError);
++    });
++
++    test ('does not add observations from an escaped callback to its reusable prefix', () => {
++      const type = $.Fn (fString) ($.Number);
++      const bind = def ('bind') ({}) ([type, $.Boolean, type]) (callback => _ => callback);
++      const finish = bind (xs => xs.size);
++      const first = finish (true);
++      assert.strictEqual (first (entry (1)), 1);
++      const second = finish (false);
++      assert.strictEqual (second (entry (true)), 1);
++      assert.throws (() => first (entry (false)), TypeError);
++    });
++
++  });
++
++});

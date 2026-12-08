@@ -1,0 +1,904 @@
+diff --git a/README.md b/README.md
+index f01e069..b715961 100644
+--- a/README.md
++++ b/README.md
+@@ -340,9 +340,10 @@ $ tfmigrate --help
+ Usage: tfmigrate [--version] [--help] <command> [<args>]
+ 
+ Available commands are:
+-    apply    Compute a new state and push it to remote state
+-    list     List migrations
+-    plan     Compute a new state
++    apply      Compute a new state and push it to remote state
++    list       List migrations
++    plan       Compute a new state
++    recover    Resolve an unresolved migration attempt in local history
+ ```
+ 
+ ```
+@@ -397,6 +398,19 @@ Options:
+                      Valid values are as follows:
+                        - all (default)
+                        - unapplied
++                       - unresolved (local history, prints ID FILE)
++```
++
++```
++$ tfmigrate recover --help
++Usage: tfmigrate recover ID <applied|retry>
++
++Resolve an attempt in local history after apply exits. Get its ID from
++tfmigrate list --status=unresolved. Use applied to record it as applied or
++retry to leave it pending for a later apply.
++
++Options
++  --config           A path to tfmigrate config file
+ ```
+ 
+ ## Configurations
+@@ -488,6 +502,20 @@ If your cloud provider has not been supported yet, as a workaround, you can use
+ 
+ #### storage block (local)
+ 
++Local history records each migration attempt before it runs and saves each
++success before continuing. Applies and recoveries on the same local history
++run under an exclusive lock. Keep the history file on storage that survives
++the runner and is available to the next runner.
++
++If an apply is interrupted or a migration returns an error, use
++`tfmigrate list --status=unresolved` to find the attempt ID and migration file.
++New applies are blocked until the attempt is resolved.
++
++Once the apply process exits, inspect the affected Terraform state. Run
++`tfmigrate recover ID applied` if the migration completed, or
++`tfmigrate recover ID retry` to let a subsequent apply run it again.
++Recovery updates local history.
++
+ The `local` storage has the following attributes:
+ 
+ - `path` (required): A path to a migration history file.
+diff --git a/command/history_runner.go b/command/history_runner.go
+index de5841b..85fc231 100644
+--- a/command/history_runner.go
++++ b/command/history_runner.go
+@@ -90,11 +90,20 @@ func (r *HistoryRunner) planDir(ctx context.Context) error {
+ 	return nil
+ }
+ 
+-// Apply applies migrations and save them to history.
++// Apply applies migrations and saves them to history.
+ // If a filename is set, run a single migration.
+ // If not set, run all unapplied migrations.
+-func (r *HistoryRunner) Apply(ctx context.Context) (err error) {
+-	// save history on exit
++func (r *HistoryRunner) Apply(ctx context.Context) error {
++	return r.hc.WithApply(ctx, func() error {
++		if r.hc.IsLocal() {
++			return r.apply(ctx)
++		}
++		return r.applyAndSave(ctx)
++	})
++}
++
++// applyAndSave saves history on exit for storage without per-attempt recovery.
++func (r *HistoryRunner) applyAndSave(ctx context.Context) (err error) {
+ 	beforeLen := r.hc.HistoryLength()
+ 	defer func() {
+ 		// if the number of records in history doesn't change,
+@@ -122,15 +131,17 @@ func (r *HistoryRunner) Apply(ctx context.Context) (err error) {
+ 		err = fmt.Errorf("failed to save history: %v, failed to apply: %v", serr, err)
+ 	}()
+ 
+-	if len(r.filename) != 0 {
++	return r.apply(ctx)
++}
++
++func (r *HistoryRunner) apply(ctx context.Context) error {
++	if r.filename != "" {
+ 		// file mode
+-		err = r.applyFile(ctx, r.filename)
+-		return err
++		return r.applyFile(ctx, r.filename)
+ 	}
+ 
+ 	// directory mode
+-	err = r.applyDir(ctx)
+-	return err
++	return r.applyDir(ctx)
+ }
+ 
+ // applyFile applies a single migration.
+@@ -144,13 +155,17 @@ func (r *HistoryRunner) applyFile(ctx context.Context, filename string) error {
+ 		return err
+ 	}
+ 
++	mc := fr.MigrationConfig()
++	if r.hc.IsLocal() {
++		return r.hc.RunAttempt(ctx, filename, mc.Type, mc.Name, func() error { return fr.Apply(ctx) })
++	}
++
+ 	err = fr.Apply(ctx)
+ 	if err != nil {
+ 		log.Printf("[ERROR] [runner] failed to apply: %s\n", filename)
+ 		return err
+ 	}
+ 
+-	mc := fr.MigrationConfig()
+ 	log.Printf("[INFO] [runner] add a record to history: %s\n", filename)
+ 	r.hc.AddRecord(filename, mc.Type, mc.Name, nil)
+ 
+diff --git a/command/list.go b/command/list.go
+index 708d391..32c6d58 100644
+--- a/command/list.go
++++ b/command/list.go
+@@ -53,12 +53,22 @@ func (c *ListCommand) Run(args []string) int {
+ 		c.UI.Error(err.Error())
+ 		return 1
+ 	}
+-	c.UI.Output(out)
++	if c.status != "unresolved" || out != "" {
++		c.UI.Output(out)
++	}
+ 	return 0
+ }
+ 
+ // listMigrations lists migrations.
+ func listMigrations(ctx context.Context, config *config.TfmigrateConfig, status string) (string, error) {
++	if status == "unresolved" {
++		a, err := history.ReadUnresolved(ctx, config.History)
++		if err != nil || a == nil {
++			return "", err
++		}
++		return fmt.Sprintf("%s %s", a.ID, a.File), nil
++	}
++
+ 	hc, err := history.NewController(ctx, config.MigrationDir, config.History)
+ 	if err != nil {
+ 		return "", err
+@@ -93,6 +103,7 @@ Options:
+                      Valid values are as follows:
+                        - all (default)
+                        - unapplied
++                       - unresolved (local history, prints ID FILE)
+ `
+ 	return strings.TrimSpace(helpText)
+ }
+diff --git a/command/recover.go b/command/recover.go
+new file mode 100644
+index 0000000..8675f18
+--- /dev/null
++++ b/command/recover.go
+@@ -0,0 +1,65 @@
++package command
++
++import (
++	"context"
++	"fmt"
++	"strings"
++
++	"github.com/minamijoyo/tfmigrate/history"
++	flag "github.com/spf13/pflag"
++)
++
++// RecoverCommand resolves an unresolved migration attempt in local history.
++type RecoverCommand struct {
++	Meta
++}
++
++// Run runs the procedure of this command.
++func (c *RecoverCommand) Run(args []string) int {
++	cmdFlags := flag.NewFlagSet("recover", flag.ContinueOnError)
++	cmdFlags.StringVar(&c.configFile, "config", defaultConfigFile, "A path to tfmigrate config file")
++	if err := cmdFlags.Parse(args); err != nil {
++		c.UI.Error(fmt.Sprintf("failed to parse arguments: %s", err))
++		return 1
++	}
++	if cmdFlags.NArg() != 2 {
++		c.UI.Error(fmt.Sprintf("The command expects 2 arguments, but got %d", cmdFlags.NArg()))
++		c.UI.Error(c.Help())
++		return 1
++	}
++
++	config, err := newConfig(c.configFile)
++	if err != nil {
++		c.UI.Error(fmt.Sprintf("failed to load config file: %s", err))
++		return 1
++	}
++	if config.History == nil {
++		c.UI.Error("no history setting")
++		return 1
++	}
++	if err := history.Recover(context.Background(), config.History, cmdFlags.Arg(0), cmdFlags.Arg(1)); err != nil {
++		c.UI.Error(err.Error())
++		return 1
++	}
++
++	return 0
++}
++
++// Help returns long-form help text.
++func (c *RecoverCommand) Help() string {
++	return strings.TrimSpace(`
++Usage: tfmigrate recover ID <applied|retry>
++
++Resolve an attempt in local history after apply exits. Get its ID from
++tfmigrate list --status=unresolved. Use applied to record it as applied or
++retry to leave it pending for a later apply.
++
++Options
++  --config           A path to tfmigrate config file
++`)
++}
++
++// Synopsis returns one-line help text.
++func (c *RecoverCommand) Synopsis() string {
++	return "Resolve an unresolved migration attempt in local history"
++}
+diff --git a/go.mod b/go.mod
+index 54a915e..8ced75a 100644
+--- a/go.mod
++++ b/go.mod
+@@ -20,6 +20,7 @@ require (
+ 	github.com/mitchellh/cli v1.1.1
+ 	github.com/spf13/pflag v1.0.2
+ 	github.com/zclconf/go-cty v1.2.0
++	golang.org/x/sys v0.30.0
+ )
+ 
+ require (
+@@ -81,7 +82,6 @@ require (
+ 	golang.org/x/net v0.24.0 // indirect
+ 	golang.org/x/oauth2 v0.17.0 // indirect
+ 	golang.org/x/sync v0.11.0 // indirect
+-	golang.org/x/sys v0.30.0 // indirect
+ 	golang.org/x/text v0.22.0 // indirect
+ 	golang.org/x/time v0.5.0 // indirect
+ 	google.golang.org/api v0.162.0 // indirect
+diff --git a/history/attempt.go b/history/attempt.go
+new file mode 100644
+index 0000000..a5a118f
+--- /dev/null
++++ b/history/attempt.go
+@@ -0,0 +1,129 @@
++package history
++
++import (
++	"context"
++	"crypto/rand"
++	"errors"
++	"fmt"
++	"log"
++	"maps"
++	"time"
++
++	"github.com/minamijoyo/tfmigrate/storage/local"
++)
++
++// Attempt identifies a migration whose outcome has not been recorded.
++type Attempt struct {
++	ID   string `json:"id"`
++	File string `json:"file"`
++	Type string `json:"type"`
++	Name string `json:"name"`
++}
++
++// ReadUnresolved returns the current unresolved attempt, if any.
++func ReadUnresolved(ctx context.Context, config *Config) (*Attempt, error) {
++	h, err := loadHistory(ctx, config.Storage)
++	if err != nil {
++		return nil, err
++	}
++	return h.unresolved, nil
++}
++
++// WithApply checks for unresolved attempts before the runner selects any
++// migrations. For local history, it holds the lock for the entire apply.
++func (c *Controller) WithApply(ctx context.Context, apply func() error) error {
++	run := func() error {
++		if a := c.history.unresolved; a != nil {
++			return fmt.Errorf("migration %q has an unresolved attempt %s", a.File, a.ID)
++		}
++		return apply()
++	}
++	if !c.IsLocal() {
++		return run()
++	}
++	return withLocalLock(c.localStorage, func() error {
++		// Re-read after taking the lock so apply sees any prior recovery or apply.
++		if err := c.reloadHistory(ctx, c.localStorage); err != nil {
++			return err
++		}
++		return run()
++	})
++}
++
++// RunAttempt records the attempt before invoking apply and commits the
++// applied record on success. It must run within WithApply for local history.
++func (c *Controller) RunAttempt(ctx context.Context, filename, migrationType, name string, apply func() error) error {
++	a := &Attempt{ID: rand.Text(), File: c.migrationKey(filename), Type: migrationType, Name: name}
++	next := c.history
++	next.unresolved = a
++	if err := saveHistory(ctx, c.localStorage, next); err != nil {
++		return fmt.Errorf("record attempt for migration %q: %w", filename, err)
++	}
++	c.history = next
++
++	if err := apply(); err != nil {
++		return fmt.Errorf("apply migration %q with unresolved attempt %s: %w", filename, a.ID, err)
++	}
++	if err := resolveAttempt(ctx, c.localStorage, &c.history, a.ID, true); err != nil {
++		return fmt.Errorf("record migration %q after successful apply: %w", filename, err)
++	}
++	log.Printf("[INFO] [history] recorded migration %q as applied\n", a.File)
++	return nil
++}
++
++// Recover resolves the given attempt in local history.
++func Recover(ctx context.Context, config *Config, id, action string) error {
++	if action != "applied" && action != "retry" {
++		return fmt.Errorf("invalid recovery action %q, expected applied or retry", action)
++	}
++	cfg, ok := config.Storage.(*local.Config)
++	if !ok {
++		return errors.New("recover requires local history storage")
++	}
++	s, err := local.NewStorage(cfg)
++	if err != nil {
++		return err
++	}
++	return withLocalLock(s, func() error {
++		h, err := readHistory(ctx, s)
++		if err != nil {
++			return err
++		}
++		return resolveAttempt(ctx, s, h, id, action == "applied")
++	})
++}
++
++func withLocalLock(s *local.Storage, run func() error) (err error) {
++	lock, err := s.Lock()
++	if err != nil {
++		return err
++	}
++	defer func() {
++		if closeErr := lock.Close(); closeErr != nil {
++			err = errors.Join(err, closeErr)
++		}
++	}()
++	return run()
++}
++
++func resolveAttempt(ctx context.Context, s *local.Storage, h *History, id string, applied bool) error {
++	a := h.unresolved
++	if a == nil {
++		return errors.New("no unresolved migration attempt")
++	}
++	if a.ID != id {
++		return fmt.Errorf("attempt ID %q does not match the current unresolved attempt %s", id, a.ID)
++	}
++
++	next := *h
++	next.unresolved = nil
++	if applied {
++		next.records = maps.Clone(h.records)
++		next.Add(a.File, Record{Type: a.Type, Name: a.Name, AppliedAt: time.Now()})
++	}
++	if err := saveHistory(ctx, s, next); err != nil {
++		return fmt.Errorf("save resolution for attempt %s: %w", id, err)
++	}
++	*h = next
++	return nil
++}
+diff --git a/history/controller.go b/history/controller.go
+index 341cef4..08fa480 100644
+--- a/history/controller.go
++++ b/history/controller.go
+@@ -5,11 +5,13 @@ import (
+ 	"log"
+ 	"os"
+ 	"path/filepath"
++	"slices"
+ 	"sort"
+ 	"strings"
+ 	"time"
+ 
+ 	"github.com/minamijoyo/tfmigrate/storage"
++	"github.com/minamijoyo/tfmigrate/storage/local"
+ )
+ 
+ // Controller manages a migration history.
+@@ -22,10 +24,16 @@ type Controller struct {
+ 	// errors occur in old format files which have been already applied.
+ 	// The list is sorted alphabetically.
+ 	migrations []string
+-	// history is a list of applied migration logs which is persisted to a storage.
++	// history tracks applied migrations and the current unresolved attempt.
+ 	history History
+ 	// config customizes behavior of history management.
+ 	config Config
++	// localStorage is shared by the lock and the writes it protects.
++	localStorage *local.Storage
++	// localMigrationDir identifies the configured directory for local history.
++	localMigrationDir os.FileInfo
++	// appliedAliases indexes older records stored under a noncanonical path.
++	appliedAliases map[string]struct{}
+ }
+ 
+ // NewController returns a new Controller instance.
+@@ -36,8 +44,7 @@ func NewController(ctx context.Context, migrationDir string, config *Config) (*C
+ 		return nil, err
+ 	}
+ 
+-	log.Print("[DEBUG] [history] load history\n")
+-	h, err := loadHistory(ctx, config.Storage)
++	s, err := config.Storage.NewStorage()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -45,13 +52,54 @@ func NewController(ctx context.Context, migrationDir string, config *Config) (*C
+ 	c := &Controller{
+ 		migrationDir: migrationDir,
+ 		migrations:   migrations,
+-		history:      *h,
+ 		config:       *config,
+ 	}
++	if ls, ok := s.(*local.Storage); ok {
++		c.localStorage = ls
++		c.localMigrationDir, err = os.Stat(migrationDir)
++		if err != nil {
++			return nil, err
++		}
++		// A history file can live in the migration directory.
++		filename := c.migrationFilename(ls.Path())
++		var alias string
++		if cfg, ok := config.Storage.(*local.Config); ok && cfg.Path != ls.Path() {
++			alias = c.migrationFilename(cfg.Path)
++		}
++		c.migrations = slices.DeleteFunc(c.migrations, func(name string) bool {
++			return name == filename || name == alias
++		})
++	}
++	if err := c.reloadHistory(ctx, s); err != nil {
++		return nil, err
++	}
+ 
+ 	return c, nil
+ }
+ 
++// IsLocal reports whether the history uses local storage.
++func (c *Controller) IsLocal() bool {
++	return c.localStorage != nil
++}
++
++func (c *Controller) reloadHistory(ctx context.Context, s storage.Storage) error {
++	log.Print("[DEBUG] [history] load history\n")
++	h, err := readHistory(ctx, s)
++	if err != nil {
++		return err
++	}
++	c.history = *h
++	if c.localMigrationDir != nil {
++		c.appliedAliases = make(map[string]struct{})
++		for filename := range h.records {
++			if key := c.migrationKey(filename); key != filename {
++				c.appliedAliases[key] = struct{}{}
++			}
++		}
++	}
++	return nil
++}
++
+ // loadMigrationDir loads a migration directory and lists migration files from local.
+ // The returned slice is sorted alphabetically.
+ func loadMigrationFileNames(dir string) ([]string, error) {
+@@ -88,7 +136,10 @@ func loadHistory(ctx context.Context, c storage.Config) (*History, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	return readHistory(ctx, s)
++}
+ 
++func readHistory(ctx context.Context, s storage.Storage) (*History, error) {
+ 	log.Printf("[DEBUG] [history] read storage %#v\n", s)
+ 	b, err := s.Read(ctx)
+ 	if err != nil {
+@@ -111,15 +162,17 @@ func loadHistory(ctx context.Context, c storage.Config) (*History, error) {
+ 	return h, nil
+ }
+ 
+-// Save persists a current state of historyFile to storage.
++// Save persists the current history to its configured storage.
+ func (c *Controller) Save(ctx context.Context) error {
+ 	s, err := c.config.Storage.NewStorage()
+ 	if err != nil {
+ 		return err
+ 	}
++	return saveHistory(ctx, s, c.history)
++}
+ 
+-	f := newFileV1(c.history)
+-	b, err := f.Serialize()
++func saveHistory(ctx context.Context, s storage.Storage, h History) error {
++	b, err := serializeHistory(h)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -139,7 +192,7 @@ func (c *Controller) Migrations() []string {
+ func (c *Controller) UnappliedMigrations() []string {
+ 	unapplied := []string{}
+ 	for _, m := range c.migrations {
+-		if !c.history.Contains(m) {
++		if !c.AlreadyApplied(m) {
+ 			unapplied = append(unapplied, m)
+ 		}
+ 	}
+@@ -154,7 +207,36 @@ func (c *Controller) HistoryLength() int {
+ 
+ // AlreadyApplied returns true if a given migration file has already been applied.
+ func (c *Controller) AlreadyApplied(filename string) bool {
+-	return c.history.Contains(filename)
++	key := c.migrationKey(filename)
++	_, appliedUnderAlias := c.appliedAliases[key]
++	return c.history.Contains(key) || appliedUnderAlias
++}
++
++// Use the batch filename for files directly in the configured migration
++// directory. Preserve other paths, including external files of the same name.
++func (c *Controller) migrationKey(filename string) string {
++	if c.localMigrationDir == nil || filename == filepath.Base(filename) {
++		return filename
++	}
++	path := filename
++	if !filepath.IsAbs(path) {
++		path = filepath.Join(c.migrationDir, path)
++	}
++	if key := c.migrationFilename(path); key != "" {
++		return key
++	}
++	return filename
++}
++
++func (c *Controller) migrationFilename(path string) string {
++	dir, base := filepath.Split(path)
++	if dir == "" {
++		dir = "."
++	}
++	if info, err := os.Stat(dir); err == nil && os.SameFile(info, c.localMigrationDir) {
++		return base
++	}
++	return ""
+ }
+ 
+ // AddRecord adds a record to history.
+@@ -172,5 +254,5 @@ func (c *Controller) AddRecord(filename string, migrationType string, name strin
+ 		AppliedAt: *timestamp,
+ 	}
+ 
+-	c.history.Add(filename, r)
++	c.history.Add(c.migrationKey(filename), r)
+ }
+diff --git a/history/file.go b/history/file.go
+index e785d5b..036c6ed 100644
+--- a/history/file.go
++++ b/history/file.go
+@@ -2,6 +2,7 @@ package history
+ 
+ import (
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ )
+ 
+@@ -22,11 +23,43 @@ func ParseHistoryFile(b []byte) (*History, error) {
+ 	case 1:
+ 		return parseHistoryFileV1(b)
+ 
++	case 2:
++		var f fileV2
++		if err := json.Unmarshal(b, &f); err != nil {
++			return nil, err
++		}
++		h := f.toHistory()
++		if f.Unresolved == nil || f.Unresolved.ID == "" || f.Unresolved.File == "" || h.Contains(f.Unresolved.File) {
++			return nil, errors.New("invalid unresolved migration attempt in history")
++		}
++		h.unresolved = f.Unresolved
++		return &h, nil
++
+ 	default:
+ 		return nil, fmt.Errorf("unknown history file version: %d", version)
+ 	}
+ }
+ 
++// Version 2 marks a history with an unresolved attempt so that older versions
++// of tfmigrate reject it instead of treating the migration as safe to rerun.
++type fileV2 struct {
++	FileV1
++	Unresolved *Attempt `json:"unresolved"`
++}
++
++func serializeHistory(h History) ([]byte, error) {
++	f := newFileV1(h)
++	if h.unresolved == nil {
++		return f.Serialize()
++	}
++
++	f.Version = 2
++	return json.MarshalIndent(fileV2{
++		FileV1:     *f,
++		Unresolved: h.unresolved,
++	}, "", "    ")
++}
++
+ // detectHistoryFileVersion detects a file format version.
+ func detectHistoryFileVersion(b []byte) (int, error) {
+ 	// peek a file header
+diff --git a/history/history.go b/history/history.go
+index 7b4d382..b1299b1 100644
+--- a/history/history.go
++++ b/history/history.go
+@@ -2,14 +2,13 @@ package history
+ 
+ import "time"
+ 
+-// History records applied migration logs.
++// History tracks applied migrations and the current unresolved attempt.
+ type History struct {
+-	// records is a set of applied migration log.
+-	// Only success migrations are recorded.
+-	// A key is migration file name.
+-	// We record only the file name not to invalidate history when the migration
+-	// directory is moved.
++	// records contains applied migrations. Files in the migration directory
++	// are keyed by name so their records remain valid if the directory moves.
+ 	records map[string]Record
++	// unresolved holds the attempt awaiting a successful apply or recovery.
++	unresolved *Attempt
+ }
+ 
+ // Record represents an applied migration log.
+diff --git a/main.go b/main.go
+index 50403b4..c9e2364 100644
+--- a/main.go
++++ b/main.go
+@@ -88,6 +88,11 @@ func initCommands(ui cli.Ui) map[string]cli.CommandFactory {
+ 				Meta: meta,
+ 			}, nil
+ 		},
++		"recover": func() (cli.Command, error) {
++			return &command.RecoverCommand{
++				Meta: meta,
++			}, nil
++		},
+ 	}
+ 
+ 	return commands
+diff --git a/storage/local/file_unix.go b/storage/local/file_unix.go
+new file mode 100644
+index 0000000..28201ff
+--- /dev/null
++++ b/storage/local/file_unix.go
+@@ -0,0 +1,36 @@
++//go:build darwin || dragonfly || freebsd || linux || netbsd || openbsd || solaris
++
++package local
++
++import (
++	"errors"
++	"os"
++	"path/filepath"
++
++	"golang.org/x/sys/unix"
++)
++
++func lockFile(f *os.File) error {
++	err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
++	if errors.Is(err, unix.EWOULDBLOCK) {
++		return errLocked
++	}
++	return err
++}
++
++func replaceFile(src, dst string) error {
++	dir, _ := filepath.Split(dst)
++	if dir == "" {
++		dir = "."
++	}
++	parent, err := os.Open(dir)
++	if err != nil {
++		return err
++	}
++	defer parent.Close()
++
++	if err := os.Rename(src, dst); err != nil {
++		return err
++	}
++	return parent.Sync()
++}
+diff --git a/storage/local/file_windows.go b/storage/local/file_windows.go
+new file mode 100644
+index 0000000..e931362
+--- /dev/null
++++ b/storage/local/file_windows.go
+@@ -0,0 +1,32 @@
++package local
++
++import (
++	"errors"
++	"os"
++
++	"golang.org/x/sys/windows"
++)
++
++func lockFile(f *os.File) error {
++	var overlapped windows.Overlapped
++	err := windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped)
++	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
++		return errLocked
++	}
++	return err
++}
++
++func replaceFile(src, dst string) error {
++	from, err := windows.UTF16PtrFromString(src)
++	if err != nil {
++		return err
++	}
++	to, err := windows.UTF16PtrFromString(dst)
++	if err != nil {
++		return err
++	}
++	if err := windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH); err != nil {
++		return &os.LinkError{Op: "rename", Old: src, New: dst, Err: err}
++	}
++	return nil
++}
+diff --git a/storage/local/storage.go b/storage/local/storage.go
+index b798f6e..bd95d45 100644
+--- a/storage/local/storage.go
++++ b/storage/local/storage.go
+@@ -2,7 +2,11 @@ package local
+ 
+ import (
+ 	"context"
++	"crypto/rand"
++	"errors"
++	"fmt"
+ 	"os"
++	"path/filepath"
+ 
+ 	"github.com/minamijoyo/tfmigrate/storage"
+ )
+@@ -12,36 +16,119 @@ import (
+ // as a workaround if Storage doesn't support your cloud provider.
+ // That is, you can manually synchronize local output files to the remote.
+ type Storage struct {
+-	// config is a storage config for local.
+-	config *Config
++	path string
+ }
+ 
+ var _ storage.Storage = (*Storage)(nil)
+ 
++var errLocked = errors.New("history is locked by another operation")
++
+ // NewStorage returns a new instance of Storage.
+ func NewStorage(config *Config) (*Storage, error) {
+-	s := &Storage{
+-		config: config,
++	if config.Path == "" {
++		return nil, errors.New("local history path is empty")
++	}
++	path, err := historyPath(config.Path)
++	if err != nil {
++		return nil, err
++	}
++	return &Storage{path: path}, nil
++}
++
++// Path returns the resolved path of the history file.
++func (s *Storage) Path() string {
++	return s.path
++}
++
++// historyPath follows a symlink to the history file, even if its target has
++// yet to be created. Both the lock and the atomic write must use the target.
++func historyPath(path string) (string, error) {
++	for range 255 {
++		info, err := os.Lstat(path)
++		if errors.Is(err, os.ErrNotExist) {
++			return path, nil
++		}
++		if err != nil {
++			return "", err
++		}
++		if info.Mode()&os.ModeSymlink == 0 {
++			return path, nil
++		}
++		target, err := os.Readlink(path)
++		if err != nil {
++			return "", err
++		}
++		if !filepath.IsAbs(target) {
++			dir, _ := filepath.Split(path)
++			target = dir + target
++		}
++		path = target
+ 	}
+-	return s, nil
++	return "", fmt.Errorf("too many symlinks resolving local history path %q", path)
++}
++
++// Lock tries to acquire an exclusive lock on the history. The caller releases
++// the lock by closing the returned file. The lock file must stay in place so
++// that all callers lock the same inode, even when Write replaces the history.
++func (s *Storage) Lock() (*os.File, error) {
++	// The lock file contains no data. Honor the umask for shared histories.
++	f, err := os.OpenFile(s.path+".lock", os.O_CREATE|os.O_RDWR, 0666) // #nosec G302
++	if err != nil {
++		return nil, err
++	}
++	if err := lockFile(f); err != nil {
++		f.Close()
++		return nil, fmt.Errorf("lock local history %q: %w", s.path, err)
++	}
++	return f, nil
+ }
+ 
+ // Write writes migration history data to storage.
+ func (s *Storage) Write(_ context.Context, b []byte) error {
+-	// nolint gosec
+-	// G306: Expect WriteFile permissions to be 0600 or less
+-	// We ignore it because a history file doesn't contains sensitive data.
+-	// Note that changing a permission to 0600 is breaking change.
+-	return os.WriteFile(s.config.Path, b, 0644)
++	mode := os.FileMode(0644)
++	info, err := os.Stat(s.path)
++	if err == nil {
++		if !info.Mode().IsRegular() {
++			return fmt.Errorf("local history path %q is not a regular file", s.path)
++		}
++		mode = info.Mode().Perm()
++	} else if !errors.Is(err, os.ErrNotExist) {
++		return err
++	}
++
++	dir, _ := filepath.Split(s.path)
++	tmp, err := os.OpenFile(dir+".tfmigrate-history-"+rand.Text(), os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
++	if err != nil {
++		return err
++	}
++	defer os.Remove(tmp.Name())
++	defer tmp.Close()
++
++	if _, err := tmp.Write(b); err != nil {
++		return err
++	}
++	// Preserve the existing file's permissions regardless of the umask.
++	if info != nil {
++		if err := tmp.Chmod(mode); err != nil {
++			return err
++		}
++	}
++	if err := tmp.Sync(); err != nil {
++		return err
++	}
++	if err := tmp.Close(); err != nil {
++		return err
++	}
++	return replaceFile(tmp.Name(), s.path)
+ }
+ 
+ // Read reads migration history data from storage.
+ // If the key does not exist, it is assumed to be uninitialized and returns
+ // an empty array instead of an error.
+ func (s *Storage) Read(_ context.Context) ([]byte, error) {
+-	if _, err := os.Stat(s.config.Path); os.IsNotExist(err) {
+-		// If the key does not exist
++	b, err := os.ReadFile(s.path)
++	if errors.Is(err, os.ErrNotExist) {
+ 		return []byte{}, nil
+ 	}
+-	return os.ReadFile(s.config.Path)
++	return b, err
+ }

@@ -1,0 +1,749 @@
+diff --git a/tests/mixed_origin.rs b/tests/mixed_origin.rs
+new file mode 100644
+index 0000000..dc7c7b6
+--- /dev/null
++++ b/tests/mixed_origin.rs
+@@ -0,0 +1,183 @@
++#![cfg(all(feature = "proc-macro", feature = "span-locations"))]
++
++use std::fs;
++use std::io::ErrorKind;
++use std::path::Path;
++use std::process::{self, Command};
++
++enum Input {
++    Tokens,
++    ForwardedExpression,
++    ShadowedLocal(&'static str),
++}
++
++fn run(case: &str, probe: &str, input: Input) {
++    let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mixed-origin");
++    let consumer = scratch.join(format!("{case}-{}", process::id()));
++    fs::create_dir_all(&consumer).unwrap();
++
++    // Each test writes its own consumer. Cargo can reuse the proc-macro build.
++    let macro_crate = scratch.join("probe");
++    fs::create_dir_all(&macro_crate).unwrap();
++    let macro_manifest = macro_crate.join("Cargo.toml");
++    if !macro_manifest.exists() {
++        let repository = Path::new(env!("CARGO_MANIFEST_DIR"));
++        let source = repository.join("tests/mixed_origin/probe.rs");
++        let manifest = format!(
++            r#"[workspace]
++[package]
++name = "mixed-origin-probe"
++version = "0.0.0"
++edition = "2021"
++[lib]
++path = {source:?}
++proc-macro = true
++[dependencies]
++proc-macro2 = {{ path = {repository:?}, features = ["span-locations"] }}
++"#,
++        );
++        // Publish the manifest after writing it in full, even under nextest.
++        let staged = consumer.join("probe.toml");
++        fs::write(&staged, manifest).unwrap();
++        match fs::hard_link(staged, macro_manifest) {
++            Ok(()) => {}
++            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
++            Err(err) => panic!("could not install proc-macro fixture manifest: {err}"),
++        }
++    }
++
++    let binary = format!("{case}-{}", process::id());
++    fs::write(
++        consumer.join("Cargo.toml"),
++        format!(
++            r#"[workspace]
++[package]
++name = "{binary}"
++version = "0.0.0"
++edition = "2021"
++[[bin]]
++name = "{binary}"
++path = "main.rs"
++[dependencies]
++mixed-origin-probe = {{ path = "../probe" }}
++"#,
++        ),
++    )
++    .unwrap();
++
++    let source = match input {
++        Input::Tokens => format!(
++            r#"fn main() {{
++    mixed_origin_probe::verify!({probe}
++        incoming , 37u32 [module::child]
++        compiler_location
++    );
++}}
++"#,
++        ),
++        Input::ForwardedExpression => format!(
++            r#"macro_rules! forward {{
++    ($expression:expr) => {{ mixed_origin_probe::verify!({probe} $expression) }};
++}}
++fn main() {{
++    forward!(2 + 3);
++}}
++"#,
++        ),
++        Input::ShadowedLocal(expected) => format!(
++            r#"macro_rules! read {{
++    ($forwarded:ident) => {{{{
++        let binding = 41;
++        mixed_origin_probe::verify!({probe} $forwarded compiler_location)
++    }}}};
++}}
++fn main() {{
++    let binding = 17;
++    let (forwarded, call_site, actual) = read!(binding);
++    assert_eq!((forwarded, call_site), (17, 41), "native hygiene controls");
++    assert_eq!(actual, {expected}, "resolution of the emitted identifier");
++}}
++"#,
++        ),
++    };
++    fs::write(consumer.join("main.rs"), source).unwrap();
++
++    let output = Command::new(env!("CARGO"))
++        .args(["run", "--quiet", "--offline", "--target-dir"])
++        .arg(scratch.join("build"))
++        .current_dir(&consumer)
++        .output()
++        .expect("run the Rust consumer of the test macro");
++    fs::remove_dir_all(consumer).unwrap();
++    assert!(
++        output.status.success(),
++        "{case} failed in the procedural macro consumer:\n{}",
++        String::from_utf8_lossy(&output.stderr),
++    );
++}
++
++macro_rules! cases {
++    ($($name:ident => $input:expr, $probe:tt;)+) => {
++        $(
++            #[rustversion::attr(before(1.88), ignore = "requires native compiler span locations")]
++            #[test]
++            fn $name() {
++                run(stringify!($name), stringify!($probe), $input);
++            }
++        )+
++    };
++}
++
++cases! {
++    collect_streams_compiler_first => Input::Tokens, (compose collect_streams compiler_first);
++    collect_streams_fallback_first => Input::Tokens, (compose collect_streams fallback_first);
++    collect_trees_compiler_first => Input::Tokens, (compose collect_trees compiler_first);
++    collect_trees_fallback_first => Input::Tokens, (compose collect_trees fallback_first);
++    append_streams_to_compiler => Input::Tokens, (compose append_streams compiler_first);
++    append_streams_to_fallback => Input::Tokens, (compose append_streams fallback_first);
++    append_trees_to_compiler => Input::Tokens, (compose append_trees compiler_first);
++    append_trees_to_fallback => Input::Tokens, (emit appended_trees);
++    collect_streams_before_unforce => Input::Tokens, (compose while_forced);
++    append_to_a_clone_of_a_mixed_stream => Input::Tokens, (compose cloned);
++    form_a_stream_from_one_fallback_tree => Input::Tokens, (compose single_tree);
++
++    append_raw_identifier => Input::Tokens, (append ident);
++    append_lifetime_punctuation => Input::Tokens, (append punct);
++    append_raw_literal => Input::Tokens, (append literal);
++    append_delimited_group => Input::Tokens, (append group);
++
++    preserve_forwarded_invisible_group => Input::ForwardedExpression, (emit forwarded_group);
++    preserve_nested_constructed_invisible_group => Input::Tokens, (emit constructed_group);
++    preserve_punctuation_spacing_at_origin_boundary => Input::Tokens, (emit spacing);
++    preserve_distinct_punctuation_locations_in_mixed_append => Input::Tokens, (punct_locations);
++    preserve_compiler_group_delimiter_locations => Input::Tokens, (emit delimiter_locations);
++    replace_group_span_without_changing_children => Input::Tokens, (group child_spans);
++    relocated_group_exposes_snippet_delimiter_locations => Input::Tokens, (group delimiter_spans);
++    use_call_site_when_a_hybrid_span_has_only_fallback_location => Input::Tokens, (emit hybrid_location);
++    recover_compiler_location_after_two_relocations => Input::Tokens, (emit recombined_location);
++
++    locate_compiler_identifier_in_snippet => Input::Tokens, (assign ident locate_in_snippet);
++    locate_compiler_punctuation_in_snippet => Input::Tokens, (assign punct locate_in_snippet);
++    locate_compiler_literal_in_snippet => Input::Tokens, (assign literal locate_in_snippet);
++    locate_compiler_group_in_snippet => Input::Tokens, (assign group locate_in_snippet);
++    locate_snippet_identifier_in_compiler_source => Input::Tokens, (assign ident locate_in_compiler);
++    locate_snippet_punctuation_in_compiler_source => Input::Tokens, (assign punct locate_in_compiler);
++    locate_snippet_literal_in_compiler_source => Input::Tokens, (assign literal locate_in_compiler);
++    locate_snippet_group_in_compiler_source => Input::Tokens, (assign group locate_in_compiler);
++    resolve_snippet_identifier_preserving_snippet_location => Input::Tokens, (assign ident resolve_in_compiler);
++    resolve_snippet_punctuation_preserving_snippet_location => Input::Tokens, (assign punct resolve_in_compiler);
++    resolve_snippet_literal_preserving_snippet_location => Input::Tokens, (assign literal resolve_in_compiler);
++    resolve_snippet_group_preserving_snippet_location => Input::Tokens, (assign group resolve_in_compiler);
++    resolve_compiler_identifier_preserving_compiler_location => Input::Tokens, (assign ident resolve_in_snippet);
++    resolve_compiler_punctuation_preserving_compiler_location => Input::Tokens, (assign punct resolve_in_snippet);
++    resolve_compiler_literal_preserving_compiler_location => Input::Tokens, (assign literal resolve_in_snippet);
++    resolve_compiler_group_preserving_compiler_location => Input::Tokens, (assign group resolve_in_snippet);
++
++    splice_identifier_using_forwarded_hygiene => Input::ShadowedLocal("17"), (hygiene splice);
++    relocate_forwarded_identifier_preserving_hygiene => Input::ShadowedLocal("17"), (hygiene relocate);
++    resolve_forwarded_identifier_at_snippet_hygiene => Input::ShadowedLocal("41"), (hygiene resolve_at_snippet);
++    locate_snippet_identifier_without_changing_hygiene => Input::ShadowedLocal("41"), (hygiene locate_at_compiler);
++    emit_both_call_site_and_forwarded_identifiers => Input::ShadowedLocal("(41, 17)"), (hygiene pair);
++    recover_forwarded_hygiene_after_two_relocations => Input::ShadowedLocal("17"), (hygiene recombine);
++    replace_previously_inherited_hygiene_with_call_site => Input::ShadowedLocal("41"), (hygiene replace);
++}
+diff --git a/tests/mixed_origin/probe.rs b/tests/mixed_origin/probe.rs
+new file mode 100644
+index 0000000..96568e1
+--- /dev/null
++++ b/tests/mixed_origin/probe.rs
+@@ -0,0 +1,554 @@
++extern crate proc_macro;
++
++use proc_macro as compiler;
++use proc_macro2::{
++    fallback, Delimiter, Group, Ident, Punct, Spacing, Span, TokenStream, TokenTree,
++};
++use std::iter;
++use std::path::PathBuf;
++
++const SNIPPET: &str = r##"
++    r#type + r#"snippet text"# (widget { 'q' })
++"##;
++
++#[proc_macro]
++pub fn verify(input: compiler::TokenStream) -> compiler::TokenStream {
++    let mut input = input.into_iter();
++    let Some(compiler::TokenTree::Group(probe)) = input.next() else {
++        panic!("expected a parenthesized probe name and arguments");
++    };
++    let probe = probe.stream().to_string();
++    let args: Vec<_> = probe.split_whitespace().collect();
++    let compiler_input = input.collect();
++    match args.as_slice() {
++        ["compose", args @ ..] => compose(args, compiler_input),
++        ["append", kind] => append_one(kind, compiler_input),
++        ["assign", kind, operation] => assign_span(kind, operation, compiler_input),
++        ["emit", case] => check_emission(case, compiler_input),
++        ["group", case] => check_group(case, compiler_input),
++        ["punct_locations"] => check_punctuation_locations(compiler_input),
++        ["hygiene", case] => return expand_hygiene(case, compiler_input),
++        _ => panic!("unknown macro probe {probe}"),
++    }
++    "()".parse().unwrap()
++}
++
++fn snippet(source: &str) -> TokenStream {
++    fallback::force();
++    let parsed = source.parse();
++    fallback::unforce();
++    parsed.expect("parse the fallback snippet")
++}
++
++fn with_compiler_trees(mut stream: TokenStream, input: compiler::TokenStream) -> TokenStream {
++    stream.extend(TokenStream::from(input));
++    stream
++}
++
++fn compose(args: &[&str], input: compiler::TokenStream) {
++    let native = TokenStream::from(input);
++    if args == ["while_forced"] {
++        fallback::force();
++        let parsed: TokenStream = SNIPPET.parse().unwrap();
++        let expected = wrapped_trees(parsed.clone().into_iter().chain(native.clone()));
++        let collected: TokenStream = [parsed, native].into_iter().collect();
++        fallback::unforce();
++        assert_eq!(wrapped_trees(collected), expected);
++        return;
++    }
++
++    let parsed = snippet(SNIPPET);
++    if args == ["cloned"] {
++        let mut original = parsed;
++        original.extend(native.clone());
++        let before = wrapped_trees(original.clone());
++        let extended = wrapped_trees(original.clone().into_iter().chain(native.clone()));
++        let mut copy = original.clone();
++        copy.extend([native]);
++        assert_eq!(
++            (wrapped_trees(original), wrapped_trees(copy)),
++            (before, extended)
++        );
++        return;
++    }
++    if args == ["single_tree"] {
++        let tree = parsed.into_iter().last().unwrap();
++        let expected = wrapped_trees(iter::once(tree.clone()).chain(native.clone()));
++        let mut stream = TokenStream::from(tree);
++        stream.extend(native);
++        assert_eq!(wrapped_trees(stream), expected);
++        return;
++    }
++
++    let [operation, order] = args else {
++        panic!("expected a composition operation and origin order");
++    };
++    let (mut first, second) = match *order {
++        "compiler_first" => (native, parsed),
++        "fallback_first" => (parsed, native),
++        _ => panic!("unknown origin order {order}"),
++    };
++    let expected = wrapped_trees(first.clone().into_iter().chain(second.clone()));
++    let combined = match *operation {
++        "collect_streams" => [first, second].into_iter().collect(),
++        "collect_trees" => first.into_iter().chain(second).collect(),
++        "append_streams" => {
++            first.extend([second]);
++            first
++        }
++        "append_trees" => {
++            first.extend(second);
++            first
++        }
++        _ => panic!("unknown composition operation {operation}"),
++    };
++    assert_eq!(wrapped_trees(combined), expected);
++}
++
++fn append_one(kind: &str, mut input: compiler::TokenStream) {
++    let mut combined = TokenStream::from(input.clone());
++    let suffix = match kind {
++        "ident" => {
++            let source = "r#type";
++            let TokenTree::Ident(ident) = first(snippet(source)) else {
++                panic!("expected a raw identifier");
++            };
++            combined.extend([ident]);
++            source
++        }
++        "punct" => {
++            let TokenTree::Punct(quote) = first(snippet("'snippet_lifetime")) else {
++                panic!("expected lifetime punctuation");
++            };
++            combined.extend([quote]);
++            combined.extend([Ident::new("caller_lifetime", Span::call_site())]);
++            "'caller_lifetime"
++        }
++        "literal" => {
++            let source = r##"br#"literal with \ and spaces"#"##;
++            let TokenTree::Literal(literal) = first(snippet(source)) else {
++                panic!("expected a raw byte string literal");
++            };
++            combined.extend([literal]);
++            source
++        }
++        "group" => {
++            let source = "[item; (2)]";
++            let TokenTree::Group(group) = first(snippet(source)) else {
++                panic!("expected a bracketed group");
++            };
++            combined.extend([group]);
++            source
++        }
++        _ => panic!("unknown token kind {kind}"),
++    };
++    input.extend([suffix.parse::<compiler::TokenStream>().unwrap()]);
++    assert_eq!(compiler_shape(combined.into()), compiler_shape(input));
++}
++
++fn assign_span(kind: &str, operation: &str, input: compiler::TokenStream) {
++    let native_location = input.clone().into_iter().last().unwrap().span();
++    let native_span = Span::from(native_location);
++    let snippet_span = snippet_donor().span();
++    let (mut token, span, uses_snippet_location) = match operation {
++        "locate_in_snippet" => (
++            token_of_kind(input.into(), kind),
++            native_span.located_at(snippet_span),
++            true,
++        ),
++        "locate_in_compiler" => (
++            token_of_kind(snippet(SNIPPET), kind),
++            snippet_span.located_at(native_span),
++            false,
++        ),
++        "resolve_in_compiler" => (
++            token_of_kind(snippet(SNIPPET), kind),
++            snippet_span.resolved_at(native_span),
++            true,
++        ),
++        "resolve_in_snippet" => (
++            token_of_kind(input.into(), kind),
++            native_span.resolved_at(snippet_span),
++            false,
++        ),
++        _ => panic!("unknown span operation {operation}"),
++    };
++    token.set_span(span);
++    if uses_snippet_location {
++        let span = token.span();
++        assert_eq!(wrapped_location(span), wrapped_location(snippet_span));
++        assert_eq!(span.byte_range(), snippet_span.byte_range());
++    } else {
++        let emitted = emit_with_prefix(token);
++        assert_eq!(
++            compiler_location(emitted.span()),
++            compiler_location(native_location)
++        );
++    }
++}
++
++fn snippet_donor() -> Group {
++    let source = "label\n    [left  right]\n";
++    let text = "[left  right]";
++    let Some(TokenTree::Group(donor)) = snippet(source).into_iter().last() else {
++        panic!("expected a group from the snippet");
++    };
++    let start = source.find(text).unwrap();
++    assert_eq!(donor.span().byte_range(), start..start + text.len());
++    assert_eq!(donor.span().source_text().as_deref(), Some(text));
++    donor
++}
++
++fn check_group(case: &str, input: compiler::TokenStream) {
++    let donor = snippet_donor();
++    match case {
++        "child_spans" => {
++            let TokenTree::Group(mut group) = token_of_kind(input.into(), "group") else {
++                unreachable!();
++            };
++            let expected = wrapped_trees(group.stream());
++            group.set_span(group.span().located_at(donor.span()));
++            assert_eq!(wrapped_trees(group.stream()), expected);
++        }
++        "delimiter_spans" => {
++            let native_span = Span::from(input.into_iter().last().unwrap().span());
++            let TokenTree::Group(mut group) = token_of_kind(snippet(SNIPPET), "group") else {
++                unreachable!();
++            };
++            let mut expected = group.clone();
++            expected.set_span(donor.span());
++            group.set_span(donor.span().resolved_at(native_span));
++            let delimiters = group.delim_span();
++            let open = wrapped_location(expected.span_open());
++            let close = wrapped_location(expected.span_close());
++            assert_eq!(wrapped_location(group.span_open()), open);
++            assert_eq!(wrapped_location(group.span_close()), close);
++            assert_eq!(wrapped_location(delimiters.open()), open);
++            assert_eq!(wrapped_location(delimiters.close()), close);
++            assert_eq!(
++                wrapped_location(delimiters.join()),
++                wrapped_location(donor.span())
++            );
++        }
++        _ => panic!("unknown group check {case}"),
++    }
++}
++
++fn check_emission(case: &str, input: compiler::TokenStream) {
++    match case {
++        "appended_trees" => {
++            let mixed = with_compiler_trees(snippet(SNIPPET), input.clone());
++            let mut expected: compiler::TokenStream = SNIPPET.parse().unwrap();
++            expected.extend([input]);
++            assert_eq!(
++                compiler_trees(mixed.into(), compiler_location),
++                compiler_trees(expected, compiler_location),
++            );
++        }
++        "forwarded_group" => {
++            let forwarded = compiler_group(input.clone().into_iter().next().unwrap());
++            assert_eq!(forwarded.delimiter(), compiler::Delimiter::None);
++
++            let mixed = with_compiler_trees(snippet("prefix"), input.clone());
++            let mut expected: compiler::TokenStream = "prefix".parse().unwrap();
++            expected.extend([input]);
++            assert_eq!(compiler_shape(mixed.into()), compiler_shape(expected));
++        }
++        "constructed_group" => {
++            let inner = with_compiler_trees(snippet("prefix"), input.clone());
++            fallback::force();
++            let invisible = grouped(Delimiter::None, inner);
++            let outer = grouped(Delimiter::Brace, invisible);
++            fallback::unforce();
++
++            let mut native_inner: compiler::TokenStream = "prefix".parse().unwrap();
++            native_inner.extend([input]);
++            let native_invisible = native_group(compiler::Delimiter::None, native_inner);
++            let expected = native_group(compiler::Delimiter::Brace, native_invisible);
++            assert_eq!(compiler_shape(outer.into()), compiler_shape(expected));
++        }
++        "spacing" => check_spacing(input),
++        "delimiter_locations" => {
++            let expected = compiler_group(input.clone().into_iter().nth(3).unwrap());
++            let mixed = with_compiler_trees(snippet("prefix"), input);
++            let group = grouped(Delimiter::Brace, mixed);
++            let emitted: compiler::TokenStream = group.into();
++            let outer = compiler_group(emitted.into_iter().next().unwrap());
++            let actual = compiler_group(outer.stream().into_iter().nth(4).unwrap());
++            assert_eq!(
++                [actual.span_open(), actual.span_close()].map(compiler_location),
++                [expected.span_open(), expected.span_close()].map(compiler_location),
++            );
++        }
++        "hybrid_location" => {
++            let native = input.into_iter().last().unwrap().span();
++            let mut token = token_of_kind(snippet(SNIPPET), "literal");
++            token.set_span(Span::from(native).located_at(snippet_donor().span()));
++            let emitted = emit_with_prefix(token);
++            assert_eq!(
++                compiler_location(emitted.span()),
++                compiler_location(compiler::Span::call_site()),
++            );
++        }
++        "recombined_location" => {
++            let donor = input.clone().into_iter().last().unwrap().span();
++            let mut token = token_of_kind(input.into(), "punct");
++            let fallback = snippet_donor().span();
++            let hygiene = token.span().located_at(fallback);
++            let location = fallback.located_at(Span::from(donor));
++            token.set_span(hygiene.located_at(location));
++            let emitted = emit_with_prefix(token);
++            assert_eq!(compiler_location(emitted.span()), compiler_location(donor));
++        }
++        _ => panic!("unknown emission check {case}"),
++    }
++}
++
++fn check_spacing(input: compiler::TokenStream) {
++    let native_ident = input.into_iter().next().unwrap();
++    let wrapped_ident = first(compiler::TokenStream::from(native_ident.clone()).into());
++    let mut actual = snippet("prefix");
++    actual.extend([
++        first(snippet("::")),
++        Punct::new(':', Spacing::Alone).into(),
++        wrapped_ident.clone(),
++        first(snippet("+")),
++        wrapped_ident.clone(),
++        first(snippet("+=")),
++        wrapped_ident,
++    ]);
++
++    // Compare after the same compiler punctuation normalization on both sides.
++    let mut expected: compiler::TokenStream = "prefix".parse().unwrap();
++    expected.extend([
++        compiler::Punct::new(':', compiler::Spacing::Joint).into(),
++        compiler::Punct::new(':', compiler::Spacing::Alone).into(),
++        native_ident.clone(),
++        compiler::Punct::new('+', compiler::Spacing::Alone).into(),
++        native_ident.clone(),
++        compiler::Punct::new('+', compiler::Spacing::Joint).into(),
++        native_ident,
++    ]);
++    assert_eq!(compiler_shape(actual.into()), compiler_shape(expected));
++}
++
++fn check_punctuation_locations(input: compiler::TokenStream) {
++    let mut trees = input.into_iter();
++    let path_head = trees.next().unwrap();
++    let second_donor = trees.last().unwrap();
++    let locations = [path_head.span(), second_donor.span()];
++    let expected = locations.map(compiler_location);
++    assert_ne!(expected[0], expected[1], "distinct span donors");
++
++    let colons = [Spacing::Joint, Spacing::Alone]
++        .into_iter()
++        .zip(locations)
++        .map(|(spacing, location)| {
++            let mut punct = Punct::new(':', spacing);
++            punct.set_span(Span::from(location));
++            TokenTree::Punct(punct)
++        });
++    let mut path = TokenStream::from(compiler::TokenStream::from(path_head));
++    path.extend(colons.chain(snippet("suffix")));
++
++    // Observe the spans before rustc can glue the two colons on emission.
++    let actual: Vec<_> = path
++        .into_iter()
++        .skip(1)
++        .take(2)
++        .map(|token| wrapped_location(token.span()))
++        .collect();
++    assert_eq!(actual, expected);
++}
++
++fn expand_hygiene(case: &str, input: compiler::TokenStream) -> compiler::TokenStream {
++    let mut input = input.into_iter();
++    let forwarded = input.next().unwrap();
++    let compiler_location = Span::from(input.next().unwrap().span());
++    let compiler_span = Span::from(forwarded.span());
++    let compiler_ident = first(compiler::TokenStream::from(forwarded.clone()).into());
++    let parsed = snippet("\n    binding\n");
++    let snippet_ident = first(parsed.clone());
++    let fallback_span = snippet_ident.span();
++
++    let mut output: compiler::TokenStream = [
++        forwarded,
++        comma(),
++        compiler::Ident::new("binding", compiler::Span::call_site()).into(),
++        comma(),
++    ]
++    .into_iter()
++    .collect();
++
++    if case == "pair" {
++        let mut pair = parsed;
++        pair.extend(snippet(","));
++        pair.extend([compiler_ident]);
++        output.extend([native_group(compiler::Delimiter::Parenthesis, pair.into())]);
++    } else {
++        let (mut ident, span) = match case {
++            "splice" => (snippet_ident, fallback_span.resolved_at(compiler_span)),
++            "relocate" => (compiler_ident, compiler_span.located_at(fallback_span)),
++            "resolve_at_snippet" => (compiler_ident, compiler_span.resolved_at(fallback_span)),
++            "locate_at_compiler" => (snippet_ident, fallback_span.located_at(compiler_span)),
++            "recombine" => {
++                let location = fallback_span.located_at(compiler_location);
++                let hygiene = fallback_span.resolved_at(compiler_span);
++                (snippet_ident, location.resolved_at(hygiene))
++            }
++            "replace" => {
++                let inherited = fallback_span.resolved_at(compiler_span);
++                (snippet_ident, inherited.resolved_at(snippet_donor().span()))
++            }
++            _ => panic!("unknown hygiene check {case}"),
++        };
++        ident.set_span(span);
++        let mut mixed = snippet("");
++        mixed.extend([ident]);
++        output.extend([compiler::TokenStream::from(mixed)]);
++    }
++    native_group(compiler::Delimiter::Parenthesis, output)
++}
++
++fn comma() -> compiler::TokenTree {
++    compiler::Punct::new(',', compiler::Spacing::Alone).into()
++}
++
++fn first(stream: TokenStream) -> TokenTree {
++    stream.into_iter().next().unwrap()
++}
++
++fn token_of_kind(stream: TokenStream, kind: &str) -> TokenTree {
++    stream
++        .into_iter()
++        .find(|tree| {
++            matches!(
++                (tree, kind),
++                (TokenTree::Ident(_), "ident")
++                    | (TokenTree::Punct(_), "punct")
++                    | (TokenTree::Literal(_), "literal")
++                    | (TokenTree::Group(_), "group")
++            )
++        })
++        .unwrap_or_else(|| panic!("missing {kind} in fixture"))
++}
++
++fn grouped(delimiter: Delimiter, stream: TokenStream) -> TokenStream {
++    TokenStream::from(TokenTree::Group(Group::new(delimiter, stream)))
++}
++
++fn emit_with_prefix(token: TokenTree) -> compiler::TokenTree {
++    let mut mixed = snippet("prefix");
++    mixed.extend([token]);
++    let emitted: compiler::TokenStream = mixed.into();
++    emitted.into_iter().nth(1).unwrap()
++}
++
++fn compiler_group(tree: compiler::TokenTree) -> compiler::Group {
++    let compiler::TokenTree::Group(group) = tree else {
++        panic!("expected a compiler group, got {tree}");
++    };
++    group
++}
++
++fn native_group(
++    delimiter: compiler::Delimiter,
++    stream: compiler::TokenStream,
++) -> compiler::TokenStream {
++    compiler::TokenTree::from(compiler::Group::new(delimiter, stream)).into()
++}
++
++#[derive(Debug, PartialEq, Eq)]
++enum Tree<L> {
++    Group(Delimiter, L, Vec<Self>),
++    Ident(String, L),
++    Punct(char, Spacing, L),
++    Literal(String, L),
++}
++
++#[derive(Debug, PartialEq, Eq)]
++struct Location {
++    file: String,
++    local_file: Option<PathBuf>,
++    start: (usize, usize),
++    end: (usize, usize),
++    text: Option<String>,
++}
++
++fn wrapped_location(span: Span) -> Location {
++    let start = span.start();
++    let end = span.end();
++    Location {
++        file: span.file(),
++        local_file: span.local_file(),
++        start: (start.line, start.column),
++        end: (end.line, end.column),
++        text: span.source_text(),
++    }
++}
++
++fn compiler_location(span: compiler::Span) -> Location {
++    let start = span.start();
++    let end = span.end();
++    Location {
++        file: span.file(),
++        local_file: span.local_file(),
++        // Native columns are one-based. proc_macro2 columns are zero-based.
++        start: (start.line(), start.column().saturating_sub(1)),
++        end: (end.line(), end.column().saturating_sub(1)),
++        text: span.source_text(),
++    }
++}
++
++fn wrapped_trees(stream: impl IntoIterator<Item = TokenTree>) -> Vec<Tree<Location>> {
++    stream
++        .into_iter()
++        .map(|tree| {
++            let location = wrapped_location(tree.span());
++            match tree {
++                TokenTree::Group(group) => {
++                    Tree::Group(group.delimiter(), location, wrapped_trees(group.stream()))
++                }
++                TokenTree::Ident(ident) => Tree::Ident(ident.to_string(), location),
++                TokenTree::Punct(punct) => Tree::Punct(punct.as_char(), punct.spacing(), location),
++                TokenTree::Literal(literal) => Tree::Literal(literal.to_string(), location),
++            }
++        })
++        .collect()
++}
++
++fn compiler_shape(stream: compiler::TokenStream) -> Vec<Tree<()>> {
++    compiler_trees(stream, |_| ())
++}
++
++fn compiler_trees<L>(
++    stream: compiler::TokenStream,
++    observe: impl Fn(compiler::Span) -> L + Copy,
++) -> Vec<Tree<L>> {
++    stream
++        .into_iter()
++        .map(|tree| {
++            let span = observe(tree.span());
++            match tree {
++                compiler::TokenTree::Group(group) => {
++                    let delimiter = match group.delimiter() {
++                        compiler::Delimiter::Parenthesis => Delimiter::Parenthesis,
++                        compiler::Delimiter::Brace => Delimiter::Brace,
++                        compiler::Delimiter::Bracket => Delimiter::Bracket,
++                        compiler::Delimiter::None => Delimiter::None,
++                    };
++                    Tree::Group(delimiter, span, compiler_trees(group.stream(), observe))
++                }
++                compiler::TokenTree::Ident(ident) => Tree::Ident(ident.to_string(), span),
++                compiler::TokenTree::Punct(punct) => {
++                    let spacing = match punct.spacing() {
++                        compiler::Spacing::Joint => Spacing::Joint,
++                        compiler::Spacing::Alone => Spacing::Alone,
++                    };
++                    Tree::Punct(punct.as_char(), spacing, span)
++                }
++                compiler::TokenTree::Literal(literal) => Tree::Literal(literal.to_string(), span),
++            }
++        })
++        .collect()
++}

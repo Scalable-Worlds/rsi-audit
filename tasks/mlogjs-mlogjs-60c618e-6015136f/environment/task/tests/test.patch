@@ -1,0 +1,1426 @@
+diff --git a/compiler/test/recursion.test.ts b/compiler/test/recursion.test.ts
+new file mode 100644
+index 0000000..7446c8b
+--- /dev/null
++++ b/compiler/test/recursion.test.ts
+@@ -0,0 +1,1265 @@
++import { Compiler } from "../src";
++
++// ---------------------------------------------------------------------------
++// A small, self-contained mlog interpreter used as the oracle for these tests.
++//
++// It models the subset of the Mindustry logic runtime that the compiler emits
++// for plain integer programs: `set`, `op`, `jump`, `read`, `write`, `print`,
++// `printflush`, `end`, `noop` and writes to `@counter`. Memory buildings are
++// finite (reads/writes outside of their size are reported as errors), store
++// numbers only (like the real memory cell/bank) and start zeroed. Only the
++// buildings given in `memories` are linked; accessing any other memory is an
++// error. The program runs once from the first instruction until `end` or until
++// the counter runs past the last instruction.
++// ---------------------------------------------------------------------------
++
++class Building {
++  constructor(readonly name: string, readonly memory?: number[]) {}
++}
++
++type MValue = number | string | null | Building;
++
++const numberPattern = /^-?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
++
++function toNum(value: MValue): number {
++  if (typeof value === "number") return value;
++  return value === null ? 0 : 1;
++}
++
++function isObj(value: MValue) {
++  return typeof value !== "number";
++}
++
++function looseEqual(a: MValue, b: MValue) {
++  if (isObj(a) && isObj(b)) return a === b;
++  return Math.abs(toNum(a) - toNum(b)) < 0.000001;
++}
++
++function strictEqual(a: MValue, b: MValue) {
++  if (isObj(a) !== isObj(b)) return false;
++  return a === b;
++}
++
++function formatValue(value: MValue): string {
++  if (value === null) return "null";
++  if (value instanceof Building) return value.name;
++  if (typeof value === "string") return value;
++  if (Math.abs(value - Math.round(value)) < 0.00001)
++    return String(Math.round(value));
++  return String(value);
++}
++
++const binaryOps: Record<string, (a: number, b: number) => number> = {
++  add: (a, b) => a + b,
++  sub: (a, b) => a - b,
++  mul: (a, b) => a * b,
++  div: (a, b) => a / b,
++  idiv: (a, b) => Math.floor(a / b),
++  mod: (a, b) => a % b,
++  pow: (a, b) => Math.pow(a, b),
++  land: (a, b) => (a !== 0 && b !== 0 ? 1 : 0),
++  lessThan: (a, b) => (a < b ? 1 : 0),
++  lessThanEq: (a, b) => (a <= b ? 1 : 0),
++  greaterThan: (a, b) => (a > b ? 1 : 0),
++  greaterThanEq: (a, b) => (a >= b ? 1 : 0),
++  shl: (a, b) => Math.trunc(a) << Math.trunc(b),
++  shr: (a, b) => Math.trunc(a) >> Math.trunc(b),
++  or: (a, b) => Math.trunc(a) | Math.trunc(b),
++  and: (a, b) => Math.trunc(a) & Math.trunc(b),
++  xor: (a, b) => Math.trunc(a) ^ Math.trunc(b),
++  max: (a, b) => Math.max(a, b),
++  min: (a, b) => Math.min(a, b),
++  not: a => ~Math.trunc(a),
++  abs: a => Math.abs(a),
++  floor: a => Math.floor(a),
++  ceil: a => Math.ceil(a),
++  sqrt: a => Math.sqrt(a),
++  len: (a, b) => Math.hypot(a, b),
++};
++
++function tokenize(line: string) {
++  return line.match(/"[^"]*"|\S+/g) ?? [];
++}
++
++function execMlog(
++  code: string,
++  memories: Record<string, number>,
++  maxSteps = 5_000_000
++): string {
++  const lines = code
++    .split("\n")
++    .map(line => line.trim())
++    .filter(line => line.length > 0)
++    .map(tokenize);
++
++  const buildings = new Map<string, Building>();
++  for (const [name, size] of Object.entries(memories)) {
++    buildings.set(name, new Building(name, new Array(size).fill(0)));
++  }
++
++  const vars = new Map<string, MValue>();
++  let counter = 0;
++  let output = "";
++
++  const valueOf = (token: string): MValue => {
++    if (token.startsWith('"')) return token.slice(1, -1).replace(/\\n/g, "\n");
++    if (token === "@counter") return counter;
++    if (vars.has(token)) return vars.get(token)!;
++    if (token === "null") return null;
++    if (token === "true") return 1;
++    if (token === "false") return 0;
++    if (numberPattern.test(token)) return Number(token);
++    if (/^0x[0-9a-f]+$/i.test(token)) return parseInt(token.slice(2), 16);
++    if (/^0b[01]+$/i.test(token)) return parseInt(token.slice(2), 2);
++    if (buildings.has(token)) return buildings.get(token)!;
++    return null;
++  };
++
++  const assignVar = (token: string, value: MValue) => {
++    if (token === "@counter") {
++      counter = Math.trunc(toNum(value));
++      return;
++    }
++    vars.set(token, value);
++  };
++
++  const memoryCell = (buildingToken: string, addressToken: string) => {
++    const building = valueOf(buildingToken);
++    if (!(building instanceof Building) || !building.memory) {
++      throw new Error(`"${buildingToken}" is not a linked memory building`);
++    }
++    const address = Math.trunc(toNum(valueOf(addressToken)));
++    if (address < 0 || address >= building.memory.length) {
++      throw new Error(
++        `memory access out of range: ${building.name}[${address}] (size ${building.memory.length})`
++      );
++    }
++    return { memory: building.memory, address };
++  };
++
++  let steps = 0;
++  while (counter >= 0 && counter < lines.length) {
++    if (++steps > maxSteps) throw new Error("step limit exceeded");
++    const [name, ...args] = lines[counter];
++    counter++;
++
++    switch (name) {
++      case "set":
++        assignVar(args[0], valueOf(args[1]));
++        break;
++      case "op": {
++        const [kind, dest, left, right] = args;
++        const a = valueOf(left);
++        const b = valueOf(right ?? "null");
++        let result: MValue;
++        if (kind === "equal") result = looseEqual(a, b) ? 1 : 0;
++        else if (kind === "notEqual") result = looseEqual(a, b) ? 0 : 1;
++        else if (kind === "strictEqual") result = strictEqual(a, b) ? 1 : 0;
++        else if (kind in binaryOps)
++          result = binaryOps[kind](toNum(a), toNum(b));
++        else throw new Error(`unsupported operation: ${kind}`);
++        assignVar(dest, result);
++        break;
++      }
++      case "jump": {
++        const [address, kind, left, right] = args;
++        const a = valueOf(left ?? "null");
++        const b = valueOf(right ?? "null");
++        let taken: boolean;
++        switch (kind) {
++          case "always":
++            taken = true;
++            break;
++          case "equal":
++            taken = looseEqual(a, b);
++            break;
++          case "notEqual":
++            taken = !looseEqual(a, b);
++            break;
++          case "strictEqual":
++            taken = strictEqual(a, b);
++            break;
++          case "lessThan":
++            taken = toNum(a) < toNum(b);
++            break;
++          case "lessThanEq":
++            taken = toNum(a) <= toNum(b);
++            break;
++          case "greaterThan":
++            taken = toNum(a) > toNum(b);
++            break;
++          case "greaterThanEq":
++            taken = toNum(a) >= toNum(b);
++            break;
++          default:
++            throw new Error(`unsupported jump condition: ${kind}`);
++        }
++        if (taken) counter = Math.trunc(toNum(valueOf(address)));
++        break;
++      }
++      case "read": {
++        const { memory, address } = memoryCell(args[1], args[2]);
++        assignVar(args[0], memory[address]);
++        break;
++      }
++      case "write": {
++        const { memory, address } = memoryCell(args[1], args[2]);
++        memory[address] = toNum(valueOf(args[0]));
++        break;
++      }
++      case "print":
++        output += formatValue(valueOf(args[0]));
++        break;
++      case "printflush":
++      case "noop":
++        break;
++      case "end":
++        return output;
++      default:
++        throw new Error(`unsupported instruction: ${name}`);
++    }
++  }
++  return output;
++}
++
++function compileAndRun(
++  source: string,
++  {
++    stackName = "bank1",
++    memories = { [stackName]: 512, cell1: 64 },
++  }: { stackName?: string; memories?: Record<string, number> } = {}
++): string {
++  const [output, error] = new Compiler({ stackName }).compile(source);
++  if (error) throw error;
++  return execMlog(output, memories);
++}
++
++// ---------------------------------------------------------------------------
++// Direct recursion
++// ---------------------------------------------------------------------------
++
++test("fib(10) prints 55 when a stack bank is configured", () => {
++  const source = `
++    function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }
++    print(fib(10));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("55");
++});
++
++test("fib called from a loop in the main program prints the sequence", () => {
++  const source = `
++    function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }
++    for (let i = 0; i <= 12; i++) {
++      print(fib(i), " ");
++    }
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("0 1 1 2 3 5 8 13 21 34 55 89 144 ");
++});
++
++test("factorial reads its parameter after the deeper call returns", () => {
++  const source = `
++    function fact(n) {
++      if (n <= 1) return 1;
++      return n * fact(n - 1);
++    }
++    print(fact(10));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("3628800");
++});
++
++test("parameter as the left operand of a subtraction with a recursive call", () => {
++  const source = `
++    function alt(n) {
++      if (n === 0) return 0;
++      return n - alt(n - 1);
++    }
++    print(alt(7), ",", alt(10));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("4,5");
++});
++
++test("recursive call result as the left operand with the parameter on the right", () => {
++  const source = `
++    function back(n) {
++      if (n === 0) return 100;
++      return back(n - 1) - n * 2;
++    }
++    print(back(5));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("70");
++});
++
++test("three recursive calls in one expression keep both pending results", () => {
++  const source = `
++    function trib(n) {
++      if (n < 3) return 1;
++      return trib(n - 1) + trib(n - 2) + trib(n - 3);
++    }
++    print(trib(12));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("653");
++});
++
++test("an argument evaluated before a recursive call in a later argument is kept", () => {
++  const source = `
++    function mix(a, b, c) {
++      return a - b + c;
++    }
++    function chain(n) {
++      if (n === 0) return 0;
++      return mix(n * 3, chain(n - 1), n + 1);
++    }
++    print(chain(5));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("13");
++});
++
++test("ackermann with a recursive call nested as an argument", () => {
++  const source = `
++    function ack(m, n) {
++      if (m === 0) return n + 1;
++      if (n === 0) return ack(m - 1, 1);
++      return ack(m - 1, ack(m, n - 1));
++    }
++    print(ack(2, 3));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("9");
++});
++
++test("binomial coefficient with two parameters read after both calls", () => {
++  const source = `
++    function choose(n, k) {
++      if (k === 0 || k === n) return 1;
++      return choose(n - 1, k - 1) + choose(n - 1, k);
++    }
++    print(choose(10, 4));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("210");
++});
++
++test("parameters passed back in swapped order", () => {
++  const source = `
++    function swapper(a, b, n) {
++      if (n === 0) return a * 10 + b;
++      return swapper(b, a, n - 1);
++    }
++    print(swapper(1, 2, 3), " ", swapper(1, 2, 4));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("21 12");
++});
++
++test("gcd recursion with an argument computed from both parameters", () => {
++  const source = `
++    function gcd(a, b) {
++      if (b === 0) return a;
++      return gcd(b, a % b);
++    }
++    print(gcd(1071, 462), " ", gcd(17, 5));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("21 1");
++});
++
++test("recursive function called from several places returns to each caller", () => {
++  const source = `
++    function sum(n) {
++      if (n === 0) return 0;
++      return n + sum(n - 1);
++    }
++    const a = sum(3);
++    print(a, " ");
++    let b = sum(5) * 2;
++    print(b, " ");
++    if (sum(4) > 9) {
++      print("big");
++    } else {
++      print("small");
++    }
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("6 30 big");
++});
++
++test("void recursion prints the parameter before and after the deeper call", () => {
++  const source = `
++    function bounce(n) {
++      if (n === 0) return;
++      print(n);
++      bounce(n - 1);
++      print(n);
++    }
++    bounce(4);
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("43211234");
++});
++
++test("in-order traversal uses the parameter between two recursive calls", () => {
++  const source = `
++    function walk(i) {
++      if (i > 7) return;
++      walk(i * 2);
++      print(i, " ");
++      walk(i * 2 + 1);
++    }
++    walk(1);
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("4 2 5 1 6 3 7 ");
++});
++
++test("printing digits most significant first through recursion", () => {
++  const source = `
++    function digits(n) {
++      if (n >= 10) {
++        digits(Math.floor(n / 10));
++      }
++      print(n % 10, ".");
++    }
++    digits(90417);
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("9.0.4.1.7.");
++});
++
++test("towers of hanoi prints moves using parameters after the first call", () => {
++  const source = `
++    function hanoi(n, from, to, via) {
++      if (n === 0) return;
++      hanoi(n - 1, from, via, to);
++      print(from, to, " ");
++      hanoi(n - 1, via, to, from);
++    }
++    hanoi(3, 1, 3, 2);
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("13 12 32 13 21 23 13 ");
++});
++
++test("parameter reassigned inside the function before the recursive call", () => {
++  const source = `
++    function f(n) {
++      if (n <= 0) return 0;
++      n = n - 2;
++      return n + f(n);
++    }
++    print(f(10));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("20");
++});
++
++// ---------------------------------------------------------------------------
++// Locals and control flow inside recursive functions
++// ---------------------------------------------------------------------------
++
++test("local variables declared before the recursive call keep their value", () => {
++  const source = `
++    function f(n) {
++      if (n === 0) return 0;
++      let a = n * 2;
++      const r = f(n - 1);
++      a = a + r;
++      return a;
++    }
++    print(f(5));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("30");
++});
++
++test("recursion inside a for loop keeps the loop counter and accumulator", () => {
++  const source = `
++    function comp(n) {
++      if (n === 0) return 1;
++      let c = 0;
++      for (let i = 1; i <= n; i++) {
++        c += comp(n - i);
++      }
++      return c;
++    }
++    print(comp(6));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("32");
++});
++
++test("recursion inside a while loop keeps the loop state", () => {
++  const source = `
++    function countDown(n) {
++      let k = n;
++      let acc = 0;
++      while (k > 0) {
++        acc += countDown(k - 1) + 1;
++        k -= 2;
++      }
++      return acc;
++    }
++    print(countDown(7));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("33");
++});
++
++test("early return from inside a loop after a recursive search", () => {
++  const source = `
++    function find(node, target) {
++      if (node === target) return 0;
++      if (node > target) return -1;
++      for (let i = 0; i < 2; i++) {
++        const d = find(node * 2 + i, target);
++        if (d >= 0) return d + 1;
++      }
++      return -1;
++    }
++    print(find(1, 11), " ", find(1, 6), " ", find(1, 1));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("3 2 0");
++});
++
++test("returns from switch cases that each make a recursive call", () => {
++  const source = `
++    function g(n) {
++      if (n <= 0) return 1;
++      switch (n % 3) {
++        case 0:
++          return g(n - 1) + 1;
++        case 1:
++          return g(n - 2) * 2;
++        default:
++          return g(n - 1) - n;
++      }
++    }
++    for (let i = 0; i < 8; i++) {
++      print(g(i), ",");
++    }
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("1,2,0,1,0,-5,-4,-10,");
++});
++
++test("default parameter used as an accumulator", () => {
++  const source = `
++    function sumTo(n, acc = 0) {
++      if (n === 0) return acc;
++      return sumTo(n - 1, acc + n);
++    }
++    print(sumTo(10), " ", sumTo(3, 100));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("55 106");
++});
++
++test("default parameter applies when the recursive call omits it", () => {
++  const source = `
++    function steps(n, step = 1) {
++      if (n <= 0) return 0;
++      return 1 + steps(n - step);
++    }
++    print(steps(10), " ", steps(10, 3));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("10 8");
++});
++
++test("object destructuring parameter in a recursive function", () => {
++  const source = `
++    function rangeSum({ lo, hi }) {
++      if (lo > hi) return 0;
++      return lo + rangeSum({ lo: lo + 1, hi });
++    }
++    print(rangeSum({ lo: 1, hi: 10 }));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("55");
++});
++
++test("array destructuring parameter in a recursive function", () => {
++  const source = `
++    function fibPair([a, b], n) {
++      if (n === 0) return a;
++      return fibPair([b, a + b], n - 1);
++    }
++    print(fibPair([0, 1], 10));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("55");
++});
++
++test("recursive arrow function bound to a constant", () => {
++  const source = `
++    const fact = n => (n <= 1 ? 1 : n * fact(n - 1));
++    print(fact(7));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("5040");
++});
++
++test("recursive function expression bound to a constant", () => {
++  const source = `
++    const pow2 = function (n) {
++      if (n === 0) return 1;
++      return 2 * pow2(n - 1);
++    };
++    print(pow2(10));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("1024");
++});
++
++test("recursive function declared inside another function", () => {
++  const source = `
++    function total(n) {
++      function down(k) {
++        if (k === 0) return 0;
++        return k + down(k - 1);
++      }
++      return down(n) * 2;
++    }
++    print(total(4), " ", total(6));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("20 42");
++});
++
++test("recursive function calling a non-recursive helper around its own call", () => {
++  const source = `
++    function weight(x) {
++      let s = 0;
++      for (let i = 0; i <= x; i++) {
++        s += i;
++      }
++      return s;
++    }
++    function tally(n) {
++      if (n === 0) return weight(0);
++      const before = weight(n);
++      const rest = tally(n - 1);
++      return before * 100 + rest + weight(n - 1);
++    }
++    print(tally(3));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("1004");
++});
++
++// ---------------------------------------------------------------------------
++// Shared outer variables
++// ---------------------------------------------------------------------------
++
++test("outer counter accumulates across all recursive calls", () => {
++  const source = `
++    let moves = 0;
++    function hanoi(n, from, to, via) {
++      if (n === 0) return;
++      hanoi(n - 1, from, via, to);
++      moves++;
++      hanoi(n - 1, via, to, from);
++    }
++    hanoi(5, 1, 3, 2);
++    print(moves);
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("31");
++});
++
++test("outer variable updated before and after the recursive call", () => {
++  const source = `
++    let total = 0;
++    function walk(n) {
++      if (n === 0) return;
++      total = total + n;
++      walk(n - 1);
++      total = total + n * 10;
++    }
++    walk(4);
++    print(total);
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("110");
++});
++
++test("outer variable written by a deeper call is not restored afterwards", () => {
++  const source = `
++    let last = -1;
++    function f(n) {
++      last = n;
++      if (n > 0) {
++        f(n - 1);
++      }
++    }
++    f(5);
++    print(last);
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("0");
++});
++
++test("outer variable read after a deeper call sees the deeper write", () => {
++  const source = `
++    let last = 0;
++    function f(n) {
++      if (n === 0) {
++        last = 100;
++        return 0;
++      }
++      last = n;
++      const r = f(n - 1);
++      return r + last;
++    }
++    print(f(3), " ", last);
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("300 100");
++});
++
++test("outer variable assigned from a small helper stays shared", () => {
++  const source = `
++    let best = 0;
++    function score(x) {
++      return x * 3 - 1;
++    }
++    function rec(n) {
++      if (n === 0) return 0;
++      best = score(n);
++      rec(n - 1);
++      return best;
++    }
++    print(rec(5), " ", best);
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("2 2");
++});
++
++test("outer variable assigned from a called helper function stays shared", () => {
++  const source = `
++    let best = 0;
++    function score(x) {
++      let s = 0;
++      for (let i = 0; i < x; i++) {
++        s += 3;
++      }
++      return s - 1;
++    }
++    function rec(n) {
++      if (n === 0) return 0;
++      best = score(n);
++      rec(n - 1);
++      return best;
++    }
++    print(rec(5), " ", best, " ", score(2));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("2 2 5");
++});
++
++test("shared depth counters track the deepest active call", () => {
++  const source = `
++    let depth = 0;
++    let maxDepth = 0;
++    let calls = 0;
++    function dive(n) {
++      calls++;
++      depth++;
++      if (depth > maxDepth) maxDepth = depth;
++      if (n > 1) {
++        dive(n - 1);
++        dive(n - 2);
++      }
++      depth--;
++    }
++    dive(6);
++    print(calls, " ", maxDepth, " ", depth);
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("25 6 0");
++});
++
++// ---------------------------------------------------------------------------
++// Mutual recursion
++// ---------------------------------------------------------------------------
++
++test("mutually recursive isEven and isOdd", () => {
++  const source = `
++    function isEven(n) {
++      if (n === 0) return 1;
++      return isOdd(n - 1);
++    }
++    function isOdd(n) {
++      if (n === 0) return 0;
++      return isEven(n - 1);
++    }
++    print(isEven(10), isOdd(7), isEven(7), isOdd(4));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("1100");
++});
++
++test("hofstadter female and male sequences", () => {
++  const source = `
++    function F(n) {
++      if (n === 0) return 1;
++      return n - M(F(n - 1));
++    }
++    function M(n) {
++      if (n === 0) return 0;
++      return n - F(M(n - 1));
++    }
++    for (let i = 0; i < 10; i++) print(F(i), " ");
++    print("/ ");
++    for (let i = 0; i < 10; i++) print(M(i), " ");
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe(
++    "1 1 2 2 3 3 4 5 5 6 / 0 0 1 2 2 3 4 4 5 6 "
++  );
++});
++
++test("three functions recursing through each other in a cycle", () => {
++  const source = `
++    function a(n) {
++      if (n <= 0) return 1;
++      return b(n - 1) + n;
++    }
++    function b(n) {
++      if (n <= 0) return 2;
++      return c(n - 1) * 2;
++    }
++    function c(n) {
++      if (n <= 0) return 3;
++      return a(n - 1) - 1;
++    }
++    print(a(7), " ", b(5), " ", c(4));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("21 4 2");
++});
++
++test("mutual recursion where each function also calls itself", () => {
++  const source = `
++    function a(n) {
++      if (n <= 0) return 1;
++      return b(n - 1) + a(n - 2) + 1;
++    }
++    function b(n) {
++      if (n <= 0) return 2;
++      return a(n - 1) * 2 - b(n - 2);
++    }
++    print(a(8), " ", b(7));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("45 26");
++});
++
++test("locals of mutually recursive functions survive calls into each other", () => {
++  const source = `
++    function f(n) {
++      if (n === 0) return 0;
++      const k = n * n;
++      const r = g(n - 1);
++      return k + r;
++    }
++    function g(n) {
++      if (n === 0) return 0;
++      const k = n + 100;
++      const r = f(n - 1);
++      return r - k;
++    }
++    print(f(5), " ", g(4));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("-171 -196");
++});
++
++test("self-recursive function that also calls into a mutual recursion", () => {
++  const source = `
++    function isEven(n) {
++      if (n === 0) return 1;
++      return isOdd(n - 1);
++    }
++    function isOdd(n) {
++      if (n === 0) return 0;
++      return isEven(n - 1);
++    }
++    function h(n) {
++      if (n === 0) return 0;
++      return h(n - 1) * 2 + isEven(n);
++    }
++    print(h(6));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("21");
++});
++
++test("mutual recursion entered through a non-recursive wrapper", () => {
++  const source = `
++    function isEven(n) {
++      if (n === 0) return 1;
++      return isOdd(n - 1);
++    }
++    function isOdd(n) {
++      if (n === 0) return 0;
++      return isEven(n - 1);
++    }
++    function parity(n) {
++      const e = isEven(n);
++      return e * 10 + isOdd(n);
++    }
++    for (let i = 0; i < 4; i++) print(parity(i), " ");
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("10 1 10 1 ");
++});
++
++// ---------------------------------------------------------------------------
++// Results flowing into other places
++// ---------------------------------------------------------------------------
++
++test("recursive results stored into memory elements", () => {
++  const source = `
++    const mem = new Memory(getBuilding("cell1"), 64);
++    function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }
++    mem[5] = fib(9);
++    mem[6] = fib(mem[5] % 10);
++    print(mem[5], " ", mem[6]);
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("34 3");
++});
++
++test("recursive call used in the condition of a loop in the main program", () => {
++  const source = `
++    function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }
++    let i = 0;
++    while (fib(i) < 50) {
++      i++;
++    }
++    print(i);
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("10");
++});
++
++// ---------------------------------------------------------------------------
++// Stack capacity and the configured stack name
++// ---------------------------------------------------------------------------
++
++test("thirty nested frames of a two-call recursive function fit in the bank", () => {
++  const source = `
++    function t(n) {
++      if (n < 2) return n;
++      return t(n - 1) + t(n % 2);
++    }
++    print(t(31));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("16");
++});
++
++test("thirty nested frames with a local live across the call fit in the bank", () => {
++  const source = `
++    function d(n) {
++      if (n === 0) return 0;
++      const sq = n * n;
++      return d(n - 1) + sq;
++    }
++    print(d(30));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("9455");
++});
++
++test("thirty nested frames of mutual recursion fit in the bank", () => {
++  const source = `
++    function isEven(n) {
++      if (n === 0) return 1;
++      return isOdd(n - 1);
++    }
++    function isOdd(n) {
++      if (n === 0) return 0;
++      return isEven(n - 1);
++    }
++    print(isEven(30), isOdd(29), isEven(29));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("110");
++});
++
++test("repeated deep calls release their frames", () => {
++  const source = `
++    function depth(n) {
++      if (n === 0) return 0;
++      return depth(n - 1) + 1;
++    }
++    let total = 0;
++    for (let i = 0; i < 40; i++) {
++      total += depth(25);
++    }
++    print(total);
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("1000");
++});
++
++test("the stack uses the memory named by the stackName option", () => {
++  const source = `
++    function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }
++    print(fib(10));
++    printFlush();
++  `;
++  expect(
++    compileAndRun(source, { stackName: "bank3", memories: { bank3: 512 } })
++  ).toBe("55");
++});
++
++test("program memory and the stack bank are independent", () => {
++  const source = `
++    const grid = new Memory(getBuilding("cell1"), 64);
++    function fill(x, y) {
++      if (x < 0 || y < 0 || x > 4 || y > 4) return 0;
++      if (grid[y * 5 + x] !== 1) return 0;
++      grid[y * 5 + x] = 2;
++      return 1 + fill(x + 1, y) + fill(x - 1, y) + fill(x, y + 1) + fill(x, y - 1);
++    }
++    for (let y = 0; y < 5; y++) {
++      for (let x = 0; x < 5; x++) {
++        if (x === 2 && y !== 4) {
++          grid[y * 5 + x] = 0;
++        } else {
++          grid[y * 5 + x] = 1;
++        }
++      }
++    }
++    print(fill(0, 0), " ", fill(3, 1));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("21 0");
++});
++
++// ---------------------------------------------------------------------------
++// Realistic divide and conquer programs
++// ---------------------------------------------------------------------------
++
++test("n-queens backtracking with a shared memory board", () => {
++  const source = `
++    const cols = new Memory(getBuilding("cell1"), 64);
++    let size = 0;
++    function safe(row, col) {
++      for (let r = 0; r < row; r++) {
++        const c = cols[r];
++        if (c === col || c - col === row - r || col - c === row - r) return 0;
++      }
++      return 1;
++    }
++    function place(row) {
++      if (row === size) return 1;
++      let count = 0;
++      for (let col = 0; col < size; col++) {
++        if (safe(row, col)) {
++          cols[row] = col;
++          count += place(row + 1);
++        }
++      }
++      return count;
++    }
++    size = 5;
++    print(place(0), " ");
++    size = 6;
++    print(place(0));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("10 4");
++});
++
++test("quicksort on a memory array", () => {
++  const source = `
++    const a = new Memory(getBuilding("cell1"), 64);
++    a[0] = 5; a[1] = 3; a[2] = 9; a[3] = 1; a[4] = 7;
++    a[5] = 2; a[6] = 8; a[7] = 6; a[8] = 4; a[9] = 0;
++    function qs(lo, hi) {
++      if (lo >= hi) return;
++      const p = a[hi];
++      let i = lo;
++      for (let j = lo; j < hi; j++) {
++        if (a[j] < p) {
++          const t = a[i];
++          a[i] = a[j];
++          a[j] = t;
++          i++;
++        }
++      }
++      const t = a[i];
++      a[i] = a[hi];
++      a[hi] = t;
++      qs(lo, i - 1);
++      qs(i + 1, hi);
++    }
++    qs(0, 9);
++    for (let k = 0; k < 10; k++) print(a[k], " ");
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("0 1 2 3 4 5 6 7 8 9 ");
++});
++
++// ---------------------------------------------------------------------------
++// Variables of an enclosing recursive function used by nested functions
++// ---------------------------------------------------------------------------
++
++test("nested recursive function reads a local of the enclosing call after a deeper call", () => {
++  const source = `
++    function outer(m) {
++      let base = m * 10;
++      function inner(k) {
++        if (k === 0) return base;
++        return inner(k - 1) + 1;
++      }
++      if (m === 0) return 0;
++      const r = outer(m - 1);
++      return inner(2) + r;
++    }
++    print(outer(3));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("66");
++});
++
++test("nested recursive function reads a parameter of the enclosing call after a deeper call", () => {
++  const source = `
++    function outer(m) {
++      function inner(k) {
++        if (k === 0) return m;
++        return inner(k - 1) * 2;
++      }
++      if (m === 0) return 0;
++      const r = outer(m - 1);
++      return inner(2) + r;
++    }
++    print(outer(4));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("40");
++});
++
++test("nested recursive function updates a local of the enclosing call after a deeper call", () => {
++  const source = `
++    function outer(m) {
++      let best = 0;
++      function scan(k) {
++        if (k === 0) return;
++        if (k * m > best) {
++          best = k * m;
++        }
++        scan(k - 1);
++      }
++      if (m === 0) return 0;
++      const r = outer(m - 1);
++      scan(3);
++      return best + r;
++    }
++    print(outer(3));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("18");
++});
++
++test("nested recursive function and enclosing recursion alternate inside a loop", () => {
++  const source = `
++    function outer(m) {
++      let unit = m;
++      function sumUp(k) {
++        if (k === 0) return 0;
++        return sumUp(k - 1) + unit;
++      }
++      if (m === 0) return 0;
++      let s = 0;
++      for (let i = 0; i < 2; i++) {
++        s += outer(m - 1);
++        s += sumUp(2);
++      }
++      return s;
++    }
++    print(outer(3));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("44");
++});
++
++// ---------------------------------------------------------------------------
++// Array macros inside and around recursive functions
++// ---------------------------------------------------------------------------
++
++test("a MutableArray declared in a recursive call keeps its items across a deeper call", () => {
++  const source = `
++    function f(n) {
++      if (n === 0) return 0;
++      const a = new MutableArray([n, n * 2, n * 3]);
++      const r = f(n - 1);
++      let s = 0;
++      for (let i = 0; i < 3; i++) {
++        s += a[i];
++      }
++      return s + r;
++    }
++    print(f(4));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("60");
++});
++
++test("a MutableArray local read at a computed index after a deeper call", () => {
++  const source = `
++    function f(n) {
++      if (n === 0) return 0;
++      const a = new MutableArray([n, n * 10]);
++      const k = n % 2;
++      const r = f(n - 1);
++      return a[k] + r;
++    }
++    print(f(5));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("96");
++});
++
++test("a DynamicArray local keeps its items and length across a deeper call", () => {
++  const source = `
++    function f(n) {
++      if (n === 0) return 0;
++      const a = new DynamicArray(4);
++      a.push(n);
++      a.push(n + 1);
++      const r = f(n - 1);
++      return a.length * 100 + a[1] + r;
++    }
++    print(f(3));
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("609");
++});
++
++test("an outer MutableArray used as a memo table stays shared between calls", () => {
++  const source = `
++    const memo = new MutableArray([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
++    function fib(n) {
++      if (n < 2) return n;
++      if (memo[n] !== 0) return memo[n];
++      const r = fib(n - 1) + fib(n - 2);
++      memo[n] = r;
++      return r;
++    }
++    print(fib(15), " ", memo[10]);
++    printFlush();
++  `;
++  expect(compileAndRun(source)).toBe("610 55");
++});
+diff --git a/compiler/test/recursion_errors.test.ts b/compiler/test/recursion_errors.test.ts
+new file mode 100644
+index 0000000..b78dc39
+--- /dev/null
++++ b/compiler/test/recursion_errors.test.ts
+@@ -0,0 +1,149 @@
++import { Compiler } from "../src";
++
++interface Span {
++  start: number;
++  end: number;
++}
++
++/** Converts a 1-based line and 0-based column into a string offset. */
++function offsetOf(source: string, line: number, column: number) {
++  const lines = source.split("\n");
++  let offset = 0;
++  for (let i = 0; i < line - 1; i++) offset += lines[i].length + 1;
++  return offset + column;
++}
++
++/**
++ * Returns the source spans of every occurrence of `call` that appears
++ * after `after` (exclusive) and before `before` (exclusive).
++ */
++function spansOf(source: string, call: string, after = 0, before = Infinity) {
++  const spans: Span[] = [];
++  let index = source.indexOf(call, after);
++  while (index !== -1 && index < before) {
++    spans.push({ start: index, end: index + call.length });
++    index = source.indexOf(call, index + 1);
++  }
++  return spans;
++}
++
++function compileWithoutStack(source: string) {
++  const result = new Compiler().compile(source);
++  expect(result[0]).toBeNull();
++  const error = result[1]!;
++  expect(error).toBeTruthy();
++  expect(error.message).not.toMatch(/maximum call stack/i);
++  return error;
++}
++
++function expectLocatedAtOneOf(
++  source: string,
++  error: { loc?: { start: { line: number; column: number } } },
++  spans: Span[]
++) {
++  expect(spans.length).toBeGreaterThan(0);
++  expect(error.loc).toBeDefined();
++  const { line, column } = error.loc!.start;
++  const offset = offsetOf(source, line, column);
++  const inside = spans.some(span => offset >= span.start && offset < span.end);
++  expect({ inside, offset, spans }).toEqual({
++    inside: true,
++    offset,
++    spans,
++  });
++}
++
++test("recursion without stackName is a compiler error located at the recursive call", () => {
++  const source = [
++    "function fib(n) {",
++    "  if (n < 2) return n;",
++    "  return fib(n - 1) + fib(n - 2);",
++    "}",
++    "print(fib(10));",
++    "printFlush();",
++  ].join("\n");
++  const error = compileWithoutStack(source);
++  const bodyStart = source.indexOf("{");
++  const bodyEnd = source.indexOf("print(");
++  expectLocatedAtOneOf(source, error, [
++    ...spansOf(source, "fib(n - 1)", bodyStart, bodyEnd),
++    ...spansOf(source, "fib(n - 2)", bodyStart, bodyEnd),
++  ]);
++});
++
++test("mutual recursion without stackName is located at a call inside the cycle", () => {
++  const source = [
++    "const a = isEven(4);",
++    "print(a);",
++    "printFlush();",
++    "",
++    "function isEven(n) {",
++    "  if (n === 0) return 1;",
++    "  return isOdd(n - 1);",
++    "}",
++    "",
++    "function isOdd(n) {",
++    "  if (n === 0) return 0;",
++    "  return isEven(n - 1);",
++    "}",
++  ].join("\n");
++  const error = compileWithoutStack(source);
++  expectLocatedAtOneOf(source, error, [
++    ...spansOf(source, "isOdd(n - 1)"),
++    ...spansOf(source, "isEven(n - 1)"),
++  ]);
++});
++
++test("recursive arrow function without stackName is located at its recursive call", () => {
++  const source = [
++    "const fact = n => (n <= 1 ? 1 : n * fact(n - 1));",
++    "print(fact(5));",
++    "printFlush();",
++  ].join("\n");
++  const error = compileWithoutStack(source);
++  expectLocatedAtOneOf(source, error, spansOf(source, "fact(n - 1)"));
++});
++
++test("recursion inside a loop of a hoisted function without stackName is located at that call", () => {
++  const source = [
++    "let total = 0;",
++    "total = count(3);",
++    "print(total);",
++    "printFlush();",
++    "",
++    "function count(n) {",
++    "  let c = 1;",
++    "  for (let i = 0; i < n; i++) {",
++    "    c += count(i);",
++    "  }",
++    "  return c;",
++    "}",
++  ].join("\n");
++  const error = compileWithoutStack(source);
++  expectLocatedAtOneOf(source, error, spansOf(source, "count(i)"));
++});
++
++test("three-function cycle without stackName is located at a call inside the cycle", () => {
++  const source = [
++    "function a(n) {",
++    "  if (n <= 0) return 1;",
++    "  return b(n - 1) + n;",
++    "}",
++    "function b(n) {",
++    "  if (n <= 0) return 2;",
++    "  return c(n - 1) * 2;",
++    "}",
++    "function c(n) {",
++    "  if (n <= 0) return 3;",
++    "  return a(n - 1) - 1;",
++    "}",
++    "print(a(7));",
++    "printFlush();",
++  ].join("\n");
++  const error = compileWithoutStack(source);
++  expectLocatedAtOneOf(source, error, [
++    ...spansOf(source, "b(n - 1)"),
++    ...spansOf(source, "c(n - 1)"),
++    ...spansOf(source, "a(n - 1)"),
++  ]);
++});

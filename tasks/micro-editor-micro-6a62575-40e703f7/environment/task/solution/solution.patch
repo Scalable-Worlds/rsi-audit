@@ -1,0 +1,3427 @@
+diff --git a/go.mod b/go.mod
+index a78166d..69c0609 100644
+--- a/go.mod
++++ b/go.mod
+@@ -11,6 +11,7 @@ require (
+ 	github.com/micro-editor/tcell/v2 v2.0.13
+ 	github.com/micro-editor/terminal v0.0.0-20250324214352-e587e959c6b5
+ 	github.com/mitchellh/go-homedir v1.1.0
++	github.com/rivo/uniseg v0.2.0
+ 	github.com/sergi/go-diff v1.1.0
+ 	github.com/stretchr/testify v1.4.0
+ 	github.com/yuin/gopher-lua v1.1.1
+@@ -27,7 +28,6 @@ require (
+ 	github.com/gdamore/encoding v1.0.0 // indirect
+ 	github.com/lucasb-eyer/go-colorful v1.0.3 // indirect
+ 	github.com/pmezard/go-difflib v1.0.0 // indirect
+-	github.com/rivo/uniseg v0.2.0 // indirect
+ 	github.com/zyedidia/poller v1.0.1 // indirect
+ 	golang.org/x/sys v0.30.0 // indirect
+ 	golang.org/x/term v0.29.0 // indirect
+diff --git a/internal/action/actions.go b/internal/action/actions.go
+index bcdc121..296f74a 100644
+--- a/internal/action/actions.go
++++ b/internal/action/actions.go
+@@ -283,7 +283,9 @@ func (h *BufPane) CursorLeft() bool {
+ 		if tabstospaces && tabmovement {
+ 			tabsize := int(h.Buf.Settings["tabsize"].(float64))
+ 			line := h.Buf.LineBytes(h.Cursor.Y)
+-			if h.Cursor.X-tabsize >= 0 && util.IsSpaces(line[h.Cursor.X-tabsize:h.Cursor.X]) && util.IsBytesWhitespace(line[0:h.Cursor.X-tabsize]) {
++			before := util.SliceStart(line, h.Cursor.X-tabsize)
++			through := util.SliceStart(line, h.Cursor.X)
++			if h.Cursor.X >= tabsize && util.IsSpaces(through[len(before):]) && util.IsBytesWhitespace(before) {
+ 				for i := 0; i < tabsize; i++ {
+ 					h.Cursor.Left()
+ 				}
+@@ -308,7 +310,9 @@ func (h *BufPane) CursorRight() bool {
+ 		if tabstospaces && tabmovement {
+ 			tabsize := int(h.Buf.Settings["tabsize"].(float64))
+ 			line := h.Buf.LineBytes(h.Cursor.Y)
+-			if h.Cursor.X+tabsize < util.CharacterCount(line) && util.IsSpaces(line[h.Cursor.X:h.Cursor.X+tabsize]) && util.IsBytesWhitespace(line[0:h.Cursor.X]) {
++			before := util.SliceStart(line, h.Cursor.X)
++			through := util.SliceStart(line, h.Cursor.X+tabsize)
++			if len(through) < len(line) && util.IsSpaces(through[len(before):]) && util.IsBytesWhitespace(before) {
+ 				for i := 0; i < tabsize; i++ {
+ 					h.Cursor.Right()
+ 				}
+@@ -688,16 +692,18 @@ func (h *BufPane) SelectToEnd() bool {
+ 
+ // InsertNewline inserts a newline plus possible some whitespace if autoindent is on
+ func (h *BufPane) InsertNewline() bool {
+-	// Insert a newline
++	start := h.Cursor.Loc
+ 	if h.Cursor.HasSelection() {
+-		h.Cursor.DeleteSelection()
+-		h.Cursor.ResetSelection()
++		start = h.Cursor.CurSelection[0]
++		if h.Cursor.CurSelection[1].LessThan(start) {
++			start = h.Cursor.CurSelection[1]
++		}
+ 	}
+ 
+-	ws := util.GetLeadingWhitespace(h.Buf.LineBytes(h.Cursor.Y))
+-	cx := h.Cursor.X
+-	h.Buf.Insert(h.Cursor.Loc, "\n")
+-	// h.Cursor.Right()
++	ws := util.GetLeadingWhitespace(h.Buf.LineBytes(start.Y))
++	cx := start.X
++	h.Cursor.ReplaceSelection("\n")
++	h.Cursor.ResetSelection()
+ 
+ 	if h.Buf.Settings["autoindent"].(bool) {
+ 		if cx < len(ws) {
+@@ -821,18 +827,10 @@ func (h *BufPane) IndentSelection() bool {
+ 
+ 		startY := start.Y
+ 		endY := end.Move(-1, h.Buf).Y
+-		endX := end.Move(-1, h.Buf).X
+ 		tabsize := int(h.Buf.Settings["tabsize"].(float64))
+-		indentsize := len(h.Buf.IndentString(tabsize))
+ 		for y := startY; y <= endY; y++ {
+ 			if len(h.Buf.LineBytes(y)) > 0 {
+ 				h.Buf.Insert(buffer.Loc{X: 0, Y: y}, h.Buf.IndentString(tabsize))
+-				if y == startY && start.X > 0 {
+-					h.Cursor.SetSelectionStart(start.Move(indentsize, h.Buf))
+-				}
+-				if y == endY {
+-					h.Cursor.SetSelectionEnd(buffer.Loc{X: endX + indentsize + 1, Y: endY})
+-				}
+ 			}
+ 		}
+ 		h.Buf.RelocateCursors()
+@@ -1621,13 +1619,8 @@ func (h *BufPane) paste(clip string) {
+ 		}
+ 	}
+ 
+-	if h.Cursor.HasSelection() {
+-		h.Cursor.DeleteSelection()
+-		h.Cursor.ResetSelection()
+-	}
+-
+-	h.Buf.Insert(h.Cursor.Loc, clip)
+-	// h.Cursor.Loc = h.Cursor.Loc.Move(Count(clip), h.Buf)
++	h.Cursor.ReplaceSelection(clip)
++	h.Cursor.ResetSelection()
+ 	h.freshClip = false
+ 	InfoBar.Message("Pasted clipboard")
+ }
+diff --git a/internal/action/bufpane.go b/internal/action/bufpane.go
+index 3f0c4b1..d2a1855 100644
+--- a/internal/action/bufpane.go
++++ b/internal/action/bufpane.go
+@@ -627,17 +627,13 @@ func (h *BufPane) DoRuneInsert(r rune) {
+ 		if !h.PluginCB("preRune", string(r)) {
+ 			continue
+ 		}
+-		if c.HasSelection() {
+-			c.DeleteSelection()
+-			c.ResetSelection()
+-		}
+-
+-		if h.Buf.OverwriteMode {
++		if h.Buf.OverwriteMode && !c.HasSelection() {
+ 			next := c.Loc
+ 			next.X++
+ 			h.Buf.Replace(c.Loc, next, string(r))
+ 		} else {
+-			h.Buf.Insert(c.Loc, string(r))
++			c.ReplaceSelection(string(r))
++			c.ResetSelection()
+ 		}
+ 		if recordingMacro {
+ 			curmacro = append(curmacro, r)
+diff --git a/internal/action/command.go b/internal/action/command.go
+index bc26f0e..283e6da 100644
+--- a/internal/action/command.go
++++ b/internal/action/command.go
+@@ -157,8 +157,8 @@ func (h *BufPane) TextFilterCmd(args []string) {
+ 			InfoBar.Error(err.Error() + " " + berr.String())
+ 			return
+ 		}
+-		c.DeleteSelection()
+-		h.Buf.Insert(c.Loc, bout.String())
++		c.ReplaceSelection(bout.String())
++		c.ResetSelection()
+ 	}
+ }
+ 
+@@ -1039,6 +1039,9 @@ func (h *BufPane) ReplaceCmd(args []string) {
+ 	if selection {
+ 		start = h.Cursor.CurSelection[0]
+ 		end = h.Cursor.CurSelection[1]
++		if end.LessThan(start) {
++			start, end = end, start
++		}
+ 		searchLoc = start // otherwise me might start at the end
+ 	}
+ 	if all {
+@@ -1084,15 +1087,12 @@ func (h *BufPane) ReplaceCmd(args []string) {
+ 
+ 			InfoBar.YNPrompt("Perform replacement (y,n,esc)", func(yes, canceled bool) {
+ 				if !canceled && yes {
+-					_, nrunes := h.Buf.ReplaceRegex(locs[0], locs[1], regex, replace, !noRegex)
+-
+-					searchLoc = locs[0]
+-					searchLoc.X += nrunes + locs[0].Diff(locs[1], h.Buf)
+-					if end.Y == locs[1].Y {
+-						end = end.Move(nrunes, h.Buf)
+-					}
+-					h.Cursor.Loc = searchLoc
+-					nreplaced++
++					h.Cursor.OrigSelection = [2]buffer.Loc{start, end}
++					n, _ := h.Buf.ReplaceRegex(locs[0], locs[1], regex, replace, !noRegex)
++					start, end = h.Cursor.OrigSelection[0], h.Cursor.OrigSelection[1]
++					searchLoc = h.Cursor.CurSelection[1]
++					h.Cursor.GotoLoc(searchLoc)
++					nreplaced += n
+ 				} else if !canceled && !yes {
+ 					searchLoc = locs[1]
+ 				} else if canceled {
+diff --git a/internal/buffer/autocomplete.go b/internal/buffer/autocomplete.go
+index 0cd83ea..d65dcf7 100644
+--- a/internal/buffer/autocomplete.go
++++ b/internal/buffer/autocomplete.go
+@@ -49,17 +49,23 @@ func (b *Buffer) CycleAutocomplete(forward bool) {
+ 		b.CurSuggestion = len(b.Suggestions) - 1
+ 	}
+ 
+-	c := b.GetActiveCursor()
+-	start := c.Loc
+-	end := c.Loc
+-	if prevSuggestion < len(b.Suggestions) && prevSuggestion >= 0 {
+-		start = end.Move(-util.CharacterCountInString(b.Completions[prevSuggestion]), b)
+-	}
+-
+-	b.Replace(start, end, b.Completions[b.CurSuggestion])
+-	if len(b.Suggestions) > 1 {
+-		b.HasSuggestions = true
++	start := b.toByteLoc(b.GetActiveCursor().Loc)
++	end := start
++	if b.HasSuggestions && prevSuggestion >= 0 && prevSuggestion < len(b.Completions) {
++		start = b.completionStart
++		previous := strings.ReplaceAll(b.Completions[prevSuggestion], "\r\n", "\n")
++		end = advanceBytes(start, previous)
++	}
++
++	text := normalizeNewlines([]byte(b.Completions[b.CurSuggestion]))
++	if start != end || len(text) != 0 {
++		if b.Type.Readonly || !b.editHandler().replaceBytes([]Delta{{text, Loc(start), Loc(end)}}) {
++			b.CurSuggestion = prevSuggestion
++			return
++		}
+ 	}
++	b.completionStart = start
++	b.HasSuggestions = len(b.Suggestions) > 1
+ }
+ 
+ // GetWord gets the most recent word separated by any separator
+@@ -103,8 +109,7 @@ func (b *Buffer) GetArg() (string, int) {
+ 
+ // FileComplete autocompletes filenames
+ func FileComplete(b *Buffer) ([]string, []string) {
+-	c := b.GetActiveCursor()
+-	input, argstart := b.GetArg()
++	input, _ := b.GetArg()
+ 
+ 	sep := string(os.PathSeparator)
+ 	dirs := strings.Split(input, sep)
+@@ -144,7 +149,7 @@ func FileComplete(b *Buffer) ([]string, []string) {
+ 		} else {
+ 			complete = suggestions[i]
+ 		}
+-		completions[i] = util.SliceEndStr(complete, c.X-argstart)
++		completions[i] = strings.TrimPrefix(complete, input)
+ 	}
+ 
+ 	return completions, suggestions
+@@ -196,7 +201,7 @@ func BufferComplete(b *Buffer) ([]string, []string) {
+ 
+ 	completions := make([]string, len(suggestions))
+ 	for i := range suggestions {
+-		completions[i] = util.SliceEndStr(suggestions[i], c.X-argstart)
++		completions[i] = strings.TrimPrefix(suggestions[i], string(input))
+ 	}
+ 
+ 	return completions, suggestions
+diff --git a/internal/buffer/buffer.go b/internal/buffer/buffer.go
+index ce36988..59bacb5 100644
+--- a/internal/buffer/buffer.go
++++ b/internal/buffer/buffer.go
+@@ -14,11 +14,13 @@ import (
+ 	"strings"
+ 	"sync"
+ 	"time"
++	"unicode/utf8"
+ 
+ 	luar "layeh.com/gopher-luar"
+ 
+ 	dmp "github.com/sergi/go-diff/diffmatchpatch"
+ 	"github.com/zyedidia/micro/v2/internal/config"
++	"github.com/zyedidia/micro/v2/internal/grapheme"
+ 	ulua "github.com/zyedidia/micro/v2/internal/lua"
+ 	"github.com/zyedidia/micro/v2/internal/screen"
+ 	"github.com/zyedidia/micro/v2/internal/util"
+@@ -88,9 +90,10 @@ type SharedBuffer struct {
+ 
+ 	encoding encoding.Encoding
+ 
+-	Suggestions   []string
+-	Completions   []string
+-	CurSuggestion int
++	Suggestions     []string
++	Completions     []string
++	CurSuggestion   int
++	completionStart byteLoc
+ 
+ 	Messages []*Message
+ 
+@@ -132,13 +135,6 @@ func (b *SharedBuffer) insert(pos Loc, value []byte) {
+ 	b.MarkModified(pos.Y, pos.Y+inslines)
+ }
+ 
+-func (b *SharedBuffer) remove(start, end Loc) []byte {
+-	b.HasSuggestions = false
+-	defer b.setModified()
+-	defer b.MarkModified(start.Y, end.Y)
+-	return b.LineArray.remove(start, end)
+-}
+-
+ func (b *SharedBuffer) setModified() {
+ 	if b.Type.Scratch {
+ 		return
+@@ -424,7 +420,7 @@ func NewBuffer(r io.Reader, size int64, path string, btype BufType, cmd Command)
+ 
+ 			b.LineArray = NewLineArray(uint64(size), ff, reader)
+ 		}
+-		b.EventHandler = NewEventHandler(b.SharedBuffer, b.cursors)
++		b.EventHandler = NewEventHandler(b.SharedBuffer)
+ 
+ 		// The last time this file was modified
+ 		b.UpdateModTime()
+@@ -459,6 +455,7 @@ func NewBuffer(r io.Reader, size int64, path string, btype BufType, cmd Command)
+ 	}
+ 
+ 	b.AddCursor(NewCursor(b, b.StartCursor))
++	b.EventHandler.active = b
+ 	b.GetActiveCursor().Relocate()
+ 
+ 	if cmd.SearchRegex != "" {
+@@ -516,6 +513,9 @@ func (b *Buffer) Close() {
+ 			copy(OpenBuffers[i:], OpenBuffers[i+1:])
+ 			OpenBuffers[len(OpenBuffers)-1] = nil
+ 			OpenBuffers = OpenBuffers[:len(OpenBuffers)-1]
++			if b.EventHandler.active == b {
++				b.EventHandler.active = nil
++			}
+ 			return
+ 		}
+ 	}
+@@ -555,24 +555,45 @@ func (b *Buffer) SetName(s string) {
+ 	b.name = s
+ }
+ 
+-// Insert inserts the given string of text at the start location
++// editHandler associates a shared edit with the view that initiated it.
++func (b *Buffer) editHandler() *EventHandler {
++	b.EventHandler.active = b
++	return b.EventHandler
++}
++
++// Insert inserts the given string of text at the start location.
+ func (b *Buffer) Insert(start Loc, text string) {
+ 	if !b.Type.Readonly {
+-		b.EventHandler.cursors = b.cursors
+-		b.EventHandler.active = b.curCursor
+-		b.EventHandler.Insert(start, text)
++		b.editHandler().Insert(start, text)
+ 	}
+ }
+ 
+-// Remove removes the characters between the start and end locations
++// Remove removes the characters between the start and end locations.
+ func (b *Buffer) Remove(start, end Loc) {
+ 	if !b.Type.Readonly {
+-		b.EventHandler.cursors = b.cursors
+-		b.EventHandler.active = b.curCursor
+-		b.EventHandler.Remove(start, end)
++		b.editHandler().Remove(start, end)
+ 	}
+ }
+ 
++func (b *Buffer) Replace(start, end Loc, text string) {
++	if !b.Type.Readonly {
++		b.editHandler().Replace(start, end, text)
++	}
++}
++
++func (b *Buffer) MultipleReplace(deltas []Delta) {
++	if !b.Type.Readonly {
++		b.editHandler().MultipleReplace(deltas)
++	}
++}
++
++func (b *Buffer) Undo() bool    { return b.editHandler().Undo() }
++func (b *Buffer) Redo() bool    { return b.editHandler().Redo() }
++func (b *Buffer) UndoOneEvent() { b.editHandler().UndoOneEvent() }
++func (b *Buffer) RedoOneEvent() { b.editHandler().RedoOneEvent() }
++
++func (b *Buffer) ApplyDiff(text string) { b.editHandler().ApplyDiff(text) }
++
+ // FileType returns the buffer's filetype
+ func (b *Buffer) FileType() string {
+ 	return b.Settings["filetype"].(string)
+@@ -614,7 +635,7 @@ func (b *Buffer) ReOpen() error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	b.EventHandler.ApplyDiff(txt)
++	b.ApplyDiff(txt)
+ 
+ 	err = b.UpdateModTime()
+ 	if !b.Settings["fastdirty"].(bool) {
+@@ -643,23 +664,18 @@ func (b *Buffer) DeselectCursors() {
+ 	}
+ }
+ 
+-// RuneAt returns the rune at a given location in the buffer
++// RuneAt returns the first rune of the cluster at loc.
+ func (b *Buffer) RuneAt(loc Loc) rune {
+ 	line := b.LineBytes(loc.Y)
+-	if len(line) > 0 {
+-		i := 0
+-		for len(line) > 0 {
+-			r, _, size := util.DecodeCharacter(line)
+-			line = line[size:]
+-
+-			if i == loc.X {
+-				return r
+-			}
+-
+-			i++
+-		}
++	if loc.X < 0 {
++		return '\n'
+ 	}
+-	return '\n'
++	pos := grapheme.ByteIndex(line, loc.X)
++	if pos == len(line) {
++		return '\n'
++	}
++	r, _ := utf8.DecodeRune(line[pos:])
++	return r
+ }
+ 
+ // WordAt returns the word around a given location in the buffer
+@@ -1030,15 +1046,11 @@ func (b *Buffer) IndentString(tabsize int) string {
+ // SetCursors resets this buffer's cursors to a new list
+ func (b *Buffer) SetCursors(c []*Cursor) {
+ 	b.cursors = c
+-	b.EventHandler.cursors = b.cursors
+-	b.EventHandler.active = b.curCursor
+ }
+ 
+ // AddCursor adds a new cursor to the list
+ func (b *Buffer) AddCursor(c *Cursor) {
+ 	b.cursors = append(b.cursors, c)
+-	b.EventHandler.cursors = b.cursors
+-	b.EventHandler.active = b.curCursor
+ 	b.UpdateCursors()
+ }
+ 
+@@ -1093,14 +1105,10 @@ func (b *Buffer) MergeCursors() {
+ 	if b.curCursor >= len(b.cursors) {
+ 		b.curCursor = len(b.cursors) - 1
+ 	}
+-	b.EventHandler.cursors = b.cursors
+-	b.EventHandler.active = b.curCursor
+ }
+ 
+ // UpdateCursors updates all the cursors indices
+ func (b *Buffer) UpdateCursors() {
+-	b.EventHandler.cursors = b.cursors
+-	b.EventHandler.active = b.curCursor
+ 	for i, c := range b.cursors {
+ 		c.Num = i
+ 	}
+@@ -1173,11 +1181,21 @@ var BracePairs = [][2]rune{
+ 	{'[', ']'},
+ }
+ 
++func clusterRunes(line []byte) []rune {
++	var runes []rune
++	clusters := grapheme.NewIterator(line)
++	for clusters.Next() {
++		r, _ := clusters.Runes()
++		runes = append(runes, r)
++	}
++	return runes
++}
++
+ func (b *Buffer) findMatchingBrace(braceType [2]rune, start Loc, char rune) (Loc, bool) {
+ 	var i int
+ 	if char == braceType[0] {
+ 		for y := start.Y; y < b.LinesNum(); y++ {
+-			l := []rune(string(b.LineBytes(y)))
++			l := clusterRunes(b.LineBytes(y))
+ 			xInit := 0
+ 			if y == start.Y {
+ 				xInit = start.X
+@@ -1196,7 +1214,7 @@ func (b *Buffer) findMatchingBrace(braceType [2]rune, start Loc, char rune) (Loc
+ 		}
+ 	} else if char == braceType[1] {
+ 		for y := start.Y; y >= 0; y-- {
+-			l := []rune(string(b.lines[y].data))
++			l := clusterRunes(b.LineBytes(y))
+ 			xInit := len(l) - 1
+ 			if y == start.Y {
+ 				xInit = start.X
+@@ -1223,38 +1241,21 @@ func (b *Buffer) findMatchingBrace(braceType [2]rune, start Loc, char rune) (Loc
+ // for given starting location but it was found for the location one character left
+ // of it. The third returned value is true if the matching brace was found at all.
+ func (b *Buffer) FindMatchingBrace(start Loc) (Loc, bool, bool) {
+-	// TODO: maybe can be more efficient with utf8 package
+-	curLine := []rune(string(b.LineBytes(start.Y)))
+-
+-	// first try to find matching brace for the given location (it has higher priority)
+-	if start.X >= 0 && start.X < len(curLine) {
+-		startChar := curLine[start.X]
+-
+-		for _, bp := range BracePairs {
+-			if startChar == bp[0] || startChar == bp[1] {
+-				mb, found := b.findMatchingBrace(bp, start, startChar)
+-				if found {
+-					return mb, false, true
+-				}
++	find := func(loc Loc) (Loc, bool) {
++		r := b.RuneAt(loc)
++		for _, pair := range BracePairs {
++			if r == pair[0] || r == pair[1] {
++				return b.findMatchingBrace(pair, loc, r)
+ 			}
+ 		}
++		return loc, false
++	}
++	if match, found := find(start); found {
++		return match, false, true
+ 	}
+-
+ 	if b.Settings["matchbraceleft"].(bool) {
+-		// failed to find matching brace for the given location, so try to find matching
+-		// brace for the location one character left of it
+-		if start.X-1 >= 0 && start.X-1 < len(curLine) {
+-			leftChar := curLine[start.X-1]
+-			left := Loc{start.X - 1, start.Y}
+-
+-			for _, bp := range BracePairs {
+-				if leftChar == bp[0] || leftChar == bp[1] {
+-					mb, found := b.findMatchingBrace(bp, left, leftChar)
+-					if found {
+-						return mb, true, true
+-					}
+-				}
+-			}
++		if match, found := find(Loc{start.X - 1, start.Y}); found {
++			return match, true, true
+ 		}
+ 	}
+ 
+@@ -1265,29 +1266,23 @@ func (b *Buffer) FindMatchingBrace(start Loc) (Loc, bool, bool) {
+ func (b *Buffer) Retab() {
+ 	toSpaces := b.Settings["tabstospaces"].(bool)
+ 	tabsize := util.IntOpt(b.Settings["tabsize"])
++	spaces := bytes.Repeat([]byte{' '}, tabsize)
++	tab := []byte{'\t'}
+ 
++	var deltas []Delta
+ 	for i := 0; i < b.LinesNum(); i++ {
+-		l := b.LineBytes(i)
+-
+-		ws := util.GetLeadingWhitespace(l)
+-		if len(ws) != 0 {
+-			if toSpaces {
+-				ws = bytes.ReplaceAll(ws, []byte{'\t'}, bytes.Repeat([]byte{' '}, tabsize))
+-			} else {
+-				ws = bytes.ReplaceAll(ws, bytes.Repeat([]byte{' '}, tabsize), []byte{'\t'})
+-			}
++		ws := util.GetLeadingWhitespace(b.LineBytes(i))
++		var replacement []byte
++		if toSpaces {
++			replacement = bytes.ReplaceAll(ws, tab, spaces)
++		} else {
++			replacement = bytes.ReplaceAll(ws, spaces, tab)
++		}
++		if !bytes.Equal(ws, replacement) {
++			deltas = append(deltas, Delta{replacement, Loc{0, i}, Loc{len(ws), i}})
+ 		}
+-
+-		l = bytes.TrimLeft(l, " \t")
+-
+-		b.Lock()
+-		b.lines[i].data = append(ws, l...)
+-		b.Unlock()
+-
+-		b.MarkModified(i, i)
+ 	}
+-
+-	b.setModified()
++	b.MultipleReplace(deltas)
+ }
+ 
+ // ParseCursorLocation turns a cursor location like 10:5 (LINE:COL)
+@@ -1321,7 +1316,7 @@ func (b *Buffer) Line(i int) string {
+ }
+ 
+ func (b *Buffer) Write(bytes []byte) (n int, err error) {
+-	b.EventHandler.InsertBytes(b.End(), bytes)
++	b.editHandler().InsertBytes(b.End(), bytes)
+ 	return len(bytes), nil
+ }
+ 
+@@ -1464,7 +1459,7 @@ func (b *Buffer) SearchMatch(pos Loc) bool {
+ 
+ // WriteLog writes a string to the log buffer
+ func WriteLog(s string) {
+-	LogBuf.EventHandler.Insert(LogBuf.End(), s)
++	LogBuf.editHandler().Insert(LogBuf.End(), s)
+ }
+ 
+ // GetLogBuf returns the log buffer
+diff --git a/internal/buffer/cursor.go b/internal/buffer/cursor.go
+index f6eb91a..7aa44b2 100644
+--- a/internal/buffer/cursor.go
++++ b/internal/buffer/cursor.go
+@@ -29,7 +29,7 @@ type Cursor struct {
+ 	// different from the line in the buffer.
+ 	LastWrappedVisualX int
+ 
+-	// The current selection as a range of character numbers (inclusive)
++	// The current selection as a half-open range of grapheme positions.
+ 	CurSelection [2]Loc
+ 	// The original selection as a range of character numbers
+ 	// This is used for line and word selection where it is necessary
+@@ -172,17 +172,27 @@ func (c *Cursor) HasSelection() bool {
+ 	return c.CurSelection[0] != c.CurSelection[1]
+ }
+ 
+-// DeleteSelection deletes the currently selected text
++// DeleteSelection deletes the currently selected text.
+ func (c *Cursor) DeleteSelection() {
+-	if c.CurSelection[0].GreaterThan(c.CurSelection[1]) {
+-		c.buf.Remove(c.CurSelection[1], c.CurSelection[0])
+-		c.Loc = c.CurSelection[1]
+-	} else if !c.HasSelection() {
++	if c.HasSelection() {
++		c.ReplaceSelection("")
++	}
++}
++
++// ReplaceSelection replaces the selected text with text, or inserts text at
++// the caret when there is no selection.
++func (c *Cursor) ReplaceSelection(text string) {
++	if !c.HasSelection() {
++		c.buf.Insert(c.Loc, text)
+ 		return
+-	} else {
+-		c.buf.Remove(c.CurSelection[0], c.CurSelection[1])
+-		c.Loc = c.CurSelection[0]
+ 	}
++	start, end := c.CurSelection[0], c.CurSelection[1]
++	if end.LessThan(start) {
++		start, end = end, start
++	}
++
++	c.buf.Replace(start, end, text)
++	c.GotoLoc(c.CurSelection[0])
+ }
+ 
+ // Deselect closes the cursor's current selection
+@@ -599,26 +609,9 @@ func (c *Cursor) SubWordLeft() {
+ 	}
+ }
+ 
+-// RuneUnder returns the rune under the given x position
++// RuneUnder returns the first rune of the cluster at column x.
+ func (c *Cursor) RuneUnder(x int) rune {
+-	line := c.buf.LineBytes(c.Y)
+-	if len(line) == 0 || x >= util.CharacterCount(line) {
+-		return '\n'
+-	} else if x < 0 {
+-		x = 0
+-	}
+-	i := 0
+-	for len(line) > 0 {
+-		r, _, size := util.DecodeCharacter(line)
+-		line = line[size:]
+-
+-		if i == x {
+-			return r
+-		}
+-
+-		i++
+-	}
+-	return '\n'
++	return c.buf.RuneAt(Loc{util.Max(0, x), c.Y})
+ }
+ 
+ func (c *Cursor) StoreVisualX() {
+diff --git a/internal/buffer/eventhandler.go b/internal/buffer/eventhandler.go
+index e739f25..babde2e 100644
+--- a/internal/buffer/eventhandler.go
++++ b/internal/buffer/eventhandler.go
+@@ -2,7 +2,11 @@ package buffer
+ 
+ import (
+ 	"bytes"
++	"sort"
++	"strings"
+ 	"time"
++	"unicode"
++	"unicode/utf8"
+ 
+ 	dmp "github.com/sergi/go-diff/diffmatchpatch"
+ 	"github.com/zyedidia/micro/v2/internal/config"
+@@ -32,6 +36,13 @@ type TextEvent struct {
+ 	EventType int
+ 	Deltas    []Delta
+ 	Time      time.Time
++
++	// Before execution, deltas use grapheme positions. The undo and redo
++	// stacks store byte ranges so they can address text inside a cluster.
++	// Older saved histories omit this field and use the old character indexes.
++	BytePositions bool
++
++	origin *Cursor
+ }
+ 
+ // A Delta is a change to the buffer
+@@ -41,216 +52,357 @@ type Delta struct {
+ 	End   Loc
+ }
+ 
+-// DoTextEvent runs a text event
+-func (eh *EventHandler) DoTextEvent(t *TextEvent, useUndo bool) {
+-	oldl := eh.buf.LinesNum()
++// EventHandler executes text manipulations and allows undoing and redoing.
++type EventHandler struct {
++	buf       *SharedBuffer
++	active    *Buffer
++	UndoStack *TEStack
++	RedoStack *TEStack
++}
++
++func NewEventHandler(buf *SharedBuffer) *EventHandler {
++	return &EventHandler{buf: buf, UndoStack: new(TEStack), RedoStack: new(TEStack)}
++}
++
++func (eh *EventHandler) activeCursor() *Cursor {
++	if eh.active == nil || len(eh.active.cursors) == 0 {
++		return nil
++	}
++	return eh.active.GetActiveCursor()
++}
+ 
+-	if useUndo {
+-		eh.Execute(t)
+-	} else {
+-		ExecuteTextEvent(t, eh.buf)
++func (eh *EventHandler) newEvent(eventType int, deltas []Delta) *TextEvent {
++	t := &TextEvent{C: Cursor{Num: -1}, EventType: eventType, Deltas: deltas, Time: time.Now()}
++	if c := eh.activeCursor(); c != nil {
++		t.C = *c
++		t.origin = c
+ 	}
++	return t
++}
+ 
+-	if len(t.Deltas) != 1 {
++// ApplyDiff transforms the buffer into text while retaining undo history and
++// cursor positions in the unchanged parts of the buffer.
++func (eh *EventHandler) ApplyDiff(text string) {
++	last := eh.buf.LinesNum() - 1
++	end := byteLoc{len(eh.buf.LineBytes(last)), last}
++	old := string(eh.buf.substrBytes(byteLoc{}, end))
++	text = strings.ReplaceAll(text, "\r\n", "\n")
++	if old == text {
++		return
++	}
++	// DiffMatchPatch works on runes. Use a single exact edit if converting
++	// either string to runes would change its bytes.
++	if !utf8.ValidString(old) || !utf8.ValidString(text) {
++		eh.replaceBytes([]Delta{{[]byte(text), Loc{}, Loc(end)}})
+ 		return
+ 	}
+ 
+-	text := t.Deltas[0].Text
+-	start := t.Deltas[0].Start
+-	lastnl := -1
+-	var endX int
+-	var textX int
+-	if t.EventType == TextEventInsert {
+-		linecount := eh.buf.LinesNum() - oldl
+-		textcount := util.CharacterCount(text)
+-		lastnl = bytes.LastIndex(text, []byte{'\n'})
+-		if lastnl >= 0 {
+-			endX = util.CharacterCount(text[lastnl+1:])
+-			textX = endX
+-		} else {
+-			endX = start.X + textcount
+-			textX = textcount
++	var deltas []Delta
++	oldPos := byteLoc{}
++	var change *Delta
++	for _, diff := range dmp.New().DiffMain(old, text, false) {
++		if diff.Type == dmp.DiffEqual {
++			oldPos = advanceBytes(oldPos, diff.Text)
++			change = nil
++			continue
+ 		}
+-		t.Deltas[0].End = clamp(Loc{endX, start.Y + linecount}, eh.buf.LineArray)
+-	}
+-	end := t.Deltas[0].End
+-
+-	for _, c := range eh.cursors {
+-		move := func(loc Loc) Loc {
+-			if t.EventType == TextEventInsert {
+-				if start.Y != loc.Y && loc.GreaterThan(start) {
+-					loc.Y += end.Y - start.Y
+-				} else if loc.Y == start.Y && loc.GreaterEqual(start) {
+-					loc.Y += end.Y - start.Y
+-					if lastnl >= 0 {
+-						loc.X += textX - start.X
+-					} else {
+-						loc.X += textX
+-					}
+-				}
+-				return loc
+-			} else {
+-				if loc.Y != end.Y && loc.GreaterThan(end) {
+-					loc.Y -= end.Y - start.Y
+-				} else if loc.Y == end.Y && loc.GreaterEqual(end) {
+-					loc = loc.MoveLA(-DiffLA(start, end, eh.buf.LineArray), eh.buf.LineArray)
+-				}
+-				return loc
+-			}
++		if change == nil {
++			deltas = append(deltas, Delta{Start: Loc(oldPos), End: Loc(oldPos)})
++			change = &deltas[len(deltas)-1]
++		}
++		if diff.Type == dmp.DiffInsert {
++			change.Text = append(change.Text, diff.Text...)
++		} else {
++			oldPos = advanceBytes(oldPos, diff.Text)
++			change.End = Loc(oldPos)
+ 		}
+-		c.Loc = move(c.Loc)
+-		c.CurSelection[0] = move(c.CurSelection[0])
+-		c.CurSelection[1] = move(c.CurSelection[1])
+-		c.OrigSelection[0] = move(c.OrigSelection[0])
+-		c.OrigSelection[1] = move(c.OrigSelection[1])
+-		c.Relocate()
+-		c.StoreVisualX()
+ 	}
++	eh.replaceBytes(deltas)
++}
+ 
+-	if useUndo {
+-		eh.updateTrailingWs(t)
++func advanceBytes(pos byteLoc, text string) byteLoc {
++	if last := strings.LastIndexByte(text, '\n'); last >= 0 {
++		return byteLoc{len(text) - last - 1, pos.Y + strings.Count(text, "\n")}
+ 	}
++	return byteLoc{pos.X + len(text), pos.Y}
+ }
+ 
+-// ExecuteTextEvent runs a text event
+-func ExecuteTextEvent(t *TextEvent, buf *SharedBuffer) {
+-	if t.EventType == TextEventInsert {
+-		for _, d := range t.Deltas {
+-			buf.insert(d.Start, d.Text)
+-		}
+-	} else if t.EventType == TextEventRemove {
+-		for i, d := range t.Deltas {
+-			t.Deltas[i].Text = buf.remove(d.Start, d.End)
+-		}
+-	} else if t.EventType == TextEventReplace {
+-		for i, d := range t.Deltas {
+-			t.Deltas[i].Text = buf.remove(d.Start, d.End)
+-			buf.insert(d.Start, d.Text)
+-			t.Deltas[i].Start = d.Start
+-			t.Deltas[i].End = Loc{d.Start.X + util.CharacterCount(d.Text), d.Start.Y}
+-		}
+-		for i, j := 0, len(t.Deltas)-1; i < j; i, j = i+1, j-1 {
+-			t.Deltas[i], t.Deltas[j] = t.Deltas[j], t.Deltas[i]
+-		}
++func (eh *EventHandler) Insert(start Loc, text string) {
++	if text != "" {
++		eh.insertText(start, []byte(text))
+ 	}
+ }
+ 
+-// UndoTextEvent undoes a text event
+-func (eh *EventHandler) UndoTextEvent(t *TextEvent) {
+-	t.EventType = -t.EventType
+-	eh.DoTextEvent(t, false)
++func (eh *EventHandler) InsertBytes(start Loc, text []byte) {
++	if len(text) != 0 {
++		eh.insertText(start, append([]byte(nil), text...))
++	}
+ }
+ 
+-// EventHandler executes text manipulations and allows undoing and redoing
+-type EventHandler struct {
+-	buf       *SharedBuffer
+-	cursors   []*Cursor
+-	active    int
+-	UndoStack *TEStack
+-	RedoStack *TEStack
++func (eh *EventHandler) insertText(start Loc, text []byte) {
++	eh.Execute(eh.newEvent(TextEventInsert, []Delta{{text, start, start}}))
++}
++
++func (eh *EventHandler) Remove(start, end Loc) {
++	if end.LessThan(start) {
++		start, end = end, start
++	}
++	if start != end {
++		eh.Execute(eh.newEvent(TextEventRemove, []Delta{{nil, start, end}}))
++	}
+ }
+ 
+-// NewEventHandler returns a new EventHandler
+-func NewEventHandler(buf *SharedBuffer, cursors []*Cursor) *EventHandler {
+-	eh := new(EventHandler)
+-	eh.UndoStack = new(TEStack)
+-	eh.RedoStack = new(TEStack)
+-	eh.buf = buf
+-	eh.cursors = cursors
+-	return eh
++// MultipleReplace replaces nonoverlapping ranges in the current buffer.
++func (eh *EventHandler) MultipleReplace(deltas []Delta) {
++	eh.Execute(eh.newEvent(TextEventReplace, deltas))
+ }
+ 
+-// ApplyDiff takes a string and runs the necessary insertion and deletion events to make
+-// the buffer equal to that string
+-// This means that we can transform the buffer into any string and still preserve undo/redo
+-// through insert and delete events
+-func (eh *EventHandler) ApplyDiff(new string) {
+-	differ := dmp.New()
+-	diff := differ.DiffMain(string(eh.buf.Bytes()), new, false)
+-	loc := eh.buf.Start()
+-	for _, d := range diff {
+-		if d.Type == dmp.DiffDelete {
+-			eh.Remove(loc, loc.MoveLA(util.CharacterCountInString(d.Text), eh.buf.LineArray))
+-		} else {
+-			if d.Type == dmp.DiffInsert {
+-				eh.Insert(loc, d.Text)
++func (eh *EventHandler) Replace(start, end Loc, text string) {
++	if end.LessThan(start) {
++		start, end = end, start
++	}
++	switch {
++	case start == end:
++		eh.Insert(start, text)
++	case text == "":
++		eh.Remove(start, end)
++	default:
++		// An editing replacement has the affinity of a deletion followed
++		// by typing at the splice, with a single final snap and undo step.
++		eh.MultipleReplace([]Delta{{nil, start, end}, {[]byte(text), start, start}})
++	}
++}
++
++// replaceBytes executes replacements whose ranges are already byte offsets in
++// the current buffer, as produced by a diff or a regexp.
++func (eh *EventHandler) replaceBytes(deltas []Delta) bool {
++	t := eh.newEvent(TextEventReplace, deltas)
++	t.BytePositions = true
++	return eh.execute(t)
++}
++
++// Execute runs a new event and records the exact inverse in the undo stack.
++func (eh *EventHandler) Execute(t *TextEvent) {
++	eh.execute(t)
++}
++
++func (eh *EventHandler) execute(t *TextEvent) bool {
++	if len(t.Deltas) == 0 {
++		return false
++	}
++	allowed, err := config.RunPluginFnBool(nil, "onBeforeTextEvent", luar.New(ulua.L, eh.buf), luar.New(ulua.L, t))
++	if err != nil {
++		screen.TermMessage(err)
++	}
++	if !allowed {
++		return false
++	}
++
++	if !t.BytePositions {
++		for i, d := range t.Deltas {
++			d.Start = Loc(eh.buf.toByteLoc(d.Start))
++			d.End = Loc(eh.buf.toByteLoc(d.End))
++			switch t.EventType {
++			case TextEventInsert:
++				d.End = d.Start
++			case TextEventRemove:
++				d.Text = nil
+ 			}
+-			loc = loc.MoveLA(util.CharacterCountInString(d.Text), eh.buf.LineArray)
++			d.Text = normalizeNewlines(d.Text)
++			t.Deltas[i] = d
+ 		}
++		t.BytePositions = true
++	}
++	// Apply edits from the end so pending ranges keep their byte offsets.
++	if len(t.Deltas) > 1 {
++		sort.SliceStable(t.Deltas, func(i, j int) bool {
++			return t.Deltas[i].Start.GreaterThan(t.Deltas[j].Start)
++		})
+ 	}
++
++	single := t.Deltas[0]
++	addedAfterWs := t.EventType == TextEventInsert &&
++		util.HasTrailingWhitespace(eh.buf.LineBytes(single.Start.Y)[:single.Start.X])
++
++	if !eh.apply(t, false) {
++		return false
++	}
++	if len(t.Deltas) == 1 {
++		eh.updateTrailingWs(t.EventType, single, t.Deltas[0], addedAfterWs)
++	}
++	if eh.RedoStack.Len() > 0 {
++		eh.RedoStack = new(TEStack)
++	}
++	eh.UndoStack.Push(t)
++	return true
+ }
+ 
+-// Insert creates an insert text event and executes it
+-func (eh *EventHandler) Insert(start Loc, textStr string) {
+-	text := []byte(textStr)
+-	eh.InsertBytes(start, text)
++type cursorPositions struct {
++	cursor *Cursor
++	caret  byteLoc
++	cur    [2]byteLoc
++	orig   [2]byteLoc
+ }
+ 
+-// InsertBytes creates an insert text event and executes it
+-func (eh *EventHandler) InsertBytes(start Loc, text []byte) {
+-	if len(text) == 0 {
+-		return
++func (eh *EventHandler) cursorPositions() []cursorPositions {
++	var positions []cursorPositions
++	add := func(b *Buffer) {
++		for _, c := range b.cursors {
++			positions = append(positions, cursorPositions{
++				c, eh.buf.toByteLoc(c.Loc),
++				[2]byteLoc{eh.buf.toByteLoc(c.CurSelection[0]), eh.buf.toByteLoc(c.CurSelection[1])},
++				[2]byteLoc{eh.buf.toByteLoc(c.OrigSelection[0]), eh.buf.toByteLoc(c.OrigSelection[1])},
++			})
++		}
++	}
++	if eh.active != nil {
++		add(eh.active)
+ 	}
+-	start = clamp(start, eh.buf.LineArray)
+-	e := &TextEvent{
+-		C:         *eh.cursors[eh.active],
+-		EventType: TextEventInsert,
+-		Deltas:    []Delta{{text, start, Loc{0, 0}}},
+-		Time:      time.Now(),
++	for _, b := range OpenBuffers {
++		if b != eh.active && b.SharedBuffer == eh.buf {
++			add(b)
++		}
+ 	}
+-	eh.DoTextEvent(e, true)
++	return positions
+ }
+ 
+-// Remove creates a remove text event and executes it
+-func (eh *EventHandler) Remove(start, end Loc) {
+-	if start == end {
+-		return
++// afterEdit keeps the position attached to the surviving bytes. Insertions
++// at the position move it past the inserted bytes, and deletions containing
++// it collapse it to the splice. The caller snaps to a cluster after all edits.
++func (p byteLoc) afterEdit(start, end, insertedEnd byteLoc) byteLoc {
++	if Loc(p).LessThan(Loc(start)) {
++		return p
++	}
++	if Loc(p).LessThan(Loc(end)) {
++		return start
+ 	}
+-	start = clamp(start, eh.buf.LineArray)
+-	end = clamp(end, eh.buf.LineArray)
+-	e := &TextEvent{
+-		C:         *eh.cursors[eh.active],
+-		EventType: TextEventRemove,
+-		Deltas:    []Delta{{[]byte{}, start, end}},
+-		Time:      time.Now(),
++	if p.Y == end.Y {
++		p.X += insertedEnd.X - end.X
+ 	}
+-	eh.DoTextEvent(e, true)
++	p.Y += insertedEnd.Y - end.Y
++	return p
+ }
+ 
+-// MultipleReplace creates an multiple insertions executes them
+-func (eh *EventHandler) MultipleReplace(deltas []Delta) {
+-	e := &TextEvent{
+-		C:         *eh.cursors[eh.active],
+-		EventType: TextEventReplace,
+-		Deltas:    deltas,
+-		Time:      time.Now(),
++// apply executes deltas in order and reverses them in place for the next
++// undo or redo. Each inverse addresses exactly the bytes that were inserted.
++func (eh *EventHandler) apply(t *TextEvent, legacy bool) bool {
++	// Backups and syntax highlighting should see the complete text event.
++	eh.buf.Lock()
++	positions := eh.cursorPositions()
++	first, last := eh.buf.LinesNum(), -1
++	for i, d := range t.Deltas {
++		if legacy {
++			d.Start = Loc(eh.legacyByteLoc(d.Start))
++			d.End = Loc(eh.legacyByteLoc(d.End))
++			switch t.EventType {
++			case TextEventInsert:
++				d.End = d.Start
++				d.Text = normalizeNewlines(d.Text)
++			case TextEventRemove:
++				d.Text = nil
++			default:
++				d.Text = normalizeNewlines(d.Text)
++			}
++		}
++		start, end := byteLoc(d.Start), byteLoc(d.End)
++		if start == end && len(d.Text) == 0 {
++			t.Deltas[i] = d
++			continue
++		}
++		removed, insertedEnd := eh.buf.replaceBytes(start, end, d.Text)
++		t.Deltas[i] = Delta{removed, d.Start, Loc(insertedEnd)}
++
++		for i := range positions {
++			p := &positions[i]
++			p.caret = p.caret.afterEdit(start, end, insertedEnd)
++			for j := range p.cur {
++				p.cur[j] = p.cur[j].afterEdit(start, end, insertedEnd)
++				p.orig[j] = p.orig[j].afterEdit(start, end, insertedEnd)
++			}
++		}
++
++		first = util.Min(first, start.Y)
++		if last >= end.Y {
++			last += insertedEnd.Y - end.Y
++		}
++		last = util.Max(last, insertedEnd.Y)
+ 	}
+-	eh.Execute(e)
+-}
++	eh.buf.Unlock()
+ 
+-// Replace deletes from start to end and replaces it with the given string
+-func (eh *EventHandler) Replace(start, end Loc, replace string) {
+-	eh.Remove(start, end)
+-	eh.Insert(start, replace)
++	for i, j := 0, len(t.Deltas)-1; i < j; i, j = i+1, j-1 {
++		t.Deltas[i], t.Deltas[j] = t.Deltas[j], t.Deltas[i]
++	}
++	t.BytePositions = true
++	if last < 0 {
++		return false
++	}
++	for _, p := range positions {
++		c := p.cursor
++		c.Loc = eh.buf.fromByteLoc(p.caret)
++		for i := range p.cur {
++			c.CurSelection[i] = eh.buf.fromByteLoc(p.cur[i])
++			c.OrigSelection[i] = eh.buf.fromByteLoc(p.orig[i])
++		}
++		c.StoreVisualX()
++	}
++	eh.buf.HasSuggestions = false
++	eh.buf.MarkModified(first, last)
++	eh.buf.setModified()
++	return true
+ }
+ 
+-// Execute a textevent and add it to the undo stack
+-func (eh *EventHandler) Execute(t *TextEvent) {
+-	if eh.RedoStack.Len() > 0 {
+-		eh.RedoStack = new(TEStack)
++// legacyByteLoc reads the old indexes in histories saved before grapheme
++// positions were introduced. Each old character was a rune followed by marks.
++func (eh *EventHandler) legacyByteLoc(loc Loc) byteLoc {
++	loc.Y = util.Clamp(loc.Y, 0, eh.buf.LinesNum()-1)
++	line := eh.buf.LineBytes(loc.Y)
++	x := 0
++	for i := 0; i < loc.X && x < len(line); i++ {
++		_, size := utf8.DecodeRune(line[x:])
++		x += size
++		for x < len(line) {
++			r, size := utf8.DecodeRune(line[x:])
++			if !unicode.IsMark(r) {
++				break
++			}
++			x += size
++		}
+ 	}
+-	eh.UndoStack.Push(t)
++	return byteLoc{x, loc.Y}
++}
+ 
+-	b, err := config.RunPluginFnBool(nil, "onBeforeTextEvent", luar.New(ulua.L, eh.buf), luar.New(ulua.L, t))
+-	if err != nil {
+-		screen.TermMessage(err)
++func (eh *EventHandler) convertLegacyCursor(c *Cursor) {
++	c.Loc = eh.buf.fromByteLoc(eh.legacyByteLoc(c.Loc))
++	for i := range c.CurSelection {
++		c.CurSelection[i] = eh.buf.fromByteLoc(eh.legacyByteLoc(c.CurSelection[i]))
++		c.OrigSelection[i] = eh.buf.fromByteLoc(eh.legacyByteLoc(c.OrigSelection[i]))
+ 	}
++}
+ 
+-	if !b {
+-		return
++func (eh *EventHandler) restoreCursor(t *TextEvent) {
++	// In the current session the snapshot belongs to the view that made
++	// the edit. Saved history can be reopened in a different view.
++	view, index := eh.active, t.C.Num
++	if t.origin != nil {
++		view, index = t.C.buf, t.origin.Num
++		if view != eh.active {
++			view = nil
++			for _, b := range OpenBuffers {
++				if b == t.C.buf {
++					view = b
++					break
++				}
++			}
++		}
++	}
++	if view != nil && index >= 0 && index < len(view.cursors) {
++		c := view.cursors[index]
++		if t.origin != nil && c != t.origin {
++			return
++		}
++		c.Goto(t.C)
++		c.NewTrailingWsY = t.C.NewTrailingWsY
+ 	}
+-
+-	ExecuteTextEvent(t, eh.buf)
+ }
+ 
+ // Undo the first event in the undo stack. Returns false if the stack is empty.
+@@ -286,15 +438,13 @@ func (eh *EventHandler) UndoOneEvent() {
+ 	if t == nil {
+ 		return
+ 	}
+-	// Undo it
+-	// Modifies the text event
+-	eh.UndoTextEvent(t)
+-
+-	// Set the cursor in the right place
+-	if t.C.Num >= 0 && t.C.Num < len(eh.cursors) {
+-		eh.cursors[t.C.Num].Goto(t.C)
+-		eh.cursors[t.C.Num].NewTrailingWsY = t.C.NewTrailingWsY
++	legacy := !t.BytePositions
++	t.EventType = -t.EventType
++	eh.apply(t, legacy)
++	if legacy {
++		eh.convertLegacyCursor(&t.C)
+ 	}
++	eh.restoreCursor(t)
+ 
+ 	// Push it to the redo stack
+ 	eh.RedoStack.Push(t)
+@@ -332,68 +482,46 @@ func (eh *EventHandler) RedoOneEvent() {
+ 		return
+ 	}
+ 
+-	if t.C.Num >= 0 && t.C.Num < len(eh.cursors) {
+-		eh.cursors[t.C.Num].Goto(t.C)
+-		eh.cursors[t.C.Num].NewTrailingWsY = t.C.NewTrailingWsY
++	legacy := !t.BytePositions
++	if legacy {
++		eh.convertLegacyCursor(&t.C)
+ 	}
+-
+-	// Modifies the text event
+-	eh.UndoTextEvent(t)
++	eh.restoreCursor(t)
++	t.EventType = -t.EventType
++	eh.apply(t, legacy)
+ 
+ 	eh.UndoStack.Push(t)
+ }
+ 
+-// updateTrailingWs updates the cursor's trailing whitespace status after a text event
+-func (eh *EventHandler) updateTrailingWs(t *TextEvent) {
+-	if len(t.Deltas) != 1 {
++// updateTrailingWs updates the active cursor's trailing whitespace after an edit.
++func (eh *EventHandler) updateTrailingWs(eventType int, edit, inverse Delta, addedAfterWs bool) {
++	c := eh.activeCursor()
++	if c == nil {
+ 		return
+ 	}
+-	text := t.Deltas[0].Text
+-	start := t.Deltas[0].Start
+-	end := t.Deltas[0].End
+-
+-	c := eh.cursors[eh.active]
+-	isEol := func(loc Loc) bool {
+-		return loc.X == util.CharacterCount(eh.buf.LineBytes(loc.Y))
+-	}
+-	if t.EventType == TextEventInsert && c.Loc == end && isEol(end) {
+-		var addedTrailingWs bool
+-		addedAfterWs := false
+-		addedWsOnly := false
+-		if start.Y == end.Y {
+-			addedTrailingWs = util.HasTrailingWhitespace(text)
+-			addedWsOnly = util.IsBytesWhitespace(text)
+-			addedAfterWs = start.X > 0 && util.IsWhitespace(c.buf.RuneAt(Loc{start.X - 1, start.Y}))
+-		} else {
+-			lastnl := bytes.LastIndex(text, []byte{'\n'})
+-			addedTrailingWs = util.HasTrailingWhitespace(text[lastnl+1:])
+-		}
+-
+-		if addedTrailingWs && !(addedAfterWs && addedWsOnly) {
++	start, end := edit.Start, edit.End
++	atEol := c.X == util.CharacterCount(eh.buf.LineBytes(c.Y))
++
++	if eventType == TextEventInsert && atEol && c.Loc == eh.buf.fromByteLoc(byteLoc(inverse.End)) {
++		text := edit.Text
++		lastnl := bytes.LastIndexByte(text, '\n')
++		addedTrailingWs := util.HasTrailingWhitespace(text[lastnl+1:])
++		if addedTrailingWs && !(lastnl < 0 && addedAfterWs && util.IsBytesWhitespace(text)) {
+ 			c.NewTrailingWsY = c.Y
+ 		} else if !addedTrailingWs {
+ 			c.NewTrailingWsY = -1
+ 		}
+-	} else if t.EventType == TextEventRemove && c.Loc == start && isEol(start) {
+-		removedAfterWs := util.HasTrailingWhitespace(eh.buf.LineBytes(start.Y))
+-		var removedWsOnly bool
+-		if start.Y == end.Y {
+-			removedWsOnly = util.IsBytesWhitespace(text)
+-		} else {
+-			firstnl := bytes.Index(text, []byte{'\n'})
+-			removedWsOnly = util.IsBytesWhitespace(text[:firstnl])
++	} else if eventType == TextEventRemove && atEol && c.Loc == eh.buf.fromByteLoc(byteLoc(start)) {
++		removed := inverse.Text
++		if firstnl := bytes.IndexByte(removed, '\n'); firstnl >= 0 {
++			removed = removed[:firstnl]
+ 		}
+-
+-		if removedAfterWs && !removedWsOnly {
+-			c.NewTrailingWsY = c.Y
+-		} else if !removedAfterWs {
++		if !util.HasTrailingWhitespace(eh.buf.LineBytes(c.Y)) {
+ 			c.NewTrailingWsY = -1
++		} else if !util.IsBytesWhitespace(removed) {
++			c.NewTrailingWsY = c.Y
+ 		}
+-	} else if c.NewTrailingWsY != -1 && start.Y != end.Y && c.Loc.GreaterThan(start) &&
+-		((t.EventType == TextEventInsert && c.Y == c.NewTrailingWsY+(end.Y-start.Y)) ||
+-			(t.EventType == TextEventRemove && c.Y == c.NewTrailingWsY-(end.Y-start.Y))) {
+-		// The cursor still has its new trailingws
+-		// but its line number was shifted by insert or remove of lines above
+-		c.NewTrailingWsY = c.Y
++	} else if c.NewTrailingWsY >= 0 && c.NewTrailingWsY > end.Y {
++		c.NewTrailingWsY += inverse.End.Y - end.Y
+ 	}
+ }
+diff --git a/internal/buffer/line_array.go b/internal/buffer/line_array.go
+index b65213b..b1f1440 100644
+--- a/internal/buffer/line_array.go
++++ b/internal/buffer/line_array.go
+@@ -6,30 +6,27 @@ import (
+ 	"io"
+ 	"sync"
+ 
++	"github.com/zyedidia/micro/v2/internal/grapheme"
+ 	"github.com/zyedidia/micro/v2/internal/util"
+ 	"github.com/zyedidia/micro/v2/pkg/highlight"
+ )
+ 
+-// Finds the byte index of the nth rune in a byte slice
+-func runeToByteIndex(n int, txt []byte) int {
+-	if n == 0 {
+-		return 0
+-	}
+-
+-	count := 0
+-	i := 0
+-	for len(txt) > 0 {
+-		_, _, size := util.DecodeCharacter(txt)
+-
+-		txt = txt[size:]
+-		count += size
+-		i++
++// byteLoc identifies an exact byte position, which may be inside a cluster.
++type byteLoc Loc
+ 
+-		if i == n {
+-			break
+-		}
++func (la *LineArray) toByteLoc(pos Loc) byteLoc {
++	if pos.Y < 0 {
++		return byteLoc{}
+ 	}
+-	return count
++	if pos.Y >= la.LinesNum() {
++		y := la.LinesNum() - 1
++		return byteLoc{len(la.LineBytes(y)), y}
++	}
++	return byteLoc{grapheme.ByteIndex(la.LineBytes(pos.Y), pos.X), pos.Y}
++}
++
++func (la *LineArray) fromByteLoc(pos byteLoc) Loc {
++	return Loc{grapheme.CeilIndex(la.LineBytes(pos.Y), pos.X), pos.Y}
+ }
+ 
+ // A searchState contains the search match info for a single line
+@@ -200,34 +197,56 @@ func (la *LineArray) newlineBelow(y int) {
+ 	}
+ }
+ 
+-// Inserts a byte array at a given location
++// insert inserts text at a cluster boundary, normalizing pasted line endings.
+ func (la *LineArray) insert(pos Loc, value []byte) {
+ 	la.lock.Lock()
+ 	defer la.lock.Unlock()
+ 
+-	x, y := runeToByteIndex(pos.X, la.lines[pos.Y].data), pos.Y
+-	for i := 0; i < len(value); i++ {
+-		if value[i] == '\n' || (value[i] == '\r' && i < len(value)-1 && value[i+1] == '\n') {
+-			la.split(Loc{x, y})
+-			x = 0
+-			y++
++	start := la.toByteLoc(pos)
++	la.replaceBytes(start, start, normalizeNewlines(append([]byte(nil), value...)))
++}
+ 
+-			if value[i] == '\r' {
+-				i++
+-			}
++func normalizeNewlines(value []byte) []byte {
++	if bytes.Contains(value, []byte("\r\n")) {
++		return bytes.ReplaceAll(value, []byte("\r\n"), []byte("\n"))
++	}
++	return value
++}
+ 
+-			continue
++// insertBytes inserts text with internal LF line endings and returns its end.
++func (la *LineArray) insertBytes(pos byteLoc, value []byte) byteLoc {
++	for {
++		nl := bytes.IndexByte(value, '\n')
++		if nl < 0 {
++			la.insertLineText(pos, value)
++			pos.X += len(value)
++			return pos
+ 		}
+-		la.insertByte(Loc{x, y}, value[i])
+-		x++
++
++		la.insertLineText(pos, value[:nl])
++		pos.X += nl
++		la.split(pos)
++		pos = byteLoc{0, pos.Y + 1}
++		value = value[nl+1:]
+ 	}
+ }
+ 
+-// InsertByte inserts a byte at a given location
+-func (la *LineArray) insertByte(pos Loc, value byte) {
+-	la.lines[pos.Y].data = append(la.lines[pos.Y].data, 0)
+-	copy(la.lines[pos.Y].data[pos.X+1:], la.lines[pos.Y].data[pos.X:])
+-	la.lines[pos.Y].data[pos.X] = value
++func (la *LineArray) insertLineText(pos byteLoc, value []byte) {
++	la.replaceLineText(pos.Y, pos.X, pos.X, value)
++}
++
++func (la *LineArray) replaceLineText(y, from, to int, value []byte) {
++	line := la.lines[y].data
++	oldLen := len(line)
++	delta := len(value) - (to - from)
++	if delta > 0 {
++		line = append(line, make([]byte, delta)...)
++	}
++	if delta != 0 {
++		copy(line[from+len(value):], line[to:oldLen])
++	}
++	copy(line[from:], value)
++	la.lines[y].data = line[:oldLen+delta]
+ }
+ 
+ // joinLines joins the two lines a and b
+@@ -237,43 +256,47 @@ func (la *LineArray) joinLines(a, b int) {
+ }
+ 
+ // split splits a line at a given position
+-func (la *LineArray) split(pos Loc) {
++func (la *LineArray) split(pos byteLoc) {
+ 	la.newlineBelow(pos.Y)
+ 	la.lines[pos.Y+1].data = append(la.lines[pos.Y+1].data, la.lines[pos.Y].data[pos.X:]...)
+ 	la.lines[pos.Y+1].state = la.lines[pos.Y].state
+ 	la.lines[pos.Y].state = nil
+ 	la.lines[pos.Y].match = nil
+ 	la.lines[pos.Y+1].match = nil
+-	la.deleteToEnd(Loc{pos.X, pos.Y})
++	la.lines[pos.Y].data = la.lines[pos.Y].data[:pos.X]
+ }
+ 
+-// removes from start to end
++// remove removes text between two cluster boundaries.
+ func (la *LineArray) remove(start, end Loc) []byte {
+ 	la.lock.Lock()
+ 	defer la.lock.Unlock()
+ 
+-	sub := la.Substr(start, end)
+-	startX := runeToByteIndex(start.X, la.lines[start.Y].data)
+-	endX := runeToByteIndex(end.X, la.lines[end.Y].data)
++	removed, _ := la.replaceBytes(la.toByteLoc(start), la.toByteLoc(end), nil)
++	return removed
++}
++
++// replaceBytes splices exact bytes and returns the removed bytes and the end
++// of the inserted text. The caller holds the line array lock. The text uses
++// internal LF line endings.
++func (la *LineArray) replaceBytes(start, end byteLoc, text []byte) ([]byte, byteLoc) {
++	if start == end {
++		return nil, la.insertBytes(start, text)
++	}
++
++	removed := la.substrBytes(start, end)
+ 	if start.Y == end.Y {
+-		la.lines[start.Y].data = append(la.lines[start.Y].data[:startX], la.lines[start.Y].data[endX:]...)
++		if bytes.IndexByte(text, '\n') < 0 {
++			la.replaceLineText(start.Y, start.X, end.X, text)
++			return removed, byteLoc{start.X + len(text), start.Y}
++		}
++		la.replaceLineText(start.Y, start.X, end.X, nil)
+ 	} else {
+ 		la.deleteLines(start.Y+1, end.Y-1)
+-		la.deleteToEnd(Loc{startX, start.Y})
+-		la.deleteFromStart(Loc{endX - 1, start.Y + 1})
++		la.lines[start.Y].data = la.lines[start.Y].data[:start.X]
++		la.lines[start.Y+1].data = la.lines[start.Y+1].data[end.X:]
+ 		la.joinLines(start.Y, start.Y+1)
+ 	}
+-	return sub
+-}
+-
+-// deleteToEnd deletes from the end of a line to the position
+-func (la *LineArray) deleteToEnd(pos Loc) {
+-	la.lines[pos.Y].data = la.lines[pos.Y].data[:pos.X]
+-}
+-
+-// deleteFromStart deletes from the start of a line to the position
+-func (la *LineArray) deleteFromStart(pos Loc) {
+-	la.lines[pos.Y].data = la.lines[pos.Y].data[pos.X+1:]
++	return removed, la.insertBytes(start, text)
+ }
+ 
+ // deleteLine deletes the line number
+@@ -285,25 +308,23 @@ func (la *LineArray) deleteLines(y1, y2 int) {
+ 	la.lines = la.lines[:y1+copy(la.lines[y1:], la.lines[y2+1:])]
+ }
+ 
+-// Substr returns the string representation between two locations
++// Substr returns a copy of the text between two cluster boundaries.
+ func (la *LineArray) Substr(start, end Loc) []byte {
+-	startX := runeToByteIndex(start.X, la.lines[start.Y].data)
+-	endX := runeToByteIndex(end.X, la.lines[end.Y].data)
++	return la.substrBytes(la.toByteLoc(start), la.toByteLoc(end))
++}
++
++func (la *LineArray) substrBytes(start, end byteLoc) []byte {
+ 	if start.Y == end.Y {
+-		src := la.lines[start.Y].data[startX:endX]
+-		dest := make([]byte, len(src))
+-		copy(dest, src)
+-		return dest
++		return append([]byte{}, la.lines[start.Y].data[start.X:end.X]...)
+ 	}
+-	str := make([]byte, 0, len(la.lines[start.Y+1].data)*(end.Y-start.Y))
+-	str = append(str, la.lines[start.Y].data[startX:]...)
+-	str = append(str, '\n')
+-	for i := start.Y + 1; i <= end.Y-1; i++ {
+-		str = append(str, la.lines[i].data...)
++	var str []byte
++	str = append(str, la.lines[start.Y].data[start.X:]...)
++	for i := start.Y + 1; i < end.Y; i++ {
+ 		str = append(str, '\n')
++		str = append(str, la.lines[i].data...)
+ 	}
+-	str = append(str, la.lines[end.Y].data[:endX]...)
+-	return str
++	str = append(str, '\n')
++	return append(str, la.lines[end.Y].data[:end.X]...)
+ }
+ 
+ // LinesNum returns the number of lines in the buffer
+diff --git a/internal/buffer/loc.go b/internal/buffer/loc.go
+index d595780..79eea10 100644
+--- a/internal/buffer/loc.go
++++ b/internal/buffer/loc.go
+@@ -4,7 +4,7 @@ import (
+ 	"github.com/zyedidia/micro/v2/internal/util"
+ )
+ 
+-// Loc stores a location
++// Loc stores a line and grapheme cluster index.
+ type Loc struct {
+ 	X, Y int
+ }
+@@ -135,15 +135,14 @@ func (l Loc) Move(n int, buf *Buffer) Loc {
+ 	return l.MoveLA(n, buf.LineArray)
+ }
+ 
+-// ByteOffset is just like ToCharPos except it counts bytes instead of runes
++// ByteOffset returns the byte offset of pos with internal LF line endings.
+ func ByteOffset(pos Loc, buf *Buffer) int {
+-	x, y := pos.X, pos.Y
+-	loc := 0
+-	for i := 0; i < y; i++ {
++	bytePos := buf.toByteLoc(pos)
++	loc := bytePos.X
++	for i := 0; i < bytePos.Y; i++ {
+ 		// + 1 for the newline
+ 		loc += len(buf.Line(i)) + 1
+ 	}
+-	loc += len(buf.Line(y)[:x])
+ 	return loc
+ }
+ 
+diff --git a/internal/buffer/search.go b/internal/buffer/search.go
+index fd95f64..c6e487e 100644
+--- a/internal/buffer/search.go
++++ b/internal/buffer/search.go
+@@ -1,64 +1,68 @@
+ package buffer
+ 
+ import (
++	"bytes"
+ 	"regexp"
+ 	"unicode/utf8"
+ 
++	"github.com/zyedidia/micro/v2/internal/grapheme"
+ 	"github.com/zyedidia/micro/v2/internal/util"
+ )
+ 
+-// We want "^" and "$" to match only the beginning/end of a line, not the
+-// beginning/end of the search region if it is in the middle of a line.
+-// In that case we use padded regexps to require a rune before or after
+-// the match. (This also affects other empty-string patters like "\\b".)
+-// The following two flags indicate the padding used.
+-const (
+-	padStart = 1 << iota
+-	padEnd
+-)
+-
+-func findLineParams(b *Buffer, start, end Loc, i int, r *regexp.Regexp) ([]byte, int, int, *regexp.Regexp) {
+-	l := b.LineBytes(i)
+-	charpos := 0
+-	padMode := 0
+-
+-	if i == end.Y {
+-		nchars := util.CharacterCount(l)
+-		end.X = util.Clamp(end.X, 0, nchars)
+-		if end.X < nchars {
+-			l = util.SliceStart(l, end.X+1)
+-			padMode |= padEnd
+-		}
++// findInRange returns regexp match and submatch byte offsets in line.
++// Include one rune of context on either side of the range when available,
++// so anchors and word boundaries are evaluated relative to the actual line.
++func findInRange(r *regexp.Regexp, line []byte, from, to int) []int {
++	if from == 0 && to == len(line) {
++		return r.FindSubmatchIndex(line)
+ 	}
+ 
+-	if i == start.Y {
+-		nchars := util.CharacterCount(l)
+-		start.X = util.Clamp(start.X, 0, nchars)
+-		if start.X > 0 {
+-			charpos = start.X - 1
+-			l = util.SliceEnd(l, charpos)
+-			padMode |= padStart
+-		}
++	start, end := from, to
++	// Close a trailing regexp quote before adding the context pattern.
++	if re, err := regexp.Compile(r.String() + `\E`); err == nil {
++		r = re
++	}
++	pattern := "(?:" + r.String() + ")"
++	if from > 0 {
++		_, size := utf8.DecodeLastRune(line[:from])
++		start -= size
++		pattern = "." + pattern
++	}
++	if to < len(line) {
++		_, size := utf8.DecodeRune(line[to:])
++		end += size
++		pattern += "."
+ 	}
+ 
+-	if padMode != 0 {
+-		re, err := regexp.Compile(r.String() + `\E`)
+-		if err == nil {
+-			// r contains \Q without closing \E
+-			r = re
+-		}
+-
+-		if padMode == padStart {
+-			r = regexp.MustCompile(".(?:" + r.String() + ")")
+-		} else if padMode == padEnd {
+-			r = regexp.MustCompile("(?:" + r.String() + ").")
+-		} else {
+-			// padMode == padStart|padEnd
+-			r = regexp.MustCompile(".(?:" + r.String() + ").")
++	match := regexp.MustCompile(pattern).FindSubmatchIndex(line[start:end])
++	if match == nil {
++		return nil
++	}
++	for i, pos := range match {
++		if pos >= 0 {
++			match[i] = start + pos
+ 		}
+ 	}
++	if from != start {
++		_, size := utf8.DecodeRune(line[match[0]:])
++		match[0] += size
++	}
++	if to != end {
++		_, size := utf8.DecodeLastRune(line[:match[1]])
++		match[1] -= size
++	}
++	return match
++}
+ 
+-	return l, charpos, padMode, r
++func lineRange(line []byte, y int, start, end Loc) (int, int) {
++	from, to := 0, len(line)
++	if y == start.Y {
++		from = grapheme.ByteIndex(line, start.X)
++	}
++	if y == end.Y {
++		to = grapheme.ByteIndex(line, end.X)
++	}
++	return from, to
+ }
+ 
+ func (b *Buffer) findDown(r *regexp.Regexp, start, end Loc) ([2]Loc, bool) {
+@@ -77,24 +81,19 @@ func (b *Buffer) findDown(r *regexp.Regexp, start, end Loc) ([2]Loc, bool) {
+ 	}
+ 
+ 	for i := start.Y; i <= end.Y; i++ {
+-		l, charpos, padMode, rPadded := findLineParams(b, start, end, i, r)
+-
+-		match := rPadded.FindIndex(l)
+-
++		line := b.LineBytes(i)
++		from, to := lineRange(line, i, start, end)
++		match := findInRange(r, line, from, to)
+ 		if match != nil {
+-			if padMode&padStart != 0 {
+-				_, size := utf8.DecodeRune(l[match[0]:])
+-				match[0] += size
++			end := grapheme.CeilIndex(line, match[1])
++			start := end
++			if match[0] != match[1] {
++				start = grapheme.FloorIndex(line, match[0])
+ 			}
+-			if padMode&padEnd != 0 {
+-				_, size := utf8.DecodeLastRune(l[:match[1]])
+-				match[1] -= size
+-			}
+-			start := Loc{charpos + util.RunePos(l, match[0]), i}
+-			end := Loc{charpos + util.RunePos(l, match[1]), i}
+-			return [2]Loc{start, end}, true
++			return [2]Loc{{start, i}, {end, i}}, true
+ 		}
+ 	}
++
+ 	return [2]Loc{}, false
+ }
+ 
+@@ -202,46 +201,56 @@ func (b *Buffer) ReplaceRegex(start, end Loc, search *regexp.Regexp, replace []b
+ 	var deltas []Delta
+ 
+ 	for i := start.Y; i <= end.Y; i++ {
+-		l := b.LineBytes(i)
+-		charCount := util.CharacterCount(l)
+-		if (i == start.Y && start.X > 0) || (i == end.Y && end.X < charCount) {
+-			// This replacement code works in general, but it creates a separate
+-			// modification for each match. We only use it for the first and last
+-			// lines, which may use padded regexps
+-
+-			from := Loc{0, i}.Clamp(start, end)
+-			to := Loc{charCount, i}.Clamp(start, end)
+-			matches := b.findAll(search, from, to)
+-			found += len(matches)
+-
+-			for j := len(matches) - 1; j >= 0; j-- {
+-				// if we counted upwards, the different deltas would interfere
+-				match := matches[j]
+-				var newText []byte
+-				if captureGroups {
+-					newText = search.ReplaceAll(b.Substr(match[0], match[1]), replace)
+-				} else {
+-					newText = replace
+-				}
+-				deltas = append(deltas, Delta{newText, match[0], match[1]})
+-			}
++		line := b.LineBytes(i)
++		from, to := lineRange(line, i, start, end)
++		var matches [][]int
++		if from == 0 && to == len(line) {
++			matches = search.FindAllSubmatchIndex(line, -1)
+ 		} else {
+-			newLine := search.ReplaceAllFunc(l, func(in []byte) []byte {
+-				found++
+-				var result []byte
+-				if captureGroups {
+-					match := search.FindSubmatchIndex(in)
+-					result = search.Expand(result, replace, in, match)
+-				} else {
+-					result = replace
+-				}
+-				return result
+-			})
+-			deltas = append(deltas, Delta{newLine, Loc{0, i}, Loc{charCount, i}})
++			matches = findAllInRange(search, line, from, to)
++		}
++		found += len(matches)
++		for _, match := range matches {
++			newText := replace
++			if captureGroups {
++				newText = search.Expand(nil, replace, line, match)
++			}
++			newText = normalizeNewlines(newText)
++			if !bytes.Equal(line[match[0]:match[1]], newText) {
++				deltas = append(deltas, Delta{newText, Loc{match[0], i}, Loc{match[1], i}})
++			}
+ 		}
+ 	}
+ 
+-	b.MultipleReplace(deltas)
++	if !b.Type.Readonly {
++		b.editHandler().replaceBytes(deltas)
++	}
+ 
+ 	return found, util.CharacterCount(b.LineBytes(end.Y)) - charsEnd
+ }
++
++// findAllInRange uses the same context as findInRange and skips empty matches
++// that abut the previous match, as regexp.FindAllSubmatchIndex does.
++func findAllInRange(r *regexp.Regexp, line []byte, from, to int) [][]int {
++	var matches [][]int
++	previousEnd := -1
++	for from <= to {
++		match := findInRange(r, line, from, to)
++		if match == nil {
++			break
++		}
++		from = match[1]
++		if match[0] != match[1] || from != previousEnd {
++			matches = append(matches, match)
++		}
++		previousEnd = from
++		if match[0] == match[1] {
++			if from == to {
++				break
++			}
++			_, size := utf8.DecodeRune(line[from:])
++			from += size
++		}
++	}
++	return matches
++}
+diff --git a/internal/buffer/serialize.go b/internal/buffer/serialize.go
+index c765ca9..ec55bee 100644
+--- a/internal/buffer/serialize.go
++++ b/internal/buffer/serialize.go
+@@ -15,9 +15,10 @@ import (
+ // The SerializedBuffer holds the types that get serialized when a buffer is saved
+ // These are used for the savecursor and saveundo options
+ type SerializedBuffer struct {
+-	EventHandler *EventHandler
+-	Cursor       Loc
+-	ModTime      time.Time
++	EventHandler      *EventHandler
++	Cursor            Loc
++	ModTime           time.Time
++	GraphemePositions bool
+ }
+ 
+ // Serialize serializes the buffer to config.ConfigDir/buffers
+@@ -31,9 +32,10 @@ func (b *Buffer) Serialize() error {
+ 
+ 	var buf bytes.Buffer
+ 	err := gob.NewEncoder(&buf).Encode(SerializedBuffer{
+-		b.EventHandler,
+-		b.GetActiveCursor().Loc,
+-		b.ModTime,
++		EventHandler:      b.EventHandler,
++		Cursor:            b.GetActiveCursor().Loc,
++		ModTime:           b.ModTime,
++		GraphemePositions: true,
+ 	})
+ 	if err != nil {
+ 		return err
+@@ -74,14 +76,20 @@ func (b *Buffer) Unserialize() error {
+ 		}
+ 		if b.Settings["savecursor"].(bool) {
+ 			b.StartCursor = buffer.Cursor
++			if !buffer.GraphemePositions {
++				b.StartCursor = b.fromByteLoc(b.EventHandler.legacyByteLoc(b.StartCursor))
++			}
+ 		}
+ 
+ 		if b.Settings["saveundo"].(bool) {
+ 			// We should only use last time's eventhandler if the file wasn't modified by someone else in the meantime
+-			if b.ModTime == buffer.ModTime {
+-				b.EventHandler = buffer.EventHandler
+-				b.EventHandler.cursors = b.cursors
+-				b.EventHandler.buf = b.SharedBuffer
++			if b.ModTime == buffer.ModTime && buffer.EventHandler != nil && !b.Shared() {
++				if buffer.EventHandler.UndoStack != nil {
++					b.UndoStack = buffer.EventHandler.UndoStack
++				}
++				if buffer.EventHandler.RedoStack != nil {
++					b.RedoStack = buffer.EventHandler.RedoStack
++				}
+ 			}
+ 		}
+ 	}
+diff --git a/internal/display/bufwindow.go b/internal/display/bufwindow.go
+index 369ea35..24eb9e4 100644
+--- a/internal/display/bufwindow.go
++++ b/internal/display/bufwindow.go
+@@ -4,10 +4,10 @@ import (
+ 	"strconv"
+ 	"strings"
+ 
+-	runewidth "github.com/mattn/go-runewidth"
+ 	"github.com/micro-editor/tcell/v2"
+ 	"github.com/zyedidia/micro/v2/internal/buffer"
+ 	"github.com/zyedidia/micro/v2/internal/config"
++	"github.com/zyedidia/micro/v2/internal/grapheme"
+ 	"github.com/zyedidia/micro/v2/internal/screen"
+ 	"github.com/zyedidia/micro/v2/internal/util"
+ )
+@@ -179,8 +179,13 @@ func (w *BufWindow) getStartInfo(n, lineN int) ([]byte, int, int, *tcell.Style)
+ 	b := w.Buf.LineBytes(lineN)
+ 	curStyle := config.DefStyle
+ 	var s *tcell.Style
+-	for len(b) > 0 {
+-		r, _, size := util.DecodeCharacter(b)
++	if n == 0 {
++		return b, 0, 0, nil
++	}
++	clusters := grapheme.NewIterator(b)
++	for clusters.Next() {
++		r, _ := clusters.Runes()
++		start, _ := clusters.Positions()
+ 
+ 		curStyle, found := w.getStyle(curStyle, bloc)
+ 		if found {
+@@ -193,16 +198,15 @@ func (w *BufWindow) getStartInfo(n, lineN int) ([]byte, int, int, *tcell.Style)
+ 			ts := tabsize - (width % tabsize)
+ 			w = ts
+ 		default:
+-			w = runewidth.RuneWidth(r)
++			w = util.CharacterWidth(r)
+ 		}
+ 		if width+w > n {
+-			return b, n - width, bloc.X, s
++			return b[start:], n - width, bloc.X, s
+ 		}
+ 		width += w
+-		b = b[size:]
+ 		bloc.X++
+ 	}
+-	return b, n - width, bloc.X, s
++	return b[len(b):], n - width, bloc.X, s
+ }
+ 
+ // Clear resets all cells in this window to the default style
+@@ -246,10 +250,7 @@ func (w *BufWindow) Relocate() bool {
+ 	// horizontal relocation (scrolling)
+ 	if !b.Settings["softwrap"].(bool) {
+ 		cx := activeC.GetVisualX(false)
+-		rw := runewidth.RuneWidth(activeC.RuneUnder(activeC.X))
+-		if rw == 0 {
+-			rw = 1 // tab or newline
+-		}
++		rw := util.Min(util.CharacterWidth(activeC.RuneUnder(activeC.X)), w.bufWidth)
+ 
+ 		if cx < w.StartCol {
+ 			w.StartCol = cx
+@@ -432,7 +433,6 @@ func (w *BufWindow) displayBuffer() {
+ 	}
+ 
+ 	softwrap := b.Settings["softwrap"].(bool)
+-	wordwrap := softwrap && b.Settings["wordwrap"].(bool)
+ 
+ 	tabsize := util.IntOpt(b.Settings["tabsize"])
+ 	colorcolumn := util.IntOpt(b.Settings["colorcolumn"])
+@@ -706,102 +706,59 @@ func (w *BufWindow) displayBuffer() {
+ 			}
+ 		}
+ 
+-		type glyph struct {
+-			r     rune
+-			combc []rune
+-			style tcell.Style
+-			width int
+-		}
+-
+-		var word []glyph
+-		if wordwrap {
+-			word = make([]glyph, 0, w.bufWidth)
+-		} else {
+-			word = make([]glyph, 0, 1)
+-		}
+-		wordwidth := 0
+-
+-		totalwidth := w.StartCol - nColsBeforeStart
+-		for len(line) > 0 && vloc.X < maxWidth {
+-			r, combc, size := util.DecodeCharacter(line)
+-			line = line[size:]
+-
+-			loc := buffer.Loc{X: bloc.X + len(word), Y: bloc.Y}
+-			curStyle, _ = w.getStyle(curStyle, loc)
+-
+-			width := 0
+-
+-			linex := totalwidth
+-			switch r {
+-			case '\t':
+-				ts := tabsize - (totalwidth % tabsize)
+-				width = util.Min(ts, maxWidth-vloc.X)
+-				totalwidth += ts
+-			default:
+-				width = runewidth.RuneWidth(r)
+-				totalwidth += width
+-			}
+-
+-			word = append(word, glyph{r, combc, curStyle, width})
+-			wordwidth += width
+-
+-			// Collect a complete word to know its width.
+-			// If wordwrap is off, every single character is a complete "word".
+-			if wordwrap {
+-				if !util.IsWhitespace(r) && len(line) > 0 && wordwidth < w.bufWidth {
+-					continue
+-				}
+-			}
+-
+-			// If a word (or just a wide rune) does not fit in the window
+-			if vloc.X+wordwidth > maxWidth && vloc.X > w.gutterOffset {
++		layout := w.newLineLayout(line, w.StartCol-nColsBeforeStart)
++		startRow := vloc.Y
++		totalwidth := layout.lineX
++		for w.bufWidth > 0 && (softwrap || vloc.X < maxWidth) {
++			glyph, row, _, ok := layout.nextGlyph()
++			if target := startRow + row; target > vloc.Y {
+ 				for vloc.X < maxWidth {
+ 					draw(' ', nil, config.DefStyle, false, false, true)
+ 				}
+-
+-				// We either stop or we wrap to draw the word in the next line
+-				if !softwrap {
++				vloc.Y = target
++				if vloc.Y >= w.bufHeight {
+ 					break
+-				} else {
+-					vloc.Y++
+-					if vloc.Y >= w.bufHeight {
+-						break
+-					}
+-					wrap()
+ 				}
++				wrap()
++			}
++			if !ok {
++				break
+ 			}
+ 
+-			for _, r := range word {
+-				drawrune, drawstyle, preservebg := getRuneStyle(r.r, r.style, 0, linex, false)
+-				draw(drawrune, r.combc, drawstyle, true, true, preservebg)
+-
+-				// Draw extra characters for tabs or wide runes
+-				for i := 1; i < r.width; i++ {
+-					if r.r == '\t' {
+-						drawrune, drawstyle, preservebg = getRuneStyle('\t', r.style, i, linex+i, false)
+-					} else {
+-						drawrune, drawstyle, preservebg = getRuneStyle(' ', r.style, i, linex+i, true)
+-					}
+-					draw(drawrune, nil, drawstyle, true, false, preservebg)
++			width := glyph.width
++			r, rest := glyph.main, glyph.rest
++			if r == '\t' {
++				width = util.Min(width, maxWidth-vloc.X+util.Max(0, nColsBeforeStart))
++			} else if !softwrap && width > w.bufWidth && nColsBeforeStart == 0 {
++				width = w.bufWidth
++				r, rest = ' ', nil
++			} else if width > maxWidth-vloc.X+util.Max(0, nColsBeforeStart) {
++				for vloc.X < maxWidth {
++					draw(' ', nil, config.DefStyle, false, false, true)
+ 				}
+-				bloc.X++
++				break
++			} else if width < util.CharacterWidth(r) {
++				// A wide glyph cannot be drawn in a one-column pane.
++				r, rest = ' ', nil
+ 			}
+ 
+-			word = word[:0]
+-			wordwidth = 0
+-
+-			// If we reach the end of the window then we either stop or we wrap for softwrap
+-			if vloc.X >= maxWidth {
+-				if !softwrap {
+-					break
++			curStyle, _ = w.getStyle(curStyle, bloc)
++			drawrune, drawstyle, preservebg := getRuneStyle(r, curStyle, 0, glyph.lineX, false)
++			draw(drawrune, rest, drawstyle, true, true, preservebg)
++			for i := 1; i < width; i++ {
++				if r == '\t' {
++					drawrune, drawstyle, preservebg = getRuneStyle('\t', curStyle, i, glyph.lineX+i, false)
+ 				} else {
+-					vloc.Y++
+-					if vloc.Y >= w.bufHeight {
+-						break
+-					}
+-					wrap()
++					drawrune, drawstyle, preservebg = getRuneStyle(' ', curStyle, i, glyph.lineX+i, true)
+ 				}
++				draw(drawrune, nil, drawstyle, true, false, preservebg)
+ 			}
++			bloc.X++
++			totalwidth = layout.lineX
++		}
++
++		if vloc.Y >= w.bufHeight {
++			break
+ 		}
+ 
+ 		style := config.DefStyle
+diff --git a/internal/display/infowindow.go b/internal/display/infowindow.go
+index afc0c53..2cebecd 100644
+--- a/internal/display/infowindow.go
++++ b/internal/display/infowindow.go
+@@ -5,6 +5,7 @@ import (
+ 	"github.com/micro-editor/tcell/v2"
+ 	"github.com/zyedidia/micro/v2/internal/buffer"
+ 	"github.com/zyedidia/micro/v2/internal/config"
++	"github.com/zyedidia/micro/v2/internal/grapheme"
+ 	"github.com/zyedidia/micro/v2/internal/info"
+ 	"github.com/zyedidia/micro/v2/internal/screen"
+ 	"github.com/zyedidia/micro/v2/internal/util"
+@@ -123,16 +124,17 @@ func (i *InfoWindow) displayBuffer() {
+ 			}
+ 
+ 			screen.SetContent(vlocX, i.Y, r, combc, style)
+-			vlocX += runewidth.RuneWidth(r)
++			vlocX += util.CharacterWidth(r)
+ 		}
+ 		nColsBeforeStart--
+ 	}
+ 
+ 	totalwidth := blocX - nColsBeforeStart
+-	for len(line) > 0 {
++	clusters := grapheme.NewIterator(line)
++	for clusters.Next() {
+ 		curVX := vlocX
+ 		curBX := blocX
+-		r, combc, size := util.DecodeCharacter(line)
++		r, combc := clusters.Runes()
+ 
+ 		width := 0
+ 
+@@ -143,12 +145,11 @@ func (i *InfoWindow) displayBuffer() {
+ 				draw(' ', nil, i.defStyle())
+ 			}
+ 		default:
+-			width = runewidth.RuneWidth(r)
++			width = util.CharacterWidth(r)
+ 			draw(r, combc, i.defStyle())
+ 		}
+ 
+ 		blocX++
+-		line = line[size:]
+ 
+ 		if activeC.X == curBX {
+ 			screen.ShowCursor(curVX, i.Y)
+diff --git a/internal/display/softwrap.go b/internal/display/softwrap.go
+index 1460f88..e07b3db 100644
+--- a/internal/display/softwrap.go
++++ b/internal/display/softwrap.go
+@@ -1,8 +1,8 @@
+ package display
+ 
+ import (
+-	runewidth "github.com/mattn/go-runewidth"
+ 	"github.com/zyedidia/micro/v2/internal/buffer"
++	"github.com/zyedidia/micro/v2/internal/grapheme"
+ 	"github.com/zyedidia/micro/v2/internal/util"
+ )
+ 
+@@ -67,160 +67,120 @@ type SoftWrap interface {
+ 	LocFromVLoc(vloc VLoc) buffer.Loc
+ }
+ 
+-func (w *BufWindow) getVLocFromLoc(loc buffer.Loc) VLoc {
+-	vloc := VLoc{SLoc: SLoc{loc.Y, 0}, VisualX: 0}
++type lineGlyph struct {
++	main  rune
++	rest  []rune
++	width int
++	lineX int
++}
+ 
+-	if loc.X <= 0 {
+-		return vloc
+-	}
++// lineLayout is shared by drawing and by both directions of visual position
++// conversion. A glyph is always a whole grapheme cluster.
++type lineLayout struct {
++	clusters           grapheme.Iterator[[]byte]
++	width, tabsize     int
++	softwrap, wordwrap bool
++	row, column, lineX int
++	word               []lineGlyph
++	next               int
++}
+ 
+-	if w.bufWidth <= 0 {
+-		return vloc
++func (w *BufWindow) newLineLayout(line []byte, lineX int) lineLayout {
++	softwrap := w.Buf.Settings["softwrap"].(bool)
++	return lineLayout{
++		clusters: grapheme.NewIterator(line),
++		width:    w.bufWidth,
++		tabsize:  util.IntOpt(w.Buf.Settings["tabsize"]),
++		softwrap: softwrap,
++		wordwrap: softwrap && w.Buf.Settings["wordwrap"].(bool),
++		lineX:    lineX,
+ 	}
++}
+ 
+-	wordwrap := w.Buf.Settings["wordwrap"].(bool)
+-	tabsize := util.IntOpt(w.Buf.Settings["tabsize"])
+-
+-	line := w.Buf.LineBytes(loc.Y)
+-	x := 0
+-	totalwidth := 0
+-
+-	wordwidth := 0
+-	wordoffset := 0
+-
+-	for len(line) > 0 {
+-		r, _, size := util.DecodeCharacter(line)
+-		line = line[size:]
+-
+-		width := 0
+-		switch r {
+-		case '\t':
+-			ts := tabsize - (totalwidth % tabsize)
+-			width = util.Min(ts, w.bufWidth-vloc.VisualX)
+-			totalwidth += ts
+-		default:
+-			width = runewidth.RuneWidth(r)
+-			totalwidth += width
+-		}
+-
+-		wordwidth += width
+-
+-		// Collect a complete word to know its width.
+-		// If wordwrap is off, every single character is a complete "word".
+-		if wordwrap {
+-			if !util.IsWhitespace(r) && len(line) > 0 && wordwidth < w.bufWidth {
+-				if x < loc.X {
+-					wordoffset += width
+-					x++
+-				}
+-				continue
++func (l *lineLayout) nextGlyph() (lineGlyph, int, int, bool) {
++	if l.next == len(l.word) {
++		l.word = l.word[:0]
++		l.next = 0
++		wordWidth := 0
++		for l.clusters.Next() {
++			r, rest := l.clusters.Runes()
++			width := util.CharacterWidth(r)
++			if r == '\t' {
++				width = l.tabsize - l.lineX%l.tabsize
++			}
++			glyph := lineGlyph{r, rest, width, l.lineX}
++			l.lineX += width
++			if r == '\t' && l.softwrap {
++				glyph.width = util.Min(width, l.width-l.column)
++			} else if l.softwrap {
++				glyph.width = util.Min(width, l.width)
++			}
++			l.word = append(l.word, glyph)
++			wordWidth += glyph.width
++			if !l.wordwrap || util.IsWhitespace(r) || wordWidth >= l.width {
++				break
+ 			}
+ 		}
+-
+-		// If a word (or just a wide rune) does not fit in the window
+-		if vloc.VisualX+wordwidth > w.bufWidth && vloc.VisualX > 0 {
+-			vloc.Row++
+-			vloc.VisualX = 0
++		if len(l.word) == 0 {
++			return lineGlyph{}, l.row, l.column, false
+ 		}
+-
+-		if x == loc.X {
+-			vloc.VisualX += wordoffset
+-			return vloc
++		if l.wordwrap && wordWidth > l.width-l.column && l.column > 0 {
++			l.row++
++			l.column = 0
+ 		}
+-		x++
++	}
+ 
+-		vloc.VisualX += wordwidth
++	glyph := l.word[l.next]
++	l.next++
++	if l.softwrap && glyph.width > l.width-l.column && l.column > 0 {
++		l.row++
++		l.column = 0
++	}
++	row, column := l.row, l.column
++	l.column += glyph.width
++	if l.softwrap && l.column == l.width {
++		l.row++
++		l.column = 0
++	}
++	return glyph, row, column, true
++}
+ 
+-		wordwidth = 0
+-		wordoffset = 0
++func (w *BufWindow) getVLocFromLoc(loc buffer.Loc) VLoc {
++	vloc := VLoc{SLoc: SLoc{Line: loc.Y}}
++	if loc.X <= 0 || w.bufWidth <= 0 {
++		return vloc
++	}
+ 
+-		if vloc.VisualX >= w.bufWidth {
+-			vloc.Row++
+-			vloc.VisualX = 0
++	layout := w.newLineLayout(w.Buf.LineBytes(loc.Y), 0)
++	for x := 0; ; x++ {
++		_, row, column, ok := layout.nextGlyph()
++		if x == loc.X || !ok {
++			vloc.Row, vloc.VisualX = row, column
++			return vloc
+ 		}
+ 	}
+-	return vloc
+ }
+ 
+-func (w *BufWindow) getLocFromVLoc(svloc VLoc) buffer.Loc {
+-	loc := buffer.Loc{X: 0, Y: svloc.Line}
+-
++func (w *BufWindow) getLocFromVLoc(vloc VLoc) buffer.Loc {
++	loc := buffer.Loc{Y: vloc.Line}
+ 	if w.bufWidth <= 0 {
+ 		return loc
+ 	}
+ 
+-	wordwrap := w.Buf.Settings["wordwrap"].(bool)
+-	tabsize := util.IntOpt(w.Buf.Settings["tabsize"])
+-
+-	line := w.Buf.LineBytes(svloc.Line)
+-	vloc := VLoc{SLoc: SLoc{svloc.Line, 0}, VisualX: 0}
+-
+-	totalwidth := 0
+-
+-	var widths []int
+-	if wordwrap {
+-		widths = make([]int, 0, w.bufWidth)
+-	} else {
+-		widths = make([]int, 0, 1)
+-	}
+-	wordwidth := 0
+-
+-	for len(line) > 0 {
+-		r, _, size := util.DecodeCharacter(line)
+-		line = line[size:]
+-
+-		width := 0
+-		switch r {
+-		case '\t':
+-			ts := tabsize - (totalwidth % tabsize)
+-			width = util.Min(ts, w.bufWidth-vloc.VisualX)
+-			totalwidth += ts
+-		default:
+-			width = runewidth.RuneWidth(r)
+-			totalwidth += width
++	layout := w.newLineLayout(w.Buf.LineBytes(vloc.Line), 0)
++	for {
++		glyph, row, column, ok := layout.nextGlyph()
++		if !ok || (row == vloc.Row && column+glyph.width > vloc.VisualX) {
++			return loc
+ 		}
+-
+-		widths = append(widths, width)
+-		wordwidth += width
+-
+-		// Collect a complete word to know its width.
+-		// If wordwrap is off, every single character is a complete "word".
+-		if wordwrap {
+-			if !util.IsWhitespace(r) && len(line) > 0 && wordwidth < w.bufWidth {
+-				continue
+-			}
+-		}
+-
+-		// If a word (or just a wide rune) does not fit in the window
+-		if vloc.VisualX+wordwidth > w.bufWidth && vloc.VisualX > 0 {
+-			if vloc.Row == svloc.Row {
+-				if wordwrap {
+-					// it's a word, not a wide rune
+-					loc.X--
+-				}
+-				return loc
++		if row > vloc.Row {
++			if layout.wordwrap && loc.X > 0 {
++				loc.X--
+ 			}
+-			vloc.Row++
+-			vloc.VisualX = 0
+-		}
+-
+-		for i := range widths {
+-			vloc.VisualX += widths[i]
+-			if vloc.Row == svloc.Row && vloc.VisualX > svloc.VisualX {
+-				return loc
+-			}
+-			loc.X++
+-		}
+-
+-		widths = widths[:0]
+-		wordwidth = 0
+-
+-		if vloc.VisualX >= w.bufWidth {
+-			vloc.Row++
+-			vloc.VisualX = 0
++			return loc
+ 		}
++		loc.X++
+ 	}
+-	return loc
+ }
+ 
+ func (w *BufWindow) getRowCount(line int) int {
+diff --git a/internal/display/statusline.go b/internal/display/statusline.go
+index 409f862..0a0f319 100644
+--- a/internal/display/statusline.go
++++ b/internal/display/statusline.go
+@@ -9,10 +9,10 @@ import (
+ 
+ 	luar "layeh.com/gopher-luar"
+ 
+-	runewidth "github.com/mattn/go-runewidth"
+ 	lua "github.com/yuin/gopher-lua"
+ 	"github.com/zyedidia/micro/v2/internal/buffer"
+ 	"github.com/zyedidia/micro/v2/internal/config"
++	"github.com/zyedidia/micro/v2/internal/grapheme"
+ 	ulua "github.com/zyedidia/micro/v2/internal/lua"
+ 	"github.com/zyedidia/micro/v2/internal/screen"
+ 	"github.com/zyedidia/micro/v2/internal/util"
+@@ -187,14 +187,15 @@ func (s *StatusLine) Display() {
+ 		}
+ 	}
+ 
+-	leftLen := util.StringWidth(leftText, util.CharacterCount(leftText), 1)
+-	rightLen := util.StringWidth(rightText, util.CharacterCount(rightText), 1)
++	leftLen := util.StringWidth(leftText, len(leftText), 1)
++	rightLen := util.StringWidth(rightText, len(rightText), 1)
+ 
++	left := grapheme.NewIterator(leftText)
++	right := grapheme.NewIterator(rightText)
+ 	for x := 0; x < s.win.Width; x++ {
+-		if x < leftLen {
+-			r, combc, size := util.DecodeCharacter(leftText)
+-			leftText = leftText[size:]
+-			rw := runewidth.RuneWidth(r)
++		if x < leftLen && left.Next() {
++			r, combc := left.Runes()
++			rw := util.CharacterWidth(r)
+ 			for j := 0; j < rw; j++ {
+ 				c := r
+ 				if j > 0 {
+@@ -204,10 +205,9 @@ func (s *StatusLine) Display() {
+ 				}
+ 				screen.SetContent(winX+x, y, c, combc, statusLineStyle)
+ 			}
+-		} else if x >= s.win.Width-rightLen && x < rightLen+s.win.Width-rightLen {
+-			r, combc, size := util.DecodeCharacter(rightText)
+-			rightText = rightText[size:]
+-			rw := runewidth.RuneWidth(r)
++		} else if x >= s.win.Width-rightLen && right.Next() {
++			r, combc := right.Runes()
++			rw := util.CharacterWidth(r)
+ 			for j := 0; j < rw; j++ {
+ 				c := r
+ 				if j > 0 {
+diff --git a/internal/display/termwindow.go b/internal/display/termwindow.go
+index 40d051c..ee6ddf9 100644
+--- a/internal/display/termwindow.go
++++ b/internal/display/termwindow.go
+@@ -5,9 +5,9 @@ import (
+ 	"github.com/micro-editor/terminal"
+ 	"github.com/zyedidia/micro/v2/internal/buffer"
+ 	"github.com/zyedidia/micro/v2/internal/config"
++	"github.com/zyedidia/micro/v2/internal/grapheme"
+ 	"github.com/zyedidia/micro/v2/internal/screen"
+ 	"github.com/zyedidia/micro/v2/internal/shell"
+-	"github.com/zyedidia/micro/v2/internal/util"
+ )
+ 
+ type TermWindow struct {
+@@ -96,12 +96,10 @@ func (w *TermWindow) Display() {
+ 			statusLineStyle = style
+ 		}
+ 
+-		text := []byte(w.Name())
+-		textLen := util.CharacterCount(text)
++		text := grapheme.NewIterator(w.Name())
+ 		for x := 0; x < w.Width; x++ {
+-			if x < textLen {
+-				r, combc, size := util.DecodeCharacter(text)
+-				text = text[size:]
++			if text.Next() {
++				r, combc := text.Runes()
+ 				screen.SetContent(w.X+x, w.Y+w.Height, r, combc, statusLineStyle)
+ 			} else {
+ 				screen.SetContent(w.X+x, w.Y+w.Height, ' ', nil, statusLineStyle)
+diff --git a/internal/grapheme/grapheme.go b/internal/grapheme/grapheme.go
+new file mode 100644
+index 0000000..7640a94
+--- /dev/null
++++ b/internal/grapheme/grapheme.go
+@@ -0,0 +1,115 @@
++// Package grapheme segments text into Unicode 12.0 extended grapheme clusters.
++package grapheme
++
++import (
++	"unicode/utf8"
++
++	"github.com/rivo/uniseg"
++)
++
++type text interface {
++	~[]byte | ~string
++}
++
++// Iterator walks the clusters of a byte slice or string in order.
++type Iterator[T text] struct {
++	text       T
++	start, end int
++	unicode    *uniseg.Graphemes
++}
++
++func NewIterator[T text](s T) Iterator[T] {
++	return Iterator[T]{text: s}
++}
++
++func (g *Iterator[T]) Next() bool {
++	g.start = g.end
++	if g.start == len(g.text) {
++		return false
++	}
++	if g.unicode == nil {
++		s := g.text[g.start:]
++		// Skip allocation for ASCII. The next rune matters because it could
++		// extend this cluster, as with CRLF or a letter followed by a mark.
++		if s[0] < utf8.RuneSelf && (len(s) == 1 || (s[1] < utf8.RuneSelf && !(s[0] == '\r' && s[1] == '\n'))) {
++			g.end++
++			return true
++		}
++		g.unicode = uniseg.NewGraphemes(string(s))
++	}
++	g.unicode.Next()
++	start, end := g.unicode.Positions()
++	g.end += end - start
++	return true
++}
++
++// Positions returns the current cluster's half-open byte range.
++func (g *Iterator[T]) Positions() (int, int) {
++	return g.start, g.end
++}
++
++// Runes returns the first rune and the remaining runes of the current cluster.
++func (g *Iterator[T]) Runes() (rune, []rune) {
++	if g.unicode == nil {
++		return rune(g.text[g.start]), nil
++	}
++	runes := g.unicode.Runes()
++	return runes[0], runes[1:]
++}
++
++// Decode returns the first cluster and its length in bytes.
++func Decode[T text](s T) (rune, []rune, int) {
++	g := NewIterator(s)
++	if !g.Next() {
++		return utf8.RuneError, nil, 0
++	}
++	r, rest := g.Runes()
++	if len(rest) == 0 {
++		rest = nil
++	}
++	return r, rest, g.end
++}
++
++func Count[T text](s T) int {
++	n := 0
++	g := NewIterator(s)
++	for g.Next() {
++		n++
++	}
++	return n
++}
++
++// ByteIndex returns the byte offset of a cluster index, clamped to the text.
++func ByteIndex[T text](s T, index int) int {
++	g := NewIterator(s)
++	for i := 0; i < index && g.Next(); i++ {
++	}
++	return g.end
++}
++
++// FloorIndex returns the cluster index at or before a byte offset.
++func FloorIndex[T text](s T, offset int) int {
++	index, _ := indexAt(s, offset)
++	return index
++}
++
++// CeilIndex returns the cluster index at or after a byte offset.
++func CeilIndex[T text](s T, offset int) int {
++	index, boundary := indexAt(s, offset)
++	if !boundary {
++		index++
++	}
++	return index
++}
++
++func indexAt[T text](s T, offset int) (int, bool) {
++	i := 0
++	g := NewIterator(s)
++	for g.end < offset && g.Next() {
++		if g.end > offset {
++			return i, false
++		}
++		i++
++	}
++	return i, true
++}
+diff --git a/internal/util/lua.go b/internal/util/lua.go
+index eda1498..310463a 100644
+--- a/internal/util/lua.go
++++ b/internal/util/lua.go
+@@ -1,41 +1,27 @@
+ package util
+ 
+-// LuaRuneAt is a helper function for lua plugins to return the rune
+-// at an index within a string
+-func LuaRuneAt(str string, runeidx int) string {
+-	i := 0
+-	for len(str) > 0 {
+-		r, _, size := DecodeCharacterInString(str)
++import "unicode/utf8"
+ 
+-		str = str[size:]
+-
+-		if i == runeidx {
+-			return string(r)
+-		}
+-
+-		i++
++// LuaRuneAt returns the first rune of the grapheme at the given index.
++func LuaRuneAt(str string, index int) string {
++	if index < 0 {
++		return ""
++	}
++	str = SliceEndStr(str, index)
++	if str == "" {
++		return ""
+ 	}
+-	return ""
++	r, _ := utf8.DecodeRuneInString(str)
++	return string(r)
+ }
+ 
+-// LuaGetLeadingWhitespace returns the leading whitespace of a string (used by lua plugins)
++// LuaGetLeadingWhitespace returns the leading whitespace of a string (used by lua plugins).
+ func LuaGetLeadingWhitespace(s string) string {
+-	ws := []byte{}
+-	for len(s) > 0 {
+-		r, _, size := DecodeCharacterInString(s)
+-		if r == ' ' || r == '\t' {
+-			ws = append(ws, byte(r))
+-		} else {
+-			break
+-		}
+-
+-		s = s[size:]
+-	}
+-	return string(ws)
++	return string(GetLeadingWhitespace([]byte(s)))
+ }
+ 
+-// LuaIsWordChar returns true if the first rune in a string is a word character
++// LuaIsWordChar returns true if the first rune in a string is a word character.
+ func LuaIsWordChar(s string) bool {
+-	r, _, _ := DecodeCharacterInString(s)
++	r, _ := utf8.DecodeRuneInString(s)
+ 	return IsWordChar(r)
+ }
+diff --git a/internal/util/unicode.go b/internal/util/unicode.go
+index 14243e6..ea27d9b 100644
+--- a/internal/util/unicode.go
++++ b/internal/util/unicode.go
+@@ -1,96 +1,30 @@
+ package util
+ 
+ import (
+-	"unicode"
+-	"unicode/utf8"
++	"github.com/mattn/go-runewidth"
++	"github.com/zyedidia/micro/v2/internal/grapheme"
+ )
+ 
+-// Unicode is annoying. A "code point" (rune in Go-speak) may need up to
+-// 4 bytes to represent it. In general, a code point will represent a
+-// complete character, but this is not always the case. A character with
+-// accents may be made up of multiple code points (the code point for the
+-// original character, and additional code points for each accent/marking).
+-// The functions below are meant to help deal with these additional "combining"
+-// code points. In underlying operations (search, replace, etc...), micro will
+-// treat a character with combining code points as just the original code point.
+-// For rendering, micro will display the combining characters. It's not perfect
+-// but it's pretty good.
+-
+-var minMark = rune(unicode.Mark.R16[0].Lo)
+-
+-func isMark(r rune) bool {
+-	// Fast path
+-	if r < minMark {
+-		return false
+-	}
+-	return unicode.In(r, unicode.Mark)
+-}
+-
+-// DecodeCharacter returns the next character from an array of bytes
+-// A character is a rune along with any accompanying combining runes
++// DecodeCharacter returns the first rune, remaining runes, and byte length of
++// the first extended grapheme cluster in b.
+ func DecodeCharacter(b []byte) (rune, []rune, int) {
+-	r, size := utf8.DecodeRune(b)
+-	b = b[size:]
+-	c, s := utf8.DecodeRune(b)
+-
+-	var combc []rune
+-	for isMark(c) {
+-		combc = append(combc, c)
+-		size += s
+-
+-		b = b[s:]
+-		c, s = utf8.DecodeRune(b)
+-	}
+-
+-	return r, combc, size
++	return grapheme.Decode(b)
+ }
+ 
+-// DecodeCharacterInString returns the next character from a string
+-// A character is a rune along with any accompanying combining runes
+-func DecodeCharacterInString(str string) (rune, []rune, int) {
+-	r, size := utf8.DecodeRuneInString(str)
+-	str = str[size:]
+-	c, s := utf8.DecodeRuneInString(str)
+-
+-	var combc []rune
+-	for isMark(c) {
+-		combc = append(combc, c)
+-		size += s
+-
+-		str = str[s:]
+-		c, s = utf8.DecodeRuneInString(str)
+-	}
+-
+-	return r, combc, size
++func DecodeCharacterInString(s string) (rune, []rune, int) {
++	return grapheme.Decode(s)
+ }
+ 
+-// CharacterCount returns the number of characters in a byte array
+-// Similar to utf8.RuneCount but for unicode characters
+ func CharacterCount(b []byte) int {
+-	s := 0
+-
+-	for len(b) > 0 {
+-		r, size := utf8.DecodeRune(b)
+-		if !isMark(r) {
+-			s++
+-		}
+-
+-		b = b[size:]
+-	}
+-
+-	return s
++	return grapheme.Count(b)
+ }
+ 
+-// CharacterCount returns the number of characters in a string
+-// Similar to utf8.RuneCountInString but for unicode characters
+-func CharacterCountInString(str string) int {
+-	s := 0
+-
+-	for _, r := range str {
+-		if !isMark(r) {
+-			s++
+-		}
+-	}
++func CharacterCountInString(s string) int {
++	return grapheme.Count(s)
++}
+ 
+-	return s
++// CharacterWidth matches tcell's width for a cluster drawn with r as its main
++// rune. Tabs are handled separately because their width depends on the column.
++func CharacterWidth(r rune) int {
++	return Max(1, runewidth.RuneWidth(r))
+ }
+diff --git a/internal/util/util.go b/internal/util/util.go
+index e0ae62f..859d83a 100644
+--- a/internal/util/util.go
++++ b/internal/util/util.go
+@@ -22,7 +22,7 @@ import (
+ 	"unicode/utf8"
+ 
+ 	"github.com/blang/semver"
+-	runewidth "github.com/mattn/go-runewidth"
++	"github.com/zyedidia/micro/v2/internal/grapheme"
+ )
+ 
+ var (
+@@ -100,89 +100,36 @@ func init() {
+ 	Stdout = new(bytes.Buffer)
+ }
+ 
+-// SliceEnd returns a byte slice where the index is a rune index
+-// Slices off the start of the slice
++// SliceEnd slices off the start of slc up to the given grapheme index.
+ func SliceEnd(slc []byte, index int) []byte {
+-	len := len(slc)
+-	i := 0
+-	totalSize := 0
+-	for totalSize < len {
+-		if i >= index {
+-			return slc[totalSize:]
+-		}
+-
+-		_, _, size := DecodeCharacter(slc[totalSize:])
+-		totalSize += size
+-		i++
+-	}
+-
+-	return slc[totalSize:]
++	return slc[grapheme.ByteIndex(slc, index):]
+ }
+ 
+-// SliceEndStr is the same as SliceEnd but for strings
++// SliceEndStr is the same as SliceEnd but for strings.
+ func SliceEndStr(str string, index int) string {
+-	len := len(str)
+-	i := 0
+-	totalSize := 0
+-	for totalSize < len {
+-		if i >= index {
+-			return str[totalSize:]
+-		}
+-
+-		_, _, size := DecodeCharacterInString(str[totalSize:])
+-		totalSize += size
+-		i++
+-	}
+-
+-	return str[totalSize:]
++	return str[grapheme.ByteIndex(str, index):]
+ }
+ 
+-// SliceStart returns a byte slice where the index is a rune index
+-// Slices off the end of the slice
++// SliceStart returns the first index grapheme clusters of slc.
+ func SliceStart(slc []byte, index int) []byte {
+-	len := len(slc)
+-	i := 0
+-	totalSize := 0
+-	for totalSize < len {
+-		if i >= index {
+-			return slc[:totalSize]
+-		}
+-
+-		_, _, size := DecodeCharacter(slc[totalSize:])
+-		totalSize += size
+-		i++
+-	}
+-
+-	return slc[:totalSize]
++	return slc[:grapheme.ByteIndex(slc, index)]
+ }
+ 
+-// SliceStartStr is the same as SliceStart but for strings
++// SliceStartStr is the same as SliceStart but for strings.
+ func SliceStartStr(str string, index int) string {
+-	len := len(str)
+-	i := 0
+-	totalSize := 0
+-	for totalSize < len {
+-		if i >= index {
+-			return str[:totalSize]
+-		}
+-
+-		_, _, size := DecodeCharacterInString(str[totalSize:])
+-		totalSize += size
+-		i++
+-	}
+-
+-	return str[:totalSize]
++	return str[:grapheme.ByteIndex(str, index)]
+ }
+ 
+ // SliceVisualEnd will take a byte slice and slice off the start
+-// up to a given visual index. If the index is in the middle of a
+-// rune the number of visual columns into the rune will be returned
+-// It will also return the char pos of the first character of the slice
++// up to a given visual column. If the column is within a cluster, return
++// the slice starting at the cluster, the visual offset, and the cluster index.
+ func SliceVisualEnd(b []byte, n, tabsize int) ([]byte, int, int) {
+ 	width := 0
+ 	i := 0
+-	for len(b) > 0 {
+-		r, _, size := DecodeCharacter(b)
++	g := grapheme.NewIterator(b)
++	for g.Next() {
++		r, _ := g.Runes()
++		start, _ := g.Positions()
+ 
+ 		w := 0
+ 		switch r {
+@@ -190,16 +137,15 @@ func SliceVisualEnd(b []byte, n, tabsize int) ([]byte, int, int) {
+ 			ts := tabsize - (width % tabsize)
+ 			w = ts
+ 		default:
+-			w = runewidth.RuneWidth(r)
++			w = CharacterWidth(r)
+ 		}
+ 		if width+w > n {
+-			return b, n - width, i
++			return b[start:], n - width, i
+ 		}
+ 		width += w
+-		b = b[size:]
+ 		i++
+ 	}
+-	return b, n - width, i
++	return b[len(b):], n - width, i
+ }
+ 
+ // Abs is a simple absolute value function for ints
+@@ -210,24 +156,22 @@ func Abs(n int) int {
+ 	return n
+ }
+ 
+-// StringWidth returns the visual width of a byte array indexed from 0 to n (rune index)
+-// with a given tabsize
++// StringWidth returns the visual width of the first n grapheme clusters.
+ func StringWidth(b []byte, n, tabsize int) int {
+ 	if n <= 0 {
+ 		return 0
+ 	}
+ 	i := 0
+ 	width := 0
+-	for len(b) > 0 {
+-		r, _, size := DecodeCharacter(b)
+-		b = b[size:]
+-
++	g := grapheme.NewIterator(b)
++	for g.Next() {
++		r, _ := g.Runes()
+ 		switch r {
+ 		case '\t':
+ 			ts := tabsize - (width % tabsize)
+ 			width += ts
+ 		default:
+-			width += runewidth.RuneWidth(r)
++			width += CharacterWidth(r)
+ 		}
+ 
+ 		i++
+@@ -355,10 +299,9 @@ func IsBytesWhitespace(b []byte) bool {
+ 	return true
+ }
+ 
+-// RunePos returns the rune index of a given byte index
+-// Make sure the byte index is not between code points
++// RunePos returns the cluster index at or after a byte offset.
+ func RunePos(b []byte, i int) int {
+-	return CharacterCount(b[:i])
++	return grapheme.CeilIndex(b, i)
+ }
+ 
+ // IndexAnyUnquoted returns the first position in s of a character from chars.
+@@ -496,36 +439,27 @@ func DetermineEscapePath(dir string, path string) (string, string) {
+ 	return url, ""
+ }
+ 
+-// GetLeadingWhitespace returns the leading whitespace of the given byte array
++// GetLeadingWhitespace returns the leading spaces and tabs in b.
+ func GetLeadingWhitespace(b []byte) []byte {
+-	ws := []byte{}
+-	for len(b) > 0 {
+-		r, _, size := DecodeCharacter(b)
+-		if r == ' ' || r == '\t' {
+-			ws = append(ws, byte(r))
+-		} else {
++	end := 0
++	g := grapheme.NewIterator(b)
++	for end < len(b) && (b[end] == ' ' || b[end] == '\t') && g.Next() {
++		start, next := g.Positions()
++		if next-start != 1 {
+ 			break
+ 		}
+-
+-		b = b[size:]
++		end = next
+ 	}
+-	return ws
++	return append([]byte{}, b[:end]...)
+ }
+ 
+-// GetTrailingWhitespace returns the trailing whitespace of the given byte array
++// GetTrailingWhitespace returns the trailing whitespace clusters in b.
+ func GetTrailingWhitespace(b []byte) []byte {
+-	ws := []byte{}
+-	for len(b) > 0 {
+-		r, size := utf8.DecodeLastRune(b)
+-		if IsWhitespace(r) {
+-			ws = append([]byte(string(r)), ws...)
+-		} else {
+-			break
+-		}
+-
+-		b = b[:len(b)-size]
++	offset := len(bytes.TrimRightFunc(b, IsWhitespace))
++	if offset == len(b) {
++		return []byte{}
+ 	}
+-	return ws
++	return append([]byte{}, SliceEnd(b, grapheme.CeilIndex(b, offset))...)
+ }
+ 
+ // HasTrailingWhitespace returns true if the given byte array ends with a whitespace
+@@ -543,20 +477,19 @@ func IntOpt(opt any) int {
+ // coordinate (this is necessary because tabs are 1 char but
+ // 4 visual spaces)
+ func GetCharPosInLine(b []byte, visualPos int, tabsize int) int {
+-	// Scan rune by rune until we exceed the visual width that we are
++	// Scan cluster by cluster until we exceed the visual width that we are
+ 	// looking for. Then we can return the character position we have found
+ 	i := 0     // char pos
+ 	width := 0 // string visual width
+-	for len(b) > 0 {
+-		r, _, size := DecodeCharacter(b)
+-		b = b[size:]
+-
++	g := grapheme.NewIterator(b)
++	for g.Next() {
++		r, _ := g.Runes()
+ 		switch r {
+ 		case '\t':
+ 			ts := tabsize - (width % tabsize)
+ 			width += ts
+ 		default:
+-			width += runewidth.RuneWidth(r)
++			width += CharacterWidth(r)
+ 		}
+ 
+ 		if width >= visualPos {
+diff --git a/pkg/highlight/highlighter.go b/pkg/highlight/highlighter.go
+index a13a726..f4e1ecb 100644
+--- a/pkg/highlight/highlighter.go
++++ b/pkg/highlight/highlighter.go
+@@ -3,53 +3,9 @@ package highlight
+ import (
+ 	"regexp"
+ 	"strings"
+-)
+-
+-func sliceStart(slc []byte, index int) []byte {
+-	len := len(slc)
+-	i := 0
+-	totalSize := 0
+-	for totalSize < len {
+-		if i >= index {
+-			return slc[totalSize:]
+-		}
+-
+-		_, _, size := DecodeCharacter(slc[totalSize:])
+-		totalSize += size
+-		i++
+-	}
+-
+-	return slc[totalSize:]
+-}
+-
+-func sliceEnd(slc []byte, index int) []byte {
+-	len := len(slc)
+-	i := 0
+-	totalSize := 0
+-	for totalSize < len {
+-		if i >= index {
+-			return slc[:totalSize]
+-		}
+-
+-		_, _, size := DecodeCharacter(slc[totalSize:])
+-		totalSize += size
+-		i++
+-	}
+-
+-	return slc[:totalSize]
+-}
+ 
+-// RunePos returns the rune index of a given byte index
+-// This could cause problems if the byte index is between code points
+-func runePos(p int, str []byte) int {
+-	if p < 0 {
+-		return 0
+-	}
+-	if p >= len(str) {
+-		return CharacterCount(str)
+-	}
+-	return CharacterCount(str[:p])
+-}
++	"github.com/zyedidia/micro/v2/internal/grapheme"
++)
+ 
+ // A State represents the region at the end of a line
+ type State *region
+@@ -78,40 +34,43 @@ func NewHighlighter(def *Def) *Highlighter {
+ 	return h
+ }
+ 
+-// LineMatch represents the syntax highlighting matches for one line. Each index where the coloring is changed is marked with that
+-// color's group (represented as one byte)
++// LineMatch maps the start of each syntax group to its grapheme index on the line.
+ type LineMatch map[int]Group
+ 
+ func findIndex(regex *regexp.Regexp, skip *regexp.Regexp, str []byte) []int {
+-	var strbytes []byte
+ 	if skip != nil {
+-		strbytes = skip.ReplaceAllFunc(str, func(match []byte) []byte {
+-			res := make([]byte, CharacterCount(match))
+-			return res
++		str = skip.ReplaceAllFunc(str, func(match []byte) []byte {
++			return make([]byte, len(match))
+ 		})
+-	} else {
+-		strbytes = str
+ 	}
+-
+-	match := regex.FindIndex(strbytes)
+-	if match == nil {
+-		return nil
+-	}
+-	// return []int{match.Index, match.Index + match.Length}
+-	return []int{runePos(match[0], str), runePos(match[1], str)}
++	return regex.FindIndex(str)
+ }
+ 
+-func findAllIndex(regex *regexp.Regexp, str []byte) [][]int {
+-	matches := regex.FindAllIndex(str, -1)
+-	for i, m := range matches {
+-		matches[i][0] = runePos(m[0], str)
+-		matches[i][1] = runePos(m[1], str)
++// clusterMatches projects byte-based syntax groups onto the clusters used by
++// the renderer. A cluster takes the style at its first byte.
++func clusterMatches(line []byte, matches LineMatch) LineMatch {
++	if len(matches) == 0 {
++		return matches
++	}
++	result := make(LineMatch, len(matches))
++	g := grapheme.NewIterator(line)
++	pos := 0
++	for x := 0; ; x++ {
++		hasCluster := g.Next()
++		start, _ := g.Positions()
++		for ; pos <= start; pos++ {
++			if group, ok := matches[pos]; ok {
++				result[x] = group
++			}
++		}
++		if !hasCluster {
++			return result
++		}
+ 	}
+-	return matches
+ }
+ 
+ func (h *Highlighter) highlightRegion(highlights LineMatch, start int, canMatchEnd bool, lineNum int, line []byte, curRegion *region, statesOnly bool) LineMatch {
+-	lineLen := CharacterCount(line)
++	lineLen := len(line)
+ 	if start == 0 {
+ 		if !statesOnly {
+ 			if _, ok := highlights[0]; !ok {
+@@ -146,8 +105,8 @@ func (h *Highlighter) highlightRegion(highlights LineMatch, start int, canMatchE
+ 		if !statesOnly {
+ 			highlights[start+firstLoc[0]] = firstRegion.limitGroup
+ 		}
+-		h.highlightEmptyRegion(highlights, start+firstLoc[1], canMatchEnd, lineNum, sliceStart(line, firstLoc[1]), statesOnly)
+-		h.highlightRegion(highlights, start+firstLoc[1], canMatchEnd, lineNum, sliceStart(line, firstLoc[1]), firstRegion, statesOnly)
++		h.highlightEmptyRegion(highlights, start+firstLoc[1], canMatchEnd, lineNum, line[firstLoc[1]:], statesOnly)
++		h.highlightRegion(highlights, start+firstLoc[1], canMatchEnd, lineNum, line[firstLoc[1]:], firstRegion, statesOnly)
+ 		return highlights
+ 	}
+ 
+@@ -160,7 +119,7 @@ func (h *Highlighter) highlightRegion(highlights LineMatch, start int, canMatchE
+ 		if searchNesting {
+ 			for _, p := range curRegion.rules.patterns {
+ 				if curRegion.group == curRegion.limitGroup || p.group == curRegion.limitGroup {
+-					matches := findAllIndex(p.regex, line)
++					matches := p.regex.FindAllIndex(line, -1)
+ 					for _, m := range matches {
+ 						if (endLoc == nil) || (m[0] < endLoc[0]) {
+ 							for i := m[0]; i < m[1]; i++ {
+@@ -187,13 +146,13 @@ func (h *Highlighter) highlightRegion(highlights LineMatch, start int, canMatchE
+ 			if !statesOnly {
+ 				highlights[start+loc[1]] = 0
+ 			}
+-			h.highlightEmptyRegion(highlights, start+loc[1], canMatchEnd, lineNum, sliceStart(line, loc[1]), statesOnly)
++			h.highlightEmptyRegion(highlights, start+loc[1], canMatchEnd, lineNum, line[loc[1]:], statesOnly)
+ 			return highlights
+ 		}
+ 		if !statesOnly {
+ 			highlights[start+loc[1]] = curRegion.parent.group
+ 		}
+-		h.highlightRegion(highlights, start+loc[1], canMatchEnd, lineNum, sliceStart(line, loc[1]), curRegion.parent, statesOnly)
++		h.highlightRegion(highlights, start+loc[1], canMatchEnd, lineNum, line[loc[1]:], curRegion.parent, statesOnly)
+ 		return highlights
+ 	}
+ 
+@@ -205,7 +164,7 @@ func (h *Highlighter) highlightRegion(highlights LineMatch, start int, canMatchE
+ }
+ 
+ func (h *Highlighter) highlightEmptyRegion(highlights LineMatch, start int, canMatchEnd bool, lineNum int, line []byte, statesOnly bool) LineMatch {
+-	lineLen := CharacterCount(line)
++	lineLen := len(line)
+ 	if lineLen == 0 {
+ 		if canMatchEnd {
+ 			h.lastRegion = nil
+@@ -228,8 +187,8 @@ func (h *Highlighter) highlightEmptyRegion(highlights LineMatch, start int, canM
+ 		if !statesOnly {
+ 			highlights[start+firstLoc[0]] = firstRegion.limitGroup
+ 		}
+-		h.highlightEmptyRegion(highlights, start, false, lineNum, sliceEnd(line, firstLoc[0]), statesOnly)
+-		h.highlightRegion(highlights, start+firstLoc[1], canMatchEnd, lineNum, sliceStart(line, firstLoc[1]), firstRegion, statesOnly)
++		h.highlightEmptyRegion(highlights, start, false, lineNum, line[:firstLoc[0]], statesOnly)
++		h.highlightRegion(highlights, start+firstLoc[1], canMatchEnd, lineNum, line[firstLoc[1]:], firstRegion, statesOnly)
+ 		return highlights
+ 	}
+ 
+@@ -243,7 +202,7 @@ func (h *Highlighter) highlightEmptyRegion(highlights LineMatch, start int, canM
+ 
+ 	fullHighlights := make([]Group, len(line))
+ 	for _, p := range h.Def.rules.patterns {
+-		matches := findAllIndex(p.regex, line)
++		matches := p.regex.FindAllIndex(line, -1)
+ 		for _, m := range matches {
+ 			for i := m[0]; i < m[1]; i++ {
+ 				fullHighlights[i] = p.group
+@@ -278,10 +237,11 @@ func (h *Highlighter) HighlightString(input string) []LineMatch {
+ 		highlights := make(LineMatch)
+ 
+ 		if i == 0 || h.lastRegion == nil {
+-			lineMatches = append(lineMatches, h.highlightEmptyRegion(highlights, 0, true, i, line, false))
++			h.highlightEmptyRegion(highlights, 0, true, i, line, false)
+ 		} else {
+-			lineMatches = append(lineMatches, h.highlightRegion(highlights, 0, true, i, line, h.lastRegion, false))
++			h.highlightRegion(highlights, 0, true, i, line, h.lastRegion, false)
+ 		}
++		lineMatches = append(lineMatches, clusterMatches(line, highlights))
+ 	}
+ 
+ 	return lineMatches
+@@ -333,7 +293,7 @@ func (h *Highlighter) HighlightMatches(input LineStates, startline, endline int)
+ 			match = h.highlightRegion(highlights, 0, true, i, line, input.State(i-1), false)
+ 		}
+ 
+-		input.SetMatch(i, match)
++		input.SetMatch(i, clusterMatches(line, match))
+ 		input.Unlock()
+ 	}
+ }
+@@ -403,6 +363,6 @@ func (h *Highlighter) ReHighlightLine(input LineStates, lineN int) {
+ 	}
+ 	curState := h.lastRegion
+ 
+-	input.SetMatch(lineN, match)
++	input.SetMatch(lineN, clusterMatches(line, match))
+ 	input.SetState(lineN, curState)
+ }
+diff --git a/pkg/highlight/unicode.go b/pkg/highlight/unicode.go
+index a18118a..b177caf 100644
+--- a/pkg/highlight/unicode.go
++++ b/pkg/highlight/unicode.go
+@@ -1,85 +1,21 @@
+ package highlight
+ 
+-import (
+-	"unicode"
+-	"unicode/utf8"
+-)
++import "github.com/zyedidia/micro/v2/internal/grapheme"
+ 
+-var minMark = rune(unicode.Mark.R16[0].Lo)
+-
+-func isMark(r rune) bool {
+-	// Fast path
+-	if r < minMark {
+-		return false
+-	}
+-	return unicode.In(r, unicode.Mark)
+-}
+-
+-// DecodeCharacter returns the next character from an array of bytes
+-// A character is a rune along with any accompanying combining runes
++// DecodeCharacter returns the first rune, remaining runes, and byte length of
++// the first extended grapheme cluster in b.
+ func DecodeCharacter(b []byte) (rune, []rune, int) {
+-	r, size := utf8.DecodeRune(b)
+-	b = b[size:]
+-	c, s := utf8.DecodeRune(b)
+-
+-	var combc []rune
+-	for isMark(c) {
+-		combc = append(combc, c)
+-		size += s
+-
+-		b = b[s:]
+-		c, s = utf8.DecodeRune(b)
+-	}
+-
+-	return r, combc, size
++	return grapheme.Decode(b)
+ }
+ 
+-// DecodeCharacterInString returns the next character from a string
+-// A character is a rune along with any accompanying combining runes
+-func DecodeCharacterInString(str string) (rune, []rune, int) {
+-	r, size := utf8.DecodeRuneInString(str)
+-	str = str[size:]
+-	c, s := utf8.DecodeRuneInString(str)
+-
+-	var combc []rune
+-	for isMark(c) {
+-		combc = append(combc, c)
+-		size += s
+-
+-		str = str[s:]
+-		c, s = utf8.DecodeRuneInString(str)
+-	}
+-
+-	return r, combc, size
++func DecodeCharacterInString(s string) (rune, []rune, int) {
++	return grapheme.Decode(s)
+ }
+ 
+-// CharacterCount returns the number of characters in a byte array
+-// Similar to utf8.RuneCount but for unicode characters
+ func CharacterCount(b []byte) int {
+-	s := 0
+-
+-	for len(b) > 0 {
+-		r, size := utf8.DecodeRune(b)
+-		if !isMark(r) {
+-			s++
+-		}
+-
+-		b = b[size:]
+-	}
+-
+-	return s
++	return grapheme.Count(b)
+ }
+ 
+-// CharacterCount returns the number of characters in a string
+-// Similar to utf8.RuneCountInString but for unicode characters
+-func CharacterCountInString(str string) int {
+-	s := 0
+-
+-	for _, r := range str {
+-		if !isMark(r) {
+-			s++
+-		}
+-	}
+-
+-	return s
++func CharacterCountInString(s string) int {
++	return grapheme.Count(s)
+ }
+diff --git a/runtime/help/commands.md b/runtime/help/commands.md
+index 73b25fb..446a6b6 100644
+--- a/runtime/help/commands.md
++++ b/runtime/help/commands.md
+@@ -38,7 +38,7 @@ quotes here but these are not necessary when entering the command in micro.
+ * `quit`: quits micro.
+ 
+ * `goto 'line[:col]'`: goes to the given absolute line (and optional column)
+-   number.
++   number. Columns count Unicode 12.0 extended grapheme clusters.
+    A negative number can be passed to go inward from the end of the file.
+    Example: -5 goes to the 5th-last line in the file.
+ 
+diff --git a/runtime/help/plugins.md b/runtime/help/plugins.md
+index 1117050..b7e08d2 100644
+--- a/runtime/help/plugins.md
++++ b/runtime/help/plugins.md
+@@ -352,8 +352,8 @@ The packages and their contents are listed below (in Go type signatures):
+     [Error](https://pkg.go.dev/builtin#error)
+ 
+ * `micro/util`
+-    - `RuneAt(str string, idx int) string`: returns the utf8 rune at a
+-       given index within a string.
++    - `RuneAt(str string, idx int) string` returns the first rune of the
++       grapheme cluster at the given zero-based index.
+     - `GetLeadingWhitespace(s string) string`: returns the leading
+        whitespace of a string.
+     - `IsWordChar(s string) bool`: returns true if the first rune in a
+@@ -364,8 +364,8 @@ The packages and their contents are listed below (in Go type signatures):
+     - `SemVersion`: micro's semantic version
+     - `HttpRequest(method string, url string, headers []string)
+                   (http.Response, error)`: makes a http request.
+-    - `CharacterCountInString(str string) int`: returns the number of
+-       characters in a string
++    - `CharacterCountInString(str string) int` returns the number of
++       Unicode 12.0 extended grapheme clusters in a string.
+     - `RuneStr(r rune) string`: converts a rune to a string.
+ 
+     Relevant links:

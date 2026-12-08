@@ -1,0 +1,871 @@
+diff --git a/tests/reserved_storage.rs b/tests/reserved_storage.rs
+new file mode 100644
+index 0000000..3172b27
+--- /dev/null
++++ b/tests/reserved_storage.rs
+@@ -0,0 +1,865 @@
++use std::alloc::{GlobalAlloc, Layout, System};
++use std::cell::Cell;
++use std::hash::BuildHasher;
++
++use hashlink::linked_hash_map::{Entry, RawEntryMut};
++use hashlink::{LinkedHashMap, LinkedHashSet, LruCache};
++use rustc_hash::FxBuildHasher;
++
++#[derive(Clone, Copy, Default)]
++struct HeapActivity {
++    allocation_calls: usize,
++    live_bytes: isize,
++}
++
++thread_local! {
++    static HEAP_ACTIVITY: Cell<Option<HeapActivity>> = const { Cell::new(None) };
++}
++
++struct MeasuringAllocator;
++
++#[global_allocator]
++static ALLOCATOR: MeasuringAllocator = MeasuringAllocator;
++
++fn record(allocation_calls: usize, byte_delta: isize) {
++    // The const TLS initializer needs no heap storage. Other test threads have independent counters.
++    let _ = HEAP_ACTIVITY.try_with(|activity| {
++        if let Some(mut measured) = activity.get() {
++            measured.allocation_calls = measured.allocation_calls.wrapping_add(allocation_calls);
++            measured.live_bytes = measured.live_bytes.wrapping_add(byte_delta);
++            activity.set(Some(measured));
++        }
++    });
++}
++
++fn record_allocation(ptr: *mut u8, byte_delta: isize) {
++    record(1, if ptr.is_null() { 0 } else { byte_delta });
++}
++
++unsafe impl GlobalAlloc for MeasuringAllocator {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        let ptr = unsafe { System.alloc(layout) };
++        record_allocation(ptr, layout.size() as isize);
++        ptr
++    }
++
++    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
++        let ptr = unsafe { System.alloc_zeroed(layout) };
++        record_allocation(ptr, layout.size() as isize);
++        ptr
++    }
++
++    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
++        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
++        record_allocation(new_ptr, new_size as isize - layout.size() as isize);
++        new_ptr
++    }
++
++    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
++        unsafe { System.dealloc(ptr, layout) };
++        record(0, -(layout.size() as isize));
++    }
++}
++
++struct HeapMeasurement;
++
++impl HeapMeasurement {
++    fn start() -> Self {
++        HEAP_ACTIVITY.with(|activity| {
++            assert!(
++                activity.get().is_none(),
++                "heap measurements must not overlap"
++            );
++            activity.set(Some(HeapActivity::default()));
++        });
++        Self
++    }
++
++    fn snapshot(&self) -> HeapActivity {
++        HEAP_ACTIVITY.with(|activity| activity.get().unwrap())
++    }
++}
++
++impl Drop for HeapMeasurement {
++    fn drop(&mut self) {
++        HEAP_ACTIVITY.with(|activity| activity.set(None));
++    }
++}
++
++#[track_caller]
++fn without_allocations<T>(insert: impl FnOnce() -> T) -> T {
++    let measurement = HeapMeasurement::start();
++    let result = insert();
++    let calls = measurement.snapshot().allocation_calls;
++    drop(measurement);
++    assert_eq!(calls, 0, "insertion within the budget called the allocator");
++    result
++}
++
++const BUDGET: u64 = 12;
++const CHURN_BUDGET: u64 = 112;
++const CHURN_END: u64 = 16 * CHURN_BUDGET;
++const BATCH: u64 = 65_536;
++const SURVIVOR_STRIDE: u64 = 1_024;
++
++fn value(key: u64) -> u64 {
++    key + 100
++}
++
++fn pair(key: u64) -> (u64, u64) {
++    (key, value(key))
++}
++
++fn assert_map_contents<S: BuildHasher>(
++    map: &LinkedHashMap<u64, u64, S>,
++    keys: impl IntoIterator<Item = u64>,
++) {
++    let expected: Vec<_> = keys.into_iter().map(pair).collect();
++    let actual: Vec<_> = map.iter().map(|(&key, &value)| (key, value)).collect();
++    assert_eq!(actual, expected);
++    for (key, value) in expected {
++        assert_eq!(map.get(&key), Some(&value), "lookup for map key {key}");
++    }
++}
++
++fn assert_set_contents<S: BuildHasher>(
++    set: &LinkedHashSet<u64, S>,
++    keys: impl IntoIterator<Item = u64>,
++) {
++    let expected: Vec<_> = keys.into_iter().collect();
++    assert_eq!(set.iter().copied().collect::<Vec<_>>(), expected);
++    for key in expected {
++        assert!(set.contains(&key), "set lookup did not find {key}");
++    }
++}
++
++fn assert_cache_contents<S: BuildHasher>(
++    cache: &LruCache<u64, u64, S>,
++    keys: impl IntoIterator<Item = u64>,
++) {
++    let expected: Vec<_> = keys.into_iter().map(pair).collect();
++    assert_eq!(cache.len(), expected.len());
++    let actual: Vec<_> = cache.iter().map(|(&key, &value)| (key, value)).collect();
++    assert_eq!(actual, expected);
++    for (key, value) in expected {
++        assert_eq!(cache.peek(&key), Some(&value), "lookup for cache key {key}");
++    }
++}
++
++fn assert_batch_limits(cycle_calls: usize, live_bytes: isize) {
++    assert!(
++        cycle_calls <= 8,
++        "reserve, fill, clear and refill made {cycle_calls} allocation calls, expected at most 8"
++    );
++    assert!(
++        (0..=16 * 1024).contains(&live_bytes),
++        "shrunken collection has {live_bytes} live heap bytes, expected at most 16 KiB"
++    );
++}
++
++#[test]
++fn map_with_capacity_covers_ordinary_insertions() {
++    let mut map = LinkedHashMap::with_capacity(BUDGET as usize);
++
++    without_allocations(|| {
++        for key in 0..BUDGET {
++            map.insert(key, value(key));
++        }
++    });
++
++    assert_map_contents(&map, 0..BUDGET);
++}
++
++#[test]
++fn map_reserve_on_empty_covers_front_insertions() {
++    let mut map = LinkedHashMap::new();
++    map.reserve(BUDGET as usize);
++
++    without_allocations(|| {
++        for key in 0..BUDGET {
++            map.insert_front(key, value(key));
++        }
++    });
++
++    assert_map_contents(&map, (0..BUDGET).rev());
++}
++
++#[test]
++fn map_try_reserve_on_empty_covers_lazy_raw_entries() {
++    let mut map = LinkedHashMap::new();
++    assert!(map.try_reserve(BUDGET as usize).is_ok());
++
++    without_allocations(|| {
++        for key in 0..BUDGET {
++            map.raw_entry_mut()
++                .from_key(&key)
++                .or_insert_with(|| pair(key));
++        }
++    });
++
++    assert_map_contents(&map, 0..BUDGET);
++}
++
++#[test]
++fn map_reserve_on_nonempty_map_covers_additional_entries() {
++    let mut map = LinkedHashMap::new();
++    map.extend([21, 19, 20].map(pair));
++    map.reserve(BUDGET as usize);
++
++    without_allocations(|| {
++        for key in 0..BUDGET {
++            map.insert(key, value(key));
++        }
++    });
++
++    assert_map_contents(&map, [21, 19, 20].into_iter().chain(0..BUDGET));
++}
++
++#[test]
++fn map_try_reserve_on_nonempty_map_expands_a_partly_used_budget() {
++    let mut map = LinkedHashMap::with_capacity(4);
++    map.extend([31, 29, 30].map(pair));
++    assert_eq!(map.remove(&29), Some(value(29)));
++    assert!(map.try_reserve(BUDGET as usize).is_ok());
++
++    without_allocations(|| {
++        for key in 0..BUDGET {
++            map.entry(key).or_insert_with(|| value(key));
++        }
++    });
++
++    assert_map_contents(&map, [31, 30].into_iter().chain(0..BUDGET));
++}
++
++#[test]
++fn map_replace_can_update_and_append_within_the_budget() {
++    let mut map = LinkedHashMap::with_capacity(3);
++    map.extend([3, 1].map(pair));
++
++    let previous = without_allocations(|| (map.replace(3, 700), map.replace(2, value(2))));
++
++    assert_eq!(previous, (Some(value(3)), None));
++    assert_eq!(map.keys().copied().collect::<Vec<_>>(), [3, 1, 2]);
++    assert_eq!(map.get(&3), Some(&700));
++    assert_eq!(map.get(&2), Some(&value(2)));
++}
++
++#[test]
++fn map_entry_or_insert_handles_hits_and_misses_within_the_budget() {
++    let mut map = LinkedHashMap::with_capacity(3);
++    map.extend([1, 2].map(pair));
++
++    let (inserted, existing) = without_allocations(|| {
++        let inserted = *map.entry(3).or_insert(value(3));
++        let existing = *map.entry(1).or_insert(0);
++        (inserted, existing)
++    });
++
++    assert_eq!((inserted, existing), (value(3), value(1)));
++    assert_map_contents(&map, [2, 3, 1]);
++}
++
++#[test]
++fn map_vacant_insert_entry_uses_the_budget_and_returns_the_new_entry() {
++    let mut map = LinkedHashMap::new();
++    map.reserve(BUDGET as usize);
++
++    without_allocations(|| {
++        for key in 0..BUDGET {
++            let Entry::Vacant(entry) = map.entry(key) else {
++                panic!("fresh key {key} should be vacant");
++            };
++            let mut occupied = entry.insert_entry(value(key));
++            occupied.to_front();
++        }
++    });
++
++    assert_map_contents(&map, (0..BUDGET).rev());
++}
++
++#[test]
++fn map_prehashed_raw_insertions_use_reserved_storage() {
++    let hasher = FxBuildHasher;
++    let mut map = LinkedHashMap::with_capacity_and_hasher(BUDGET as usize, hasher);
++
++    without_allocations(|| {
++        for key in 0..BUDGET {
++            let hash = hasher.hash_one(key);
++            let RawEntryMut::Vacant(entry) =
++                map.raw_entry_mut().from_key_hashed_nocheck(hash, &key)
++            else {
++                panic!("fresh key {key} should be vacant");
++            };
++            entry.insert_entry_hashed_nocheck(hash, key, value(key));
++        }
++    });
++
++    assert_map_contents(&map, 0..BUDGET);
++}
++
++#[test]
++fn map_raw_insertion_with_caller_hasher_uses_reserved_storage() {
++    struct RawKey(u64);
++
++    let mut map = LinkedHashMap::<RawKey, u64>::with_capacity(BUDGET as usize);
++    let hash_key = |key: &RawKey| FxBuildHasher.hash_one(key.0);
++
++    without_allocations(|| {
++        for key in 0..BUDGET {
++            let hash = hash_key(&RawKey(key));
++            let RawEntryMut::Vacant(entry) = map.raw_entry_mut().from_hash(hash, |k| k.0 == key)
++            else {
++                panic!("fresh key {key} should be vacant");
++            };
++            entry.insert_with_hasher(hash, RawKey(key), value(key), hash_key);
++        }
++    });
++
++    assert!(map.keys().map(|key| key.0).eq(0..BUDGET), "raw key order");
++    for key in 0..BUDGET {
++        let hash = hash_key(&RawKey(key));
++        let found = map.raw_entry().from_hash(hash, |k| k.0 == key);
++        assert_eq!(found.map(|(k, &v)| (k.0, v)), Some(pair(key)));
++    }
++}
++
++#[test]
++fn map_cursor_insert_after_from_empty_uses_reserved_storage() {
++    let mut map = LinkedHashMap::new();
++    map.reserve(BUDGET as usize);
++
++    without_allocations(|| {
++        let mut cursor = map.cursor_front_mut();
++        for key in 0..BUDGET {
++            cursor.insert_after(key, value(key));
++            cursor.move_next();
++        }
++    });
++
++    assert_map_contents(&map, 0..BUDGET);
++}
++
++#[test]
++fn map_cursor_insertions_around_an_existing_entry_use_reserved_storage() {
++    let mut map = LinkedHashMap::with_capacity(5);
++    map.extend([9, 12, 2].map(pair));
++
++    let previous = without_allocations(|| {
++        let mut cursor = map.cursor_back_mut();
++        cursor.move_prev();
++        (
++            cursor.insert_before(6, value(6)),
++            cursor.insert_after(7, value(7)),
++        )
++    });
++
++    assert_eq!(previous, (None, None));
++    assert_map_contents(&map, [9, 6, 12, 7, 2]);
++}
++
++#[test]
++fn map_extend_uses_reservation_without_an_exact_size_hint() {
++    let mut map = LinkedHashMap::with_capacity(BUDGET as usize);
++    let entries = (0..2 * BUDGET).filter(|key| key % 2 == 0).map(pair);
++
++    without_allocations(|| map.extend(entries));
++
++    assert_map_contents(&map, (0..2 * BUDGET).step_by(2));
++}
++
++#[test]
++fn map_extend_borrowed_reuses_budget_when_input_repeats_keys() {
++    let mut map = LinkedHashMap::with_capacity(3);
++    map.extend([0, 1].map(pair));
++    let entries = [2, 0, 1, 0].map(pair);
++
++    without_allocations(|| map.extend(entries.iter().map(|(key, value)| (key, value))));
++
++    assert_map_contents(&map, [2, 1, 0]);
++}
++
++#[test]
++fn map_reuses_reserved_storage_during_removal_churn() {
++    let mut map = LinkedHashMap::with_hasher(FxBuildHasher);
++    map.reserve(CHURN_BUDGET as usize);
++    map.extend((0..CHURN_BUDGET).map(pair));
++
++    for key in CHURN_BUDGET..CHURN_END {
++        map.remove(&(key - CHURN_BUDGET));
++        without_allocations(|| map.insert(key, value(key)));
++    }
++
++    assert_map_contents(&map, CHURN_END - CHURN_BUDGET..CHURN_END);
++}
++
++#[test]
++fn map_ordered_retain_preserves_budget_for_refill() {
++    let mut map = LinkedHashMap::with_capacity(BUDGET as usize);
++    map.extend([4, 1, 7, 5, 0, 3, 2, 6].map(pair));
++    map.retain_with_order(|key, _| key % 2 == 0);
++    let fresh = 20..20 + BUDGET - 4;
++
++    without_allocations(|| map.extend(fresh.clone().map(pair)));
++
++    assert_map_contents(&map, [4, 0, 2, 6].into_iter().chain(fresh));
++}
++
++#[test]
++fn map_clear_preserves_budget_for_front_insertions() {
++    let mut map = LinkedHashMap::with_capacity(BUDGET as usize);
++    map.extend((0..BUDGET).map(pair));
++    map.clear();
++    assert_eq!(map.len(), 0);
++
++    without_allocations(|| {
++        for key in BUDGET..2 * BUDGET {
++            map.insert_front(key, value(key));
++        }
++    });
++
++    assert_map_contents(&map, (BUDGET..2 * BUDGET).rev());
++}
++
++#[test]
++fn map_dropped_double_ended_drain_preserves_budget_for_refill() {
++    let mut map = LinkedHashMap::with_capacity(BUDGET as usize);
++    map.extend([4, 7, 5, 1].map(pair));
++    let mut drain = map.drain();
++    assert_eq!(drain.next(), Some(pair(4)));
++    assert_eq!(drain.next_back(), Some(pair(1)));
++    drop(drain);
++    assert_eq!(map.len(), 0);
++
++    without_allocations(|| map.extend((BUDGET..2 * BUDGET).map(pair)));
++
++    assert_map_contents(&map, BUDGET..2 * BUDGET);
++}
++
++#[test]
++fn map_reserved_batch_reuses_storage_and_shrinks_in_order() {
++    let refill = BATCH..2 * BATCH;
++    // Track live bytes from construction, and count cycle calls starting at reserve.
++    let measurement = HeapMeasurement::start();
++    let mut map = LinkedHashMap::new();
++    let before_reserve = measurement.snapshot().allocation_calls;
++    map.reserve(BATCH as usize);
++    map.extend((0..BATCH).map(pair));
++    map.clear();
++    map.extend(refill.clone().rev().map(pair));
++    let cycle_calls = measurement.snapshot().allocation_calls - before_reserve;
++    map.retain(|key, _| (key + 1) % SURVIVOR_STRIDE == 0);
++    map.shrink_to_fit();
++    let live_bytes = measurement.snapshot().live_bytes;
++    drop(measurement);
++
++    assert_batch_limits(cycle_calls, live_bytes);
++    assert_map_contents(&map, refill.rev().step_by(SURVIVOR_STRIDE as usize));
++}
++
++#[test]
++fn set_with_capacity_covers_ordinary_insertions() {
++    let mut set = LinkedHashSet::with_capacity(BUDGET as usize);
++
++    without_allocations(|| {
++        for key in 0..BUDGET {
++            set.insert(key);
++        }
++    });
++
++    assert_set_contents(&set, 0..BUDGET);
++}
++
++#[test]
++fn set_reserve_on_empty_covers_get_or_insert() {
++    let mut set = LinkedHashSet::new();
++    set.reserve(BUDGET as usize);
++
++    without_allocations(|| {
++        for key in (0..BUDGET).rev() {
++            set.get_or_insert(key);
++        }
++    });
++
++    assert_set_contents(&set, (0..BUDGET).rev());
++}
++
++#[test]
++fn set_try_reserve_on_empty_covers_lazy_insertions() {
++    let mut set = LinkedHashSet::new();
++    assert!(set.try_reserve(BUDGET as usize).is_ok());
++
++    without_allocations(|| {
++        for key in 0..BUDGET {
++            set.get_or_insert_with(&key, |key| *key);
++        }
++    });
++
++    assert_set_contents(&set, 0..BUDGET);
++}
++
++#[test]
++fn set_reserve_on_nonempty_set_covers_additional_entries() {
++    let mut set = LinkedHashSet::new();
++    set.extend([17, 19, 18]);
++    set.reserve(BUDGET as usize);
++
++    without_allocations(|| set.extend(0..BUDGET));
++
++    assert_set_contents(&set, [17, 19, 18].into_iter().chain(0..BUDGET));
++}
++
++#[test]
++fn set_try_reserve_on_nonempty_set_expands_a_partly_used_budget() {
++    let mut set = LinkedHashSet::with_capacity(4);
++    set.extend([22, 20, 21]);
++    assert!(set.remove(&20), "the seeded key should be removed");
++    assert!(set.try_reserve(BUDGET as usize).is_ok());
++
++    without_allocations(|| {
++        for key in 0..BUDGET {
++            set.insert(key);
++        }
++    });
++
++    assert_set_contents(&set, [22, 21].into_iter().chain(0..BUDGET));
++}
++
++#[test]
++fn set_replace_can_update_and_append_within_the_budget() {
++    let mut set = LinkedHashSet::with_capacity(3);
++    set.extend([3, 1]);
++
++    let previous = without_allocations(|| (set.replace(3), set.replace(2)));
++
++    assert_eq!(previous, (Some(3), None));
++    assert_set_contents(&set, [3, 1, 2]);
++}
++
++#[test]
++fn set_extend_reuses_budget_when_input_repeats_keys() {
++    let mut set = LinkedHashSet::with_capacity(BUDGET as usize);
++    let keys = (0..BUDGET).chain((0..BUDGET).rev());
++
++    without_allocations(|| set.extend(keys));
++
++    assert_set_contents(&set, (0..BUDGET).rev());
++}
++
++#[test]
++fn set_extend_borrowed_uses_reserved_storage() {
++    let mut set = LinkedHashSet::with_capacity(5);
++    set.extend([4, 2]);
++    let keys = [3, 1, 5];
++
++    without_allocations(|| set.extend(&keys));
++
++    assert_set_contents(&set, [4, 2, 3, 1, 5]);
++}
++
++#[test]
++fn set_reuses_reserved_storage_when_taking_and_replacing_groups_of_keys() {
++    const GROUP: u64 = 4;
++    let mut set = LinkedHashSet::with_capacity_and_hasher(CHURN_BUDGET as usize, FxBuildHasher);
++    set.extend(0..CHURN_BUDGET);
++
++    for start in (CHURN_BUDGET..CHURN_END).step_by(GROUP as usize) {
++        let oldest = start - CHURN_BUDGET;
++        for key in oldest..oldest + GROUP {
++            set.take(&key);
++        }
++        without_allocations(|| {
++            for key in start..start + GROUP {
++                set.get_or_insert(key);
++            }
++        });
++    }
++
++    assert_set_contents(&set, CHURN_END - CHURN_BUDGET..CHURN_END);
++}
++
++#[test]
++fn set_retain_preserves_budget_for_refill() {
++    let mut set = LinkedHashSet::with_capacity(BUDGET as usize);
++    set.extend([8, 6, 3, 5, 2, 1]);
++    set.retain(|key| key % 2 != 0);
++    let fresh = 20..20 + BUDGET - 3;
++
++    without_allocations(|| set.extend(fresh.clone()));
++
++    assert_set_contents(&set, [3, 5, 1].into_iter().chain(fresh));
++}
++
++#[test]
++fn set_clear_preserves_budget_for_replace() {
++    let mut set = LinkedHashSet::with_capacity(BUDGET as usize);
++    set.extend(0..BUDGET);
++    set.clear();
++    assert_eq!(set.len(), 0);
++
++    without_allocations(|| {
++        for key in BUDGET..2 * BUDGET {
++            set.replace(key);
++        }
++    });
++
++    assert_set_contents(&set, BUDGET..2 * BUDGET);
++}
++
++#[test]
++fn set_dropped_drain_preserves_budget_for_bulk_refill() {
++    let mut set = LinkedHashSet::new();
++    assert!(set.try_reserve(BUDGET as usize).is_ok());
++    set.extend([3, 2, 4, 1]);
++    let mut drain = set.drain();
++    assert_eq!(drain.next_back(), Some(1));
++    drop(drain);
++    assert_eq!(set.len(), 0);
++
++    without_allocations(|| set.extend(BUDGET..2 * BUDGET));
++
++    assert_set_contents(&set, BUDGET..2 * BUDGET);
++}
++
++#[test]
++fn set_reserved_batch_reuses_storage_and_shrinks_in_order() {
++    let refill = BATCH..2 * BATCH;
++    let measurement = HeapMeasurement::start();
++    let mut set = LinkedHashSet::new();
++    let before_reserve = measurement.snapshot().allocation_calls;
++    set.reserve(BATCH as usize);
++    set.extend(0..BATCH);
++    set.clear();
++    set.extend(refill.clone().rev());
++    let cycle_calls = measurement.snapshot().allocation_calls - before_reserve;
++    set.retain(|key| (key + 1) % SURVIVOR_STRIDE == 0);
++    set.shrink_to_fit();
++    let live_bytes = measurement.snapshot().live_bytes;
++    drop(measurement);
++
++    assert_batch_limits(cycle_calls, live_bytes);
++    assert_set_contents(&set, refill.rev().step_by(SURVIVOR_STRIDE as usize));
++}
++
++fn cache_at_limit() -> LruCache<u64, u64> {
++    let mut cache = LruCache::new(BUDGET as usize);
++    for key in 0..BUDGET {
++        cache.insert(key, value(key));
++    }
++    cache
++}
++
++#[test]
++fn cache_full_insert_reuses_storage_and_evicts_the_least_recent_key() {
++    let mut cache = cache_at_limit();
++    assert_eq!(cache.get(&0), Some(&value(0)));
++
++    let previous = without_allocations(|| cache.insert(BUDGET, value(BUDGET)));
++
++    assert_eq!(previous, None);
++    assert_eq!(cache.peek(&1), None);
++    assert_cache_contents(&cache, (2..BUDGET).chain([0, BUDGET]));
++}
++
++#[test]
++fn cache_warm_eviction_churn_reuses_storage() {
++    let limit = CHURN_BUDGET - 1;
++    let mut cache = LruCache::with_hasher(limit as usize, FxBuildHasher);
++    cache.extend((0..CHURN_BUDGET).map(pair));
++
++    without_allocations(|| {
++        for key in CHURN_BUDGET..CHURN_END {
++            cache.insert(key, value(key));
++        }
++    });
++
++    assert_cache_contents(&cache, CHURN_END - limit..CHURN_END);
++}
++
++#[test]
++fn cache_vacant_entry_at_limit_keeps_one_extra_item_without_allocating() {
++    let mut cache = cache_at_limit();
++
++    let stored = without_allocations(|| *cache.entry(BUDGET).or_insert(value(BUDGET)));
++
++    assert_eq!(stored, value(BUDGET));
++    assert_cache_contents(&cache, 0..=BUDGET);
++}
++
++#[test]
++fn cache_vacant_raw_entry_at_limit_keeps_one_extra_item_without_allocating() {
++    let mut cache = cache_at_limit();
++
++    let stored = without_allocations(|| {
++        let (key, value) = cache
++            .raw_entry_mut()
++            .from_key(&BUDGET)
++            .or_insert_with(|| pair(BUDGET));
++        (*key, *value)
++    });
++
++    assert_eq!(stored, pair(BUDGET));
++    assert_cache_contents(&cache, 0..=BUDGET);
++}
++
++#[test]
++fn cache_ordinary_insert_after_entry_overflow_evicts_without_allocating() {
++    let mut cache = cache_at_limit();
++    cache.entry(BUDGET).or_insert(value(BUDGET));
++    assert_eq!(cache.len(), (BUDGET + 1) as usize);
++
++    let previous = without_allocations(|| cache.insert(BUDGET + 1, value(BUDGET + 1)));
++
++    assert_eq!(previous, None);
++    assert_eq!(cache.peek(&0), None);
++    assert_cache_contents(&cache, 1..=BUDGET + 1);
++}
++
++#[test]
++fn cache_cursor_insertion_at_limit_uses_the_entry_budget() {
++    let mut cache = cache_at_limit();
++
++    let previous = without_allocations(|| {
++        let Entry::Occupied(entry) = cache.entry(1) else {
++            panic!("seeded key 1 should be occupied");
++        };
++        entry.cursor_mut().insert_before(BUDGET, value(BUDGET))
++    });
++
++    assert_eq!(previous, None);
++    assert_cache_contents(&cache, [0, BUDGET].into_iter().chain(1..BUDGET));
++}
++
++#[test]
++fn cache_extend_reuses_the_warmed_budget_through_evictions() {
++    let mut cache = cache_at_limit();
++
++    without_allocations(|| cache.extend((BUDGET..3 * BUDGET).map(pair)));
++
++    assert_cache_contents(&cache, 2 * BUDGET..3 * BUDGET);
++}
++
++#[test]
++fn cache_clear_preserves_budget_for_mixed_entry_refill() {
++    let mut cache = cache_at_limit();
++    cache.clear();
++    assert_eq!(cache.len(), 0);
++
++    without_allocations(|| {
++        for key in BUDGET..BUDGET + BUDGET / 2 {
++            cache.entry(key).or_insert(value(key));
++        }
++        for key in BUDGET + BUDGET / 2..=2 * BUDGET {
++            cache
++                .raw_entry_mut()
++                .from_key(&key)
++                .or_insert(key, value(key));
++        }
++    });
++
++    assert_cache_contents(&cache, BUDGET..=2 * BUDGET);
++}
++
++#[test]
++fn cache_dropped_partial_drain_preserves_the_entry_budget() {
++    let mut cache = cache_at_limit();
++    let mut drain = cache.drain();
++    assert_eq!(drain.next(), Some(pair(0)));
++    drop(drain);
++    assert_eq!(cache.len(), 0);
++
++    without_allocations(|| {
++        for key in BUDGET..=2 * BUDGET {
++            cache.entry(key).or_insert(value(key));
++        }
++    });
++
++    assert_cache_contents(&cache, BUDGET..=2 * BUDGET);
++}
++
++#[test]
++fn cache_removal_preserves_budget_for_a_replacement_and_an_extra_entry() {
++    let mut cache = cache_at_limit();
++    let missing = BUDGET / 2;
++    assert_eq!(cache.remove_entry(&missing), Some(pair(missing)));
++
++    without_allocations(|| {
++        cache.insert(BUDGET, value(BUDGET));
++        cache
++            .raw_entry_mut()
++            .from_key(&(BUDGET + 1))
++            .or_insert(BUDGET + 1, value(BUDGET + 1));
++    });
++
++    assert_eq!(cache.peek(&missing), None);
++    assert_cache_contents(&cache, (0..missing).chain(missing + 1..=BUDGET + 1));
++}
++
++#[test]
++fn cache_filled_through_raw_entries_is_ready_for_ordinary_eviction() {
++    let mut cache = LruCache::new(BUDGET as usize);
++    for key in 0..BUDGET {
++        cache
++            .raw_entry_mut()
++            .from_key(&key)
++            .or_insert(key, value(key));
++    }
++
++    without_allocations(|| cache.insert(BUDGET, value(BUDGET)));
++
++    assert_cache_contents(&cache, 1..=BUDGET);
++}
++
++#[test]
++fn cache_reaching_an_increased_limit_prepares_the_extra_entry_budget() {
++    let mut cache = cache_at_limit();
++    let new_limit = 2 * BUDGET;
++    cache.set_capacity(new_limit as usize);
++    cache.extend((BUDGET..new_limit).map(pair));
++
++    without_allocations(|| *cache.entry(new_limit).or_insert(value(new_limit)));
++
++    assert_cache_contents(&cache, 0..=new_limit);
++}
++
++#[test]
++fn cache_ordinary_eviction_reuses_budget_after_cursor_fills_raised_limit() {
++    const NEW_LIMIT: u64 = 31;
++    let mut cache = cache_at_limit();
++    cache.set_capacity(NEW_LIMIT as usize);
++    {
++        let Entry::Occupied(entry) = cache.entry(BUDGET - 1) else {
++            panic!("the last seeded entry should be occupied");
++        };
++        let mut cursor = entry.cursor_mut();
++        // Stay in one cursor through the new limit and the permitted extra entry.
++        for key in BUDGET..=NEW_LIMIT {
++            cursor.insert_after(key, value(key));
++            cursor.move_next();
++        }
++    }
++    assert_eq!(cache.len(), (NEW_LIMIT + 1) as usize);
++
++    let previous = without_allocations(|| cache.insert(NEW_LIMIT + 1, value(NEW_LIMIT + 1)));
++
++    assert_eq!(previous, None);
++    assert_eq!(cache.peek(&0), None);
++    assert_cache_contents(&cache, 1..=NEW_LIMIT + 1);
++}
++
++#[test]
++fn cache_raw_entry_at_zero_limit_does_not_allocate() {
++    let mut cache = LruCache::<u64, u64>::new(0);
++    assert_eq!((cache.len(), cache.capacity()), (0, 0));
++    let key = 17;
++
++    let stored = without_allocations(|| {
++        let (stored_key, stored_value) = cache
++            .raw_entry_mut()
++            .from_key(&key)
++            .or_insert(key, value(key));
++        (*stored_key, *stored_value)
++    });
++
++    assert_eq!(stored, pair(key));
++    assert_cache_contents(&cache, [key]);
++}

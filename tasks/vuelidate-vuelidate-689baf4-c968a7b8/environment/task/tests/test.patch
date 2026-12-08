@@ -1,0 +1,949 @@
+diff --git a/packages/vuelidate/test/unit/specs/keyedArrayAsync.spec.js b/packages/vuelidate/test/unit/specs/keyedArrayAsync.spec.js
+new file mode 100644
+index 0000000..2fceff7
+--- /dev/null
++++ b/packages/vuelidate/test/unit/specs/keyedArrayAsync.spec.js
+@@ -0,0 +1,368 @@
++import { computed, h, isVue3, nextTick, reactive, ref } from 'vue-demi'
++import withAsync from '@vuelidate/validators/src/utils/withAsync'
++import { flushPromises, mount } from '../test-utils'
++import { useVuelidate } from '../../../src'
++
++function keyed (rowRules) {
++  return { $each: { $trackBy: 'id', ...rowRules } }
++}
++
++function line (id) {
++  return { id, email: `${id}@example.com` }
++}
++
++function deferredRule (keyFor = email => email, watchTarget) {
++  const checks = new Map()
++  const rule = withAsync(email => {
++    return new Promise((resolve, reject) => {
++      checks.set(keyFor(email), { resolve, reject })
++    })
++  }, watchTarget)
++  return { rule, checks }
++}
++
++let wrapper
++
++async function mountForm (rules, model, config = { $lazy: true }) {
++  const state = reactive(model)
++  wrapper = mount({
++    setup: () => ({ v: useVuelidate(rules, state, config) }),
++    render: () => h('form')
++  })
++  await nextTick()
++  return { state, vm: wrapper.vm }
++}
++
++async function mountLineChecks (lines, extraRules, config) {
++  const { rule, checks } = deferredRule()
++  const { state, vm } = await mountForm({ lines: keyed({ email: { remote: rule } }), ...extraRules }, { lines }, config)
++  return { state, vm, checks }
++}
++
++async function overlappingChecks () {
++  const { state, vm, checks } = await mountLineChecks([line('billing')])
++  vm.v.lines.$each[0].email.$touch()
++  await flushPromises()
++  const original = checks.get('billing@example.com')
++
++  state.lines[0].email = 'accounts@example.com'
++  await flushPromises()
++  return { vm, original, latest: checks.get('accounts@example.com') }
++}
++
++function observeSubmission (validation) {
++  const outcome = []
++  validation.$validate().then(valid => outcome.push(valid), error => outcome.push(error))
++  return outcome
++}
++
++afterEach(() => {
++  if (isVue3) wrapper?.unmount()
++  else wrapper?.destroy()
++  wrapper = undefined
++})
++
++describe('Keyed array async rules', () => {
++  it('reports the original check at its new path when a touched row moves', async () => {
++    const { state, vm, checks } = await mountLineChecks([line('billing'), line('shipping')])
++    vm.v.lines.$each[0].email.$touch()
++    await flushPromises()
++    expect(vm.v.lines.$each[0].email.$pending).toBe(true)
++    const original = checks.get('billing@example.com')
++
++    state.lines.reverse()
++    await nextTick()
++    expect(vm.v.lines.$each[1].email.$dirty).toBe(true)
++    expect(vm.v.lines.$each[1].email.$pending).toBe(true)
++    original.resolve({ $valid: false })
++    await flushPromises()
++
++    expect(vm.v.lines.$each[1].email.$pending).toBe(false)
++    expect(vm.v.$errors.map(error => error.$propertyPath)).toEqual(['lines.1.email'])
++  })
++
++  it('ignores an obsolete failure while the latest check is still pending', async () => {
++    const { vm, original } = await overlappingChecks()
++    expect(vm.v.$pending).toBe(true)
++    const invalidBeforeSettlement = vm.v.lines.$each[0].email.$invalid
++
++    original.resolve(false)
++    await flushPromises()
++
++    expect(vm.v.lines.$each[0].email.$invalid).toBe(invalidBeforeSettlement)
++    expect(vm.v.$invalid).toBe(invalidBeforeSettlement)
++    expect(vm.v.$pending).toBe(true)
++  })
++
++  it('ends pending when the latest check settles while an obsolete check is unresolved', async () => {
++    const { vm, latest } = await overlappingChecks()
++    expect(vm.v.$pending).toBe(true)
++
++    latest.resolve(true)
++    await flushPromises()
++
++    expect(vm.v.lines.$each[0].email.$pending).toBe(false)
++    expect(vm.v.$pending).toBe(false)
++  })
++
++  it('keeps the latest failure when an older check succeeds later', async () => {
++    const { vm, original, latest } = await overlappingChecks()
++    latest.resolve(false)
++    await flushPromises()
++    expect(vm.v.$invalid).toBe(true)
++
++    original.resolve(true)
++    await flushPromises()
++
++    expect(vm.v.$invalid).toBe(true)
++  })
++
++  it('keeps the latest success when an older check rejects later', async () => {
++    const { vm, original, latest } = await overlappingChecks()
++    latest.resolve(true)
++    await flushPromises()
++    expect(vm.v.$invalid).toBe(false)
++
++    original.reject(new Error('Obsolete server request failed'))
++    await flushPromises()
++
++    expect(vm.v.$invalid).toBe(false)
++  })
++
++  it('reports the rejection of the active check as a row error', async () => {
++    const { vm, checks } = await mountLineChecks([line('billing')])
++    const failure = new Error('Server request failed')
++    vm.v.lines.$each[0].email.$touch()
++    await flushPromises()
++
++    checks.get('billing@example.com').reject(failure)
++    await flushPromises()
++
++    expect(vm.v.$errors.map(error => [error.$propertyPath, error.$response])).toEqual([
++      ['lines.0.email', failure]
++    ])
++  })
++
++  it('keeps the field pending until both independent rules have settled', async () => {
++    const availability = deferredRule()
++    const permission = deferredRule()
++    const { vm } = await mountForm({
++      lines: keyed({ email: { available: availability.rule, permitted: permission.rule } })
++    }, { lines: [line('billing')] })
++    vm.v.lines.$each[0].email.$touch()
++    await flushPromises()
++
++    availability.checks.get('billing@example.com').resolve(true)
++    await flushPromises()
++    expect(vm.v.lines.$each[0].email.$pending).toBe(true)
++
++    permission.checks.get('billing@example.com').resolve(true)
++    await flushPromises()
++    expect(vm.v.lines.$each[0].email.$pending).toBe(false)
++  })
++
++  it('takes the latest check when a declared extra dependency changes', async () => {
++    const account = ref('personal')
++    const { rule, checks } = deferredRule(() => account.value, account)
++    const { vm } = await mountForm({ lines: keyed({ email: { available: rule } }) }, { lines: [line('billing')] })
++    vm.v.lines.$each[0].email.$touch()
++    await flushPromises()
++    const personal = checks.get('personal')
++
++    account.value = 'business'
++    await flushPromises()
++    checks.get('business').resolve(false)
++    await flushPromises()
++    personal.resolve(true)
++    await flushPromises()
++
++    expect(vm.v.lines.$each[0].email.$invalid).toBe(true)
++  })
++
++  it('stops counting a pending rule removed from a computed row schema', async () => {
++    const remoteEnabled = ref(true)
++    const { rule } = deferredRule()
++    const rules = computed(() => ({
++      lines: keyed({ email: remoteEnabled.value ? { remote: rule } : { required: email => Boolean(email) } })
++    }))
++    const { vm } = await mountForm(rules, { lines: [line('billing')] })
++    vm.v.lines.$each[0].email.$touch()
++    await flushPromises()
++    expect(vm.v.$pending).toBe(true)
++
++    remoteEnabled.value = false
++    await flushPromises()
++
++    expect(vm.v.$pending).toBe(false)
++  })
++
++  it('ignores a retired row check after that ID is reused', async () => {
++    const { state, vm, checks } = await mountLineChecks([line('billing')])
++    vm.v.lines.$each[0].email.$touch()
++    await flushPromises()
++    const retired = checks.get('billing@example.com')
++
++    state.lines.pop()
++    await nextTick()
++    expect(vm.v.lines.$each).toHaveLength(0)
++    state.lines.push({ id: 'billing', email: 'accounts@example.com' })
++    await nextTick()
++    vm.v.lines.$each[0].email.$touch()
++    await flushPromises()
++    checks.get('accounts@example.com').resolve(true)
++    await flushPromises()
++
++    retired.resolve(false)
++    await flushPromises()
++
++    expect(vm.v.$invalid).toBe(false)
++  })
++
++  it('reports pending group state for the row currently at the requested index', async () => {
++    const { state, vm } = await mountLineChecks([line('billing'), line('shipping')], {
++      $validationGroups: { first: ['lines.0.email'] }
++    })
++    vm.v.lines.$each[0].email.$touch()
++    await flushPromises()
++    expect(vm.v.$validationGroups.first.$pending).toBe(true)
++
++    state.lines.reverse()
++    await flushPromises()
++
++    expect(vm.v.$validationGroups.first.$pending).toBe(false)
++    expect(vm.v.$pending).toBe(true)
++  })
++})
++
++describe('Keyed array submissions', () => {
++  it('waits for an eager row inserted during submission', async () => {
++    const { state, vm, checks } = await mountLineChecks([line('billing')], {}, { $lazy: false })
++    const outcome = observeSubmission(vm.v)
++    await flushPromises()
++    expect(vm.v.$pending).toBe(true)
++    expect(outcome).toEqual([])
++
++    state.lines.push(line('shipping'))
++    await flushPromises()
++    checks.get('billing@example.com').resolve(true)
++    await flushPromises()
++    expect(outcome).toEqual([])
++
++    checks.get('shipping@example.com').resolve(false)
++    await flushPromises()
++    expect(outcome).toEqual([false])
++  })
++
++  it('activates the lazy check of a row added during submission', async () => {
++    const { state, vm, checks } = await mountLineChecks([line('billing')])
++    const outcome = observeSubmission(vm.v)
++    await flushPromises()
++    expect(vm.v.$pending).toBe(true)
++    expect(outcome).toEqual([])
++
++    state.lines.push(line('shipping'))
++    checks.get('billing@example.com').resolve(true)
++    await flushPromises()
++    expect(vm.v.lines.$each[1].email.$dirty).toBe(true)
++    expect(outcome).toEqual([])
++
++    checks.get('shipping@example.com').resolve(false)
++    await flushPromises()
++    expect(outcome).toEqual([false])
++  })
++
++  it('finishes submission when its last pending row is deleted', async () => {
++    const { state, vm } = await mountLineChecks([line('billing')])
++    const outcome = observeSubmission(vm.v)
++    await flushPromises()
++    expect(vm.v.$pending).toBe(true)
++    expect(outcome).toEqual([])
++
++    state.lines.pop()
++    await flushPromises()
++
++    expect(outcome).toEqual([true])
++  })
++
++  it('continues waiting for a surviving row when another pending row is deleted', async () => {
++    const { state, vm, checks } = await mountLineChecks([line('billing'), line('shipping')])
++    const outcome = observeSubmission(vm.v)
++    await flushPromises()
++    expect(vm.v.lines.$each.map(row => row.email.$pending)).toEqual([true, true])
++    expect(outcome).toEqual([])
++
++    state.lines.shift()
++    await flushPromises()
++    expect(outcome).toEqual([])
++
++    checks.get('shipping@example.com').resolve(false)
++    await flushPromises()
++    expect(outcome).toEqual([false])
++  })
++
++  it('switches an in-flight submission to the replacement array', async () => {
++    const { state, vm, checks } = await mountLineChecks([line('billing')])
++    const outcome = observeSubmission(vm.v)
++    await flushPromises()
++    expect(vm.v.$pending).toBe(true)
++    expect(outcome).toEqual([])
++
++    state.lines = [line('shipping')]
++    await flushPromises()
++    expect(outcome).toEqual([])
++
++    checks.get('shipping@example.com').resolve(false)
++    await flushPromises()
++    expect(outcome).toEqual([false])
++  })
++
++  it('completes submission using the latest edit even if the earlier check never settles', async () => {
++    const { state, vm, checks } = await mountLineChecks([line('billing')])
++    const outcome = observeSubmission(vm.v)
++    await flushPromises()
++    expect(vm.v.$pending).toBe(true)
++    expect(outcome).toEqual([])
++
++    state.lines[0].email = 'accounts@example.com'
++    await flushPromises()
++    checks.get('accounts@example.com').resolve(true)
++    await flushPromises()
++
++    expect(outcome).toEqual([true])
++  })
++
++  it('includes a nested keyed row added during its parent row submission', async () => {
++    const { rule, checks } = deferredRule()
++    const { state, vm } = await mountForm({
++      sections: keyed({ lines: keyed({ email: { remote: rule } }) })
++    }, { sections: [{ id: 'north', lines: [line('billing')] }] })
++    const section = vm.v.sections.$each[0]
++    const outcome = observeSubmission(section)
++    await flushPromises()
++    expect(section.$pending).toBe(true)
++    expect(outcome).toEqual([])
++
++    state.sections[0].lines.push(line('shipping'))
++    checks.get('billing@example.com').resolve(true)
++    await flushPromises()
++    expect(outcome).toEqual([])
++
++    checks.get('shipping@example.com').resolve(false)
++    await flushPromises()
++    expect(outcome).toEqual([false])
++  })
++
++  it('validates a selected row while a sibling row check is still pending', async () => {
++    const { vm, checks } = await mountLineChecks([line('billing'), line('shipping')])
++    vm.v.lines.$each[1].email.$touch()
++    const outcome = observeSubmission(vm.v.lines.$each[0])
++    await flushPromises()
++    expect(vm.v.lines.$each.map(row => row.email.$pending)).toEqual([true, true])
++    expect(outcome).toEqual([])
++
++    checks.get('billing@example.com').resolve(true)
++    await flushPromises()
++
++    expect(outcome).toEqual([true])
++  })
++})
+diff --git a/packages/vuelidate/test/unit/specs/keyedArrayErrors.spec.js b/packages/vuelidate/test/unit/specs/keyedArrayErrors.spec.js
+new file mode 100644
+index 0000000..edcd143
+--- /dev/null
++++ b/packages/vuelidate/test/unit/specs/keyedArrayErrors.spec.js
+@@ -0,0 +1,296 @@
++import { h, isVue3, nextTick, reactive, ref } from 'vue-demi'
++import { mount } from '../test-utils'
++import { useVuelidate } from '../../../src'
++
++const required = value => Boolean(value)
++const emailRules = { email: { required } }
++
++function keyed (rowRules) {
++  return { $each: { $trackBy: 'id', ...rowRules } }
++}
++
++const sectionRules = { sections: keyed({ lines: keyed(emailRules) }) }
++
++function sectionsWithLines () {
++  return [
++    {
++      id: 'north',
++      lines: [
++        { id: 'shared', email: 'north@example.com' },
++        { id: 'backup', email: 'backup-north@example.com' }
++      ]
++    },
++    {
++      id: 'south',
++      lines: [
++        { id: 'shared', email: 'south@example.com' },
++        { id: 'backup', email: 'backup-south@example.com' }
++      ]
++    }
++  ]
++}
++
++let wrapper
++
++async function mountForm (rules, model, config) {
++  const state = reactive(model)
++  wrapper = mount({
++    setup: () => ({ v: useVuelidate(rules, state, config) }),
++    render: () => h('form')
++  })
++  await nextTick()
++  return { state, vm: wrapper.vm }
++}
++
++function mountLines (lines, rules, config) {
++  return mountForm({ lines: keyed(emailRules), ...rules }, { lines }, config)
++}
++
++function messagesByPath (errors) {
++  return errors.map(error => [error.$propertyPath, error.$message]).sort()
++}
++
++afterEach(() => {
++  if (isVue3) wrapper?.unmount()
++  else wrapper?.destroy()
++  wrapper = undefined
++})
++
++describe('Keyed array error paths', () => {
++  it('updates an existing error path when its row moves', async () => {
++    const { state, vm } = await mountLines([
++      { id: 'billing', email: '' },
++      { id: 'shipping', email: 'shipping@example.com' }
++    ])
++    vm.v.lines.$each[0].email.$touch()
++    await nextTick()
++    expect(vm.v.$errors.map(error => error.$propertyPath)).toEqual(['lines.0.email'])
++
++    state.lines.reverse()
++    await nextTick()
++
++    expect(vm.v.$errors.map(error => error.$propertyPath)).toEqual(['lines.1.email'])
++  })
++
++  it('includes ordinary object levels above a keyed array in the error path', async () => {
++    const { vm } = await mountForm({ checkout: { delivery: { lines: keyed(emailRules) } } }, {
++      checkout: { delivery: { lines: [{ id: 'shipping', email: '' }] } }
++    })
++
++    expect(vm.v.$silentErrors.map(error => error.$propertyPath)).toEqual(['checkout.delivery.lines.0.email'])
++  })
++
++  it('updates a nested row error path when the parent row moves', async () => {
++    const sections = sectionsWithLines()
++    sections[0].lines[0].email = ''
++    const { state, vm } = await mountForm(sectionRules, { sections })
++    vm.v.sections.$each[0].lines.$each[0].email.$touch()
++    await nextTick()
++    expect(vm.v.$errors.map(error => error.$propertyPath)).toEqual(['sections.0.lines.0.email'])
++
++    state.sections.reverse()
++    await nextTick()
++
++    expect(vm.v.$errors.map(error => error.$propertyPath)).toEqual(['sections.1.lines.0.email'])
++  })
++})
++
++describe('Keyed array validation groups', () => {
++  it('validates the row currently occupying the grouped index', async () => {
++    const { state, vm } = await mountLines([
++      { id: 'billing', email: '' },
++      { id: 'shipping', email: 'shipping@example.com' }
++    ], { $validationGroups: { first: ['lines.0.email'] } })
++    expect(vm.v.$validationGroups.first.$invalid).toBe(true)
++
++    state.lines.reverse()
++    await nextTick()
++
++    expect(vm.v.$validationGroups.first.$invalid).toBe(false)
++  })
++
++  it('tracks an indexed group member through insertion and removal', async () => {
++    const { state, vm } = await mountLines([{ id: 'billing', email: 'billing@example.com' }], {
++      $validationGroups: { second: ['lines.1.email'] }
++    })
++    expect(vm.v.$validationGroups.second.$invalid).toBe(false)
++
++    state.lines.push({ id: 'shipping', email: '' })
++    await nextTick()
++    expect(vm.v.$validationGroups.second.$invalid).toBe(true)
++
++    state.lines.pop()
++    await nextTick()
++    expect(vm.v.$validationGroups.second.$invalid).toBe(false)
++  })
++
++  it('filters visible and silent group errors by indexed membership', async () => {
++    const { vm } = await mountLines([{ id: 'billing', email: '' }, { id: 'shipping', email: '' }], {
++      $validationGroups: { shipping: ['lines.1.email'] }
++    })
++    vm.v.lines.$each[0].email.$touch()
++    await nextTick()
++    expect(vm.v.$validationGroups.shipping.$errors).toEqual([])
++    expect(vm.v.$validationGroups.shipping.$silentErrors.map(error => error.$propertyPath)).toEqual(['lines.1.email'])
++
++    vm.v.lines.$each[1].email.$touch()
++    await nextTick()
++
++    expect(vm.v.$validationGroups.shipping.$errors.map(error => error.$propertyPath)).toEqual(['lines.1.email'])
++  })
++
++  it('resolves both parent and child indices of a nested group path', async () => {
++    const sections = sectionsWithLines()
++    sections[0].lines[0].email = ''
++    sections[1].lines[1].email = ''
++    const { state, vm } = await mountForm({
++      ...sectionRules,
++      $validationGroups: { first: ['sections.0.lines.0.email'] }
++    }, { sections })
++    expect(vm.v.$validationGroups.first.$invalid).toBe(true)
++
++    state.sections.reverse()
++    await nextTick()
++    expect(vm.v.$validationGroups.first.$invalid).toBe(false)
++
++    state.sections[0].lines.reverse()
++    await nextTick()
++    expect(vm.v.$validationGroups.first.$invalid).toBe(true)
++  })
++})
++
++describe('Keyed array external errors', () => {
++  it('interprets a numeric string external error key as an ID', async () => {
++    const $externalResults = ref({})
++    const { vm } = await mountLines([
++      { id: '1', email: 'billing@example.com' },
++      { id: '0', email: 'shipping@example.com' }
++    ], {}, { $externalResults })
++
++    $externalResults.value = { lines: { 0: { email: 'Address is already in use' } } }
++    await nextTick()
++
++    expect(messagesByPath(vm.v.$silentErrors)).toEqual([['lines.1.email', 'Address is already in use']])
++  })
++
++  it('moves multiple external messages with a row whose ID contains a dot', async () => {
++    const $externalResults = ref({})
++    const { state, vm } = await mountLines([
++      { id: 'billing.main', email: 'billing@example.com' },
++      { id: 'shipping', email: 'shipping@example.com' }
++    ], {}, { $externalResults })
++    $externalResults.value = { lines: { 'billing.main': { email: ['Address is blocked', 'Address is unverified'] } } }
++    await nextTick()
++    expect(vm.v.lines.$each[0].email.$externalResults).toHaveLength(2)
++
++    state.lines.reverse()
++    await nextTick()
++
++    expect(messagesByPath(vm.v.$silentErrors)).toEqual([
++      ['lines.1.email', 'Address is blocked'],
++      ['lines.1.email', 'Address is unverified']
++    ])
++  })
++
++  it('uses IDs at both keyed levels when different parents share an inner ID', async () => {
++    const $externalResults = ref({})
++    const { state, vm } = await mountForm(sectionRules, { sections: sectionsWithLines() }, { $externalResults })
++    $externalResults.value = {
++      sections: {
++        north: { lines: { shared: { email: 'North address declined' } } },
++        south: { lines: { shared: { email: 'South address unverified' } } }
++      }
++    }
++    await nextTick()
++
++    state.sections.reverse()
++    state.sections[0].lines.reverse()
++    await nextTick()
++
++    expect(messagesByPath(vm.v.$silentErrors)).toEqual([
++      ['sections.0.lines.1.email', 'South address unverified'],
++      ['sections.1.lines.0.email', 'North address declined']
++    ])
++  })
++
++  it('excludes a deleted row even when its ID still has a server error', async () => {
++    const $externalResults = ref({ lines: { billing: { email: 'Address is blocked' } } })
++    const { state, vm } = await mountLines([
++      { id: 'billing', email: 'billing@example.com' },
++      { id: 'shipping', email: 'shipping@example.com' }
++    ], {}, { $externalResults })
++    expect(vm.v.$invalid).toBe(true)
++
++    state.lines.shift()
++    await nextTick()
++
++    expect(vm.v.$invalid).toBe(false)
++  })
++
++  it('clears only the edited field server error when editing a moved row through $model', async () => {
++    const $externalResults = ref({})
++    const { state, vm } = await mountLines([
++      { id: 'billing', email: 'billing@example.com', name: 'Billing' },
++      { id: 'shipping', email: 'shipping@example.com', name: 'Shipping' }
++    ], { lines: keyed({ ...emailRules, name: { required } }) }, { $externalResults })
++    $externalResults.value = {
++      lines: {
++        billing: { email: 'Billing address is blocked', name: 'Billing name is unverified' },
++        shipping: { email: 'Shipping address is blocked' }
++      }
++    }
++    await nextTick()
++    expect(vm.v.$silentErrors).toHaveLength(3)
++
++    state.lines.reverse()
++    await nextTick()
++    vm.v.lines.$each[1].email.$model = 'accounts@example.com'
++    await nextTick()
++
++    expect(messagesByPath(vm.v.$silentErrors)).toEqual([
++      ['lines.0.email', 'Shipping address is blocked'],
++      ['lines.1.name', 'Billing name is unverified']
++    ])
++  })
++
++  it('clears a directly edited nested field server error after a parent moves with $autoDirty', async () => {
++    const $externalResults = ref({})
++    const { state, vm } = await mountForm(sectionRules, { sections: sectionsWithLines() }, {
++      $externalResults,
++      $autoDirty: true
++    })
++    $externalResults.value = {
++      sections: {
++        north: { lines: { shared: { email: 'North address declined' } } },
++        south: { lines: { shared: { email: 'South address unverified' } } }
++      }
++    }
++    await nextTick()
++
++    state.sections.reverse()
++    await nextTick()
++    expect(vm.v.$silentErrors).toHaveLength(2)
++
++    state.sections[1].lines[0].email = 'updated-north@example.com'
++    await nextTick()
++
++    expect(messagesByPath(vm.v.$silentErrors)).toEqual([['sections.0.lines.0.email', 'South address unverified']])
++  })
++
++  it('clears server messages across rows through $clearExternalResults', async () => {
++    const $externalResults = reactive({ lines: { billing: { email: [] }, shipping: { email: [] } } })
++    const { vm } = await mountLines([
++      { id: 'billing', email: 'billing@example.com' },
++      { id: 'shipping', email: 'shipping@example.com' }
++    ], {}, { $externalResults })
++    $externalResults.lines.billing.email = ['Billing address is blocked']
++    $externalResults.lines.shipping.email = ['Shipping address is blocked']
++    await nextTick()
++    expect(vm.v.$silentErrors).toHaveLength(2)
++
++    vm.v.$clearExternalResults()
++    await nextTick()
++
++    expect(vm.v.$silentErrors).toEqual([])
++  })
++})
+diff --git a/packages/vuelidate/test/unit/specs/keyedArrayModel.spec.js b/packages/vuelidate/test/unit/specs/keyedArrayModel.spec.js
+new file mode 100644
+index 0000000..5c025bd
+--- /dev/null
++++ b/packages/vuelidate/test/unit/specs/keyedArrayModel.spec.js
+@@ -0,0 +1,267 @@
++import { h, isVue3, nextTick, reactive, ref } from 'vue-demi'
++import { mount } from '../test-utils'
++import { useVuelidate } from '../../../src'
++
++const required = value => Boolean(value)
++const emailRules = { email: { required } }
++
++function keyed (rowRules) {
++  return { $each: { $trackBy: 'id', ...rowRules } }
++}
++
++let wrapper
++
++async function mountForm (component) {
++  wrapper = mount({ ...component, render: () => h('form') })
++  await nextTick()
++  return wrapper.vm
++}
++
++async function mountLines (lines, rules = emailRules, config) {
++  const state = reactive({ lines })
++  const vm = await mountForm({
++    setup: () => ({ v: useVuelidate({ lines: keyed(rules) }, state, config) })
++  })
++  return { state, vm }
++}
++
++afterEach(() => {
++  if (isVue3) wrapper?.unmount()
++  else wrapper?.destroy()
++  wrapper = undefined
++})
++
++describe('Keyed array models', () => {
++  it('exposes row validations in source array order', async () => {
++    const { vm } = await mountLines([
++      { id: 'shipping', email: 'shipping@example.com' },
++      { id: 'billing', email: '' }
++    ])
++
++    expect(vm.v.lines.$each.map(row => [row.email.$model, row.email.$invalid])).toEqual([
++      ['shipping@example.com', false],
++      ['', true]
++    ])
++  })
++
++  it('validates a row inserted into a previously empty array', async () => {
++    const { state, vm } = await mountLines([])
++    expect(vm.v.lines.$each).toEqual([])
++
++    state.lines.push({ id: 'billing', email: '' })
++    await nextTick()
++
++    expect(vm.v.lines.$each.map(row => row.email.$invalid)).toEqual([true])
++  })
++
++  it('drops a deleted row from form validity', async () => {
++    const { state, vm } = await mountLines([
++      { id: 'billing', email: '' },
++      { id: 'shipping', email: 'shipping@example.com' }
++    ])
++    expect(vm.v.$invalid).toBe(true)
++
++    state.lines.shift()
++    await nextTick()
++
++    expect(vm.v.$invalid).toBe(false)
++  })
++
++  it('follows replacement of an array held in a ref', async () => {
++    const lines = ref([{ id: 'billing', email: 'billing@example.com' }])
++    const vm = await mountForm({
++      setup: () => ({ v: useVuelidate({ lines: keyed(emailRules) }, { lines }) })
++    })
++    expect(vm.v.lines.$each.map(row => row.email.$model)).toEqual(['billing@example.com'])
++
++    lines.value = [{ id: 'shipping', email: 'shipping@example.com' }, { id: 'returns', email: '' }]
++    await nextTick()
++
++    expect(vm.v.lines.$each.map(row => [row.email.$model, row.email.$invalid])).toEqual([
++      ['shipping@example.com', false],
++      ['', true]
++    ])
++  })
++
++  it('keeps touched state with the row across an in-place reorder', async () => {
++    const { state, vm } = await mountLines([
++      { id: 'billing', email: 'billing@example.com' },
++      { id: 'shipping', email: 'shipping@example.com' }
++    ])
++    vm.v.lines.$each[0].email.$touch()
++    await nextTick()
++
++    state.lines.reverse()
++    await nextTick()
++
++    expect(vm.v.lines.$each.map(row => row.email.$dirty)).toEqual([false, true])
++  })
++
++  it('writes through a retained row validation after that row moves', async () => {
++    const { state, vm } = await mountLines([
++      { id: 'billing', email: 'billing@example.com' },
++      { id: 'shipping', email: 'shipping@example.com' }
++    ])
++    const billing = vm.v.lines.$each[0]
++
++    state.lines = [state.lines[1], state.lines[0]]
++    await nextTick()
++    billing.email.$model = 'accounts@example.com'
++    await nextTick()
++
++    expect(state.lines.map(({ id, email }) => [id, email])).toEqual([
++      ['shipping', 'shipping@example.com'],
++      ['billing', 'accounts@example.com']
++    ])
++  })
++
++  it('validates a replacement record with the same ID using the existing dirty state', async () => {
++    const { state, vm } = await mountLines([{ id: 'billing', email: 'billing@example.com' }])
++    vm.v.lines.$each[0].email.$touch()
++    await nextTick()
++
++    state.lines.splice(0, 1, { id: 'billing', email: '' })
++    await nextTick()
++
++    expect(vm.v.lines.$each[0].email.$errors.map(error => error.$propertyPath)).toEqual(['lines.0.email'])
++  })
++
++  it('writes a whole record back through the row $model', async () => {
++    const { state, vm } = await mountLines([{ id: 'billing', email: 'billing@example.com' }])
++
++    vm.v.lines.$each[0].$model = { id: 'billing', email: 'accounts@example.com' }
++    await nextTick()
++
++    expect(state.lines).toEqual([{ id: 'billing', email: 'accounts@example.com' }])
++  })
++
++  it('starts pristine when an ID is reused after an observed removal', async () => {
++    const { state, vm } = await mountLines([{ id: 'billing', email: '' }])
++    vm.v.lines.$each[0].email.$touch()
++    await nextTick()
++    expect(vm.v.lines.$each[0].email.$dirty).toBe(true)
++
++    state.lines.pop()
++    await nextTick()
++    expect(vm.v.lines.$each).toHaveLength(0)
++
++    state.lines.push({ id: 'billing', email: '' })
++    await nextTick()
++
++    expect(vm.v.lines.$each[0].email.$dirty).toBe(false)
++  })
++
++  it('passes the current row to a validator that compares sibling fields', async () => {
++    const { state, vm } = await mountLines([
++      { id: 'billing', email: 'billing@example.com', confirmation: 'billing@example.com' },
++      { id: 'shipping', email: 'shipping@example.com', confirmation: 'shipping@example.com' }
++    ], {
++      confirmation: { matchesEmail: (value, row) => value === row.email }
++    })
++    expect(vm.v.lines.$each.map(row => row.confirmation.$invalid)).toEqual([false, false])
++
++    state.lines.reverse()
++    state.lines[1].email = 'accounts@example.com'
++    await nextTick()
++
++    expect(vm.v.lines.$each.map(row => row.confirmation.$invalid)).toEqual([false, true])
++  })
++
++  it('revalidates a whole row when another row uses the same email', async () => {
++    const { state, vm } = await mountLines([
++      { id: 'billing', email: 'billing@example.com' },
++      { id: 'shipping', email: 'shipping@example.com' }
++    ], {
++      uniqueEmail: (row, lines) => lines.every(other => other.id === row.id || other.email !== row.email)
++    })
++    expect(vm.v.lines.$each[0].$invalid).toBe(false)
++
++    state.lines[1].email = 'billing@example.com'
++    await nextTick()
++
++    expect(vm.v.lines.$each[0].$invalid).toBe(true)
++  })
++
++  it('touches the nested fields of just the requested row', async () => {
++    const { vm } = await mountLines([
++      { id: 'billing', contact: { email: '' } },
++      { id: 'shipping', contact: { email: '' } }
++    ], { contact: emailRules })
++
++    vm.v.lines.$each[0].$touch()
++    await nextTick()
++
++    expect(vm.v.$errors.map(error => error.$propertyPath)).toEqual(['lines.0.contact.email'])
++  })
++
++  it('hides dirty errors throughout the collection on $reset', async () => {
++    const { vm } = await mountLines([
++      { id: 'billing', email: '' },
++      { id: 'shipping', email: '' }
++    ])
++    vm.v.lines.$touch()
++    await nextTick()
++    expect(vm.v.$errors).toHaveLength(2)
++
++    vm.v.lines.$reset()
++    await nextTick()
++
++    expect(vm.v.$errors).toEqual([])
++    expect(vm.v.$silentErrors).toHaveLength(2)
++  })
++
++  it('stops counting a deleted row in form $anyDirty', async () => {
++    const { state, vm } = await mountLines([
++      { id: 'billing', email: 'billing@example.com' },
++      { id: 'shipping', email: 'shipping@example.com' }
++    ])
++    vm.v.lines.$each[0].email.$touch()
++    await nextTick()
++    expect(vm.v.$anyDirty).toBe(true)
++
++    state.lines.shift()
++    await nextTick()
++
++    expect(vm.v.$anyDirty).toBe(false)
++  })
++
++  it('shows the edited row error when $autoDirty is enabled', async () => {
++    const { state, vm } = await mountLines([
++      { id: 'billing', email: 'billing@example.com' },
++      { id: 'shipping', email: 'shipping@example.com' }
++    ], emailRules, { $autoDirty: true })
++
++    state.lines[1].email = ''
++    await nextTick()
++
++    expect(vm.v.$errors.map(error => error.$propertyPath)).toEqual(['lines.1.email'])
++  })
++
++  it('combines validators on the array with validators on its rows', async () => {
++    const state = reactive({ lines: [{ id: 'billing', email: 'billing@example.com' }] })
++    const vm = await mountForm({
++      setup: () => ({
++        v: useVuelidate({ lines: { twoLines: lines => lines.length >= 2, ...keyed(emailRules) } }, state)
++      })
++    })
++    expect(vm.v.$silentErrors.map(error => error.$propertyPath)).toEqual(['lines'])
++
++    state.lines.push({ id: 'shipping', email: '' })
++    await nextTick()
++
++    expect(vm.v.$silentErrors.map(error => error.$propertyPath)).toEqual(['lines.1.email'])
++  })
++
++  it('submits inline row validations in an Options API form', async () => {
++    const vm = await mountForm({
++      data: () => ({ lines: [{ id: 'billing', email: '' }] }),
++      validations: () => ({ lines: keyed(emailRules) }),
++      setup: () => ({ v: useVuelidate() })
++    })
++
++    expect(await vm.v.$validate()).toBe(false)
++
++    vm.v.lines.$each[0].email.$model = 'billing@example.com'
++    expect(await vm.v.$validate()).toBe(true)
++  })
++})

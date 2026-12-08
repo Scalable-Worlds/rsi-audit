@@ -1,0 +1,1279 @@
+diff --git a/tests/unittests/replace-data-range.spec.ts b/tests/unittests/replace-data-range.spec.ts
+new file mode 100644
+index 0000000..b4f249c
+--- /dev/null
++++ b/tests/unittests/replace-data-range.spec.ts
+@@ -0,0 +1,1273 @@
++/* eslint-disable @typescript-eslint/no-floating-promises */
++import { deepStrictEqual, equal, fail, notDeepStrictEqual, ok, throws } from 'node:assert/strict';
++import { setMaxListeners } from 'node:events';
++import { after, before, describe, it, TestContext } from 'node:test';
++
++import { IChartApi } from '../../src/api/create-chart';
++import { DeepPartial } from '../../src/helpers/strict-type-checks';
++import { CandlestickSeries, createChart, customSeriesDefaultOptions, LineSeries, TickMarkType } from '../../src/index';
++import { LineData, WhitespaceData } from '../../src/model/data-consumer';
++import { TimeScaleOptions } from '../../src/model/horz-scale-behavior-time/time-based-chart-options';
++import { BusinessDay, Time, UTCTimestamp } from '../../src/model/horz-scale-behavior-time/types';
++import {
++	CustomBarItemData,
++	CustomConflationReducer,
++	CustomData,
++	ICustomSeriesPaneRenderer,
++	ICustomSeriesPaneView,
++	PaneRendererCustomData,
++} from '../../src/model/icustom-series';
++import { CustomSeriesOptions } from '../../src/model/series-options';
++
++function noop(): void {}
++
++// The unit runner has no browser. The stubs supply layout and frame scheduling
++// while the real chart calculates the data sent to the custom renderer.
++class TestElement extends EventTarget {
++	public readonly style: Pick<CSSStyleDeclaration, 'width' | 'height' | 'color' | 'setProperty' | 'removeProperty'> = {
++		width: '',
++		height: '',
++		color: '',
++		setProperty: noop,
++		removeProperty: () => '',
++	};
++	public readonly classList: Pick<DOMTokenList, 'add'> = { add: noop };
++	public readonly setAttribute: () => void = noop;
++	public parentElement: TestElement | null = null;
++	public width: number = 300;
++	public height: number = 150;
++	public paintedText: string[] | undefined;
++
++	public constructor(public readonly ownerDocument: TestDocument) {
++		super();
++	}
++
++	public get clientWidth(): number {
++		return Number.parseFloat(this.style.width) || 0;
++	}
++
++	public get clientHeight(): number {
++		return Number.parseFloat(this.style.height) || 0;
++	}
++
++	public appendChild(child: TestElement): TestElement {
++		child.parentElement = this;
++		return child;
++	}
++
++	public insertBefore(child: TestElement): TestElement {
++		return this.appendChild(child);
++	}
++
++	public removeChild(child: TestElement): TestElement {
++		child.parentElement = null;
++		return child;
++	}
++
++	public getClientRects(): { left: number; top: number; width: number; height: number }[] {
++		return [{ left: 0, top: 0, width: this.clientWidth, height: this.clientHeight }];
++	}
++
++	public getContext(): object {
++		return {
++			canvas: this,
++			measureText: (text: string) => ({ width: 7 * text.length }),
++			beginPath: noop,
++			clearRect: noop,
++			drawImage: noop,
++			fill: noop,
++			fillRect: noop,
++			fillText: (label: string) => {
++				for (let ancestor = this.parentElement; ancestor !== null; ancestor = ancestor.parentElement) {
++					if (ancestor.paintedText !== undefined) {
++						ancestor.paintedText.push(label);
++						break;
++					}
++				}
++			},
++			lineTo: noop,
++			moveTo: noop,
++			rect: noop,
++			restore: noop,
++			save: noop,
++			scale: noop,
++			setLineDash: noop,
++			setTransform: noop,
++			stroke: noop,
++			translate: noop,
++		};
++	}
++}
++
++class TestDocument extends EventTarget {
++	public readonly documentElement: TestElement = new TestElement(this);
++	public readonly body: TestElement = new TestElement(this);
++
++	public constructor(public readonly defaultView: object) {
++		super();
++	}
++
++	public createElement(): TestElement {
++		return new TestElement(this);
++	}
++}
++
++const frames = new Map<number, FrameRequestCallback>();
++let nextFrameId = 0;
++let frameTime = 0;
++const testWindow = {
++	devicePixelRatio: 1,
++	navigator: { userAgent: 'unit test', platform: 'unit test' },
++	matchMedia: () => ({ addListener: noop, removeListener: noop }),
++	getComputedStyle: (element: TestElement) => {
++		const color = element.style.color;
++		const hex = /^#([\da-f]{2})([\da-f]{2})([\da-f]{2})$/i.exec(color);
++		return { color: hex === null ? color : `rgb(${hex.slice(1).map((channel: string) => parseInt(channel, 16)).join(', ')})` };
++	},
++	requestAnimationFrame(callback: FrameRequestCallback): number {
++		const id = ++nextFrameId;
++		frames.set(id, callback);
++		return id;
++	},
++	cancelAnimationFrame(id: number): void {
++		frames.delete(id);
++	},
++};
++const testDocument = new TestDocument(testWindow);
++setMaxListeners(0, testDocument);
++
++function chartFor(
++	test: TestContext,
++	enableConflation: boolean = false,
++	timeScale?: DeepPartial<TimeScaleOptions>,
++	paintedText?: string[]
++): IChartApi {
++	const element = testDocument.createElement();
++	element.paintedText = paintedText;
++	const chart = createChart(element as unknown as HTMLElement, {
++		width: enableConflation ? 64 : 240,
++		height: 200,
++		layout: { attributionLogo: false },
++		localization: { locale: 'en-US' },
++		leftPriceScale: { visible: false },
++		rightPriceScale: { visible: false },
++		timeScale: { enableConflation, minBarSpacing: 0.05, ...timeScale },
++	});
++	test.after(() => chart.remove());
++	return chart;
++}
++
++function draw(chart: IChartApi): void {
++	const pending = Array.from(frames);
++	frameTime += 16;
++	for (const [id, callback] of pending) {
++		if (frames.delete(id)) {
++			callback(frameTime);
++		}
++	}
++	chart.takeScreenshot(false, true);
++}
++
++type Replace<T> = (start: Time, end: Time, rows: T[]) => void;
++
++function rangeEditor<T>(series: { setData(data: T[]): void }): Replace<T> {
++	const editor = (series as typeof series & { replaceDataRange?: Replace<T> }).replaceDataRange;
++	if (typeof editor !== 'function') {
++		fail('Series API must provide replaceDataRange');
++	}
++	return editor.bind(series);
++}
++
++function utc(seconds: number): UTCTimestamp {
++	return seconds as UTCTimestamp;
++}
++
++function day(year: number, month: number, date: number): BusinessDay {
++	return { year, month, day: date };
++}
++
++function timestamp(time: Time): number {
++	if (typeof time === 'number') {
++		return time;
++	}
++	if (typeof time === 'string') {
++		return Date.parse(time) / 1000;
++	}
++	return Date.UTC(time.year, time.month - 1, time.day) / 1000;
++}
++
++function line(time: Time, value: number): LineData<Time> {
++	return { time, value };
++}
++
++function lines(...times: number[]): LineData<Time>[] {
++	return times.map((time: number) => line(utc(time), time + 10));
++}
++
++function gap(time: number): WhitespaceData<Time> {
++	return { time: utc(time) };
++}
++
++interface Page<T> {
++	start: Time;
++	end: Time;
++	rows: T[];
++}
++
++function page<T>(start: number, end: number, rows: T[]): Page<T> {
++	return { start: utc(start), end: utc(end), rows };
++}
++
++function editedRows<T extends { time: Time }>(original: readonly T[], { start, end, rows }: Page<T>): T[] {
++	return original.filter((row: T) => timestamp(row.time) < timestamp(start))
++		.concat(rows, original.filter((row: T) => timestamp(row.time) > timestamp(end)));
++}
++
++function applyPage<T>(series: { setData(data: T[]): void }, edit: Page<T>): void {
++	rangeEditor(series)(edit.start, edit.end, structuredClone(edit.rows));
++}
++
++function indices(chart: IChartApi, times: readonly Time[]): (number | null)[] {
++	return times.map((time: Time) => chart.timeScale().timeToIndex(time));
++}
++
++function coordinates(chart: IChartApi, times: readonly Time[]): number[] {
++	return times.map((time: Time) => {
++		const x = chart.timeScale().timeToCoordinate(time);
++		ok(x !== null && Number.isFinite(x), `Expected a coordinate for ${timestamp(time)}`);
++		return x;
++	});
++}
++
++function assertSameCoordinates(actual: readonly number[], expected: readonly number[]): void {
++	equal(actual.length, expected.length);
++	actual.forEach((x: number, i: number) => {
++		ok(Math.abs(x - expected[i]) < 1e-6, `Expected x=${expected[i]}, got ${x}`);
++	});
++}
++
++function timeSequence(first: number, count: number, step: number = 1): UTCTimestamp[] {
++	return Array.from({ length: count }, (unused: unknown, i: number) => utc(first + i * step));
++}
++
++function visibleCoordinates(chart: IChartApi, times: readonly Time[]): number[] {
++	const result = coordinates(chart, times);
++	const width = chart.timeScale().width();
++	ok(result.every((x: number) => x >= 0 && x < width), 'The sampled bars must be inside the viewport');
++	return result;
++}
++
++interface LogicalWindow {
++	from: number;
++	to: number;
++}
++
++function show(chart: IChartApi, range: LogicalWindow): void {
++	chart.timeScale().setVisibleLogicalRange(range);
++	draw(chart);
++}
++
++type Member = [time: number, price: number];
++interface Sample extends CustomData<Time> {
++	price: number;
++	members: readonly Member[];
++}
++type SampleRow = Sample | WhitespaceData<Time>;
++type SamplePlot = PaneRendererCustomData<Time, Sample>;
++type SampleBar = CustomBarItemData<Time, Sample>;
++
++function sample(time: number, price: number = time + 1): Sample {
++	return { time: utc(time), price, members: [[time, price]] };
++}
++
++function memberTimes(sampleRow: Sample): number[] {
++	return sampleRow.members.map(([time]: Member) => time);
++}
++
++class PlotProbe implements ICustomSeriesPaneView<Time, Sample> {
++	public readonly checked: Set<number> = new Set();
++	public readonly priced: Set<number> = new Set();
++	public readonly reduced: Set<string> = new Set();
++	private _frame: SamplePlot | undefined;
++
++	public readonly conflationReducer: CustomConflationReducer<Time, Sample> = (left, right) => {
++		const members = left.data.members.concat(right.data.members);
++		this.reduced.add(members.map(([time]: Member) => time).join(','));
++		return { time: utc(members[0][0]), price: left.data.price + 2 * right.data.price + left.index, members };
++	};
++
++	public defaultOptions(): CustomSeriesOptions {
++		return customSeriesDefaultOptions;
++	}
++
++	public renderer(): ICustomSeriesPaneRenderer {
++		return { draw: noop };
++	}
++
++	public update(data: SamplePlot): void {
++		this._frame = structuredClone(data);
++	}
++
++	public isWhitespace(row: SampleRow): row is WhitespaceData<Time> {
++		this.checked.add(timestamp(row.time));
++		return (row as Partial<Sample>).price === undefined;
++	}
++
++	public priceValueBuilder(row: Sample): number[] {
++		this.priced.add(row.members[0][0]);
++		return [row.price];
++	}
++
++	public frame(): SamplePlot {
++		ok(this._frame !== undefined, 'Expected real chart data in the custom renderer');
++		return this._frame;
++	}
++}
++
++interface PlottedSample {
++	index: number;
++	price: number;
++	members: readonly Member[];
++}
++
++function visiblePlot(frame: SamplePlot): SampleBar[] {
++	ok(frame.visibleRange !== null, 'Expected a visible custom series');
++	const { from, to } = frame.visibleRange;
++	const bars = frame.bars.slice(from, to);
++	ok(bars.length > 0, 'Expected at least one visible bar');
++	return bars;
++}
++
++function plottedSamples(bars: readonly SampleBar[]): PlottedSample[] {
++	return bars.map((bar: SampleBar) => ({
++		index: bar.time,
++		price: bar.originalData.price,
++		members: bar.originalData.members,
++	}));
++}
++
++function assertSamePlot(actual: PlotProbe, expected: PlotProbe): void {
++	const plot = visiblePlot(actual.frame());
++	const reference = visiblePlot(expected.frame());
++	deepStrictEqual(plottedSamples(plot), plottedSamples(reference));
++	assertSameCoordinates(plot.map((bar: SampleBar) => bar.x), reference.map((bar: SampleBar) => bar.x));
++}
++
++function watchConversions(probe: PlotProbe): void {
++	ok(probe.checked.size > 1 && probe.priced.size > 1, 'The initial setData should exercise the conversion hooks');
++	probe.checked.clear();
++	probe.priced.clear();
++}
++
++function assertConvertedOnly(probe: PlotProbe, replacements: readonly SampleRow[]): void {
++	const allowed = new Set(replacements.map((row: SampleRow) => timestamp(row.time)));
++	deepStrictEqual([...probe.checked].filter((time: number) => !allowed.has(time)), [], 'Retained rows passed through isWhitespace');
++	deepStrictEqual([...probe.priced].filter((time: number) => !allowed.has(time)), [], 'Retained rows passed through priceValueBuilder');
++}
++
++function conflationWindows(to: number): LogicalWindow[] {
++	// With the 64 CSS pixel viewport, these spans land at different zoom levels.
++	return [160, 288, 576].map((span: number) => ({ from: to - span + 1, to }));
++}
++
++function warmPlots(chart: IChartApi, probe: PlotProbe, zooms: readonly LogicalWindow[]): SamplePlot[] {
++	const plots = zooms.map((zoom: LogicalWindow) => {
++		show(chart, zoom);
++		const plot = probe.frame();
++		ok(plot.conflationFactor > 1 && plot.bars.some((bar: SampleBar) => bar.originalData.members.length > 1), 'Expected a conflated plot');
++		return plot;
++	});
++	equal(new Set(plots.map((plot: SamplePlot) => plot.conflationFactor)).size, zooms.length, 'Expected distinct zoom levels');
++	return plots;
++}
++
++function visibleGroups(frame: SamplePlot): Map<string, Sample> {
++	return new Map(visiblePlot(frame).map(({ originalData }: SampleBar) => [memberTimes(originalData).join(','), originalData] as const));
++}
++
++interface StructuralEditPlots {
++	chart: IChartApi;
++	fresh: IChartApi;
++	view: PlotProbe;
++	reference: PlotProbe;
++	start: number;
++	end: number;
++	apply: () => void;
++}
++
++function timestampSwapPlots(test: TestContext): StructuralEditPlots {
++	const chart = chartFor(test, true);
++	const fresh = chartFor(test, true);
++	const view = new PlotProbe();
++	const reference = new PlotProbe();
++	const start = 380.5;
++	const end = 423.5;
++	const initial = lines(20, start, 450, 520);
++	const edit = page(start, end, lines(end));
++	const samples = timeSequence(1, 511).map((time: number) => sample(time));
++	const series = chart.addSeries(LineSeries);
++	fresh.addSeries(LineSeries).setData(structuredClone(editedRows(initial, edit)));
++	fresh.addCustomSeries(reference, {}, 1).setData(structuredClone(samples));
++	series.setData(initial);
++	chart.addCustomSeries(view, {}, 1).setData(samples);
++	return { chart, fresh, view, reference, start, end, apply: () => applyPage(series, edit) };
++}
++
++function sharedTimesClearPlots(test: TestContext): StructuralEditPlots {
++	const chart = chartFor(test, true);
++	const fresh = chartFor(test, true);
++	const view = new PlotProbe();
++	const reference = new PlotProbe();
++	const start = 400;
++	const end = 407;
++	const samples = timeSequence(1, 511).map((time: number) => sample(time));
++	const edit = page<SampleRow>(start, end, []);
++	const shared = lines(...timeSequence(start, end - start + 1));
++	const series = chart.addCustomSeries(view);
++	fresh.addCustomSeries(reference).setData(structuredClone(editedRows(samples, edit)));
++	fresh.addSeries(LineSeries, {}, 1).setData(structuredClone(shared));
++	series.setData(samples);
++	chart.addSeries(LineSeries, {}, 1).setData(shared);
++	return { chart, fresh, view, reference, start, end, apply: () => applyPage(series, edit) };
++}
++
++function assertStructuralReuse({ chart, fresh, view, reference, start, end, apply }: StructuralEditPlots): void {
++	const zooms = conflationWindows(510);
++	const warmed = warmPlots(chart, view, zooms);
++	const edited = warmPlots(fresh, reference, zooms);
++	const oldScale = chart.timeScale();
++	const newScale = fresh.timeScale();
++	const reusable = warmed.map((frame: SamplePlot, i: number) => {
++		const originalGroups = visibleGroups(frame);
++		// The fixtures keep the original custom payloads and values for every surviving sample.
++		const groups = [...visibleGroups(edited[i])].filter(([key, group]: [string, Sample]) =>
++			originalGroups.has(key) && group.members.length > 1 && group.members.every(([time]: Member) => {
++				const index = oldScale.timeToIndex(utc(time));
++				return index !== null && index === newScale.timeToIndex(utc(time));
++			})
++		);
++		equal(edited[i].conflationFactor, frame.conflationFactor);
++		ok(groups.some(([, group]: [string, Sample]) => group.members.every(([time]: Member) => time < start)), 'Expected an unchanged group before the page');
++		ok(groups.some(([, group]: [string, Sample]) => group.members.every(([time]: Member) => time > end)), 'Expected an unchanged group after the page');
++		for (const [key] of groups) {
++			ok(view.reduced.has(key), `Expected the group [${key}] to have been reduced during warmup`);
++		}
++		return groups.map(([key]: [string, Sample]) => key);
++	});
++
++	view.reduced.clear();
++	apply();
++	for (const [i, zoom] of zooms.entries()) {
++		show(chart, zoom);
++		equal(view.frame().conflationFactor, warmed[i].conflationFactor);
++	}
++	for (const [i, groups] of reusable.entries()) {
++		const rebuilt = groups.find((key: string) => view.reduced.has(key));
++		equal(rebuilt, undefined, `Reduced unchanged group [${rebuilt}] warmed at factor ${warmed[i].conflationFactor}`);
++	}
++}
++
++type LineRow = LineData<Time> | WhitespaceData<Time>;
++const lineCases: { label: string; initial: LineRow[]; edit: Page<LineRow> }[] = [
++	{
++		label: 'replaces both endpoints and drops omitted rows between them',
++		initial: lines(10, 20, 30, 40, 50),
++		edit: page(20, 40, [line(utc(20), 201), line(utc(35), 351), line(utc(40), 401)]),
++	},
++	{
++		label: 'corrects a single existing timestamp at zero',
++		initial: lines(-1, 0, 1),
++		edit: page(0, 0, [line(utc(0), -12)]),
++	},
++	{
++		label: 'fills a singleton interval between existing rows',
++		initial: lines(10, 30, 45),
++		edit: page(20, 20, lines(20)),
++	},
++	{
++		label: 'prepends a page disjoint from the loaded history',
++		initial: lines(40, 50, 60),
++		edit: page(10, 30, lines(10, 20, 30)),
++	},
++	{
++		label: 'extends before the first bar while replacing the old head',
++		initial: lines(20, 30, 40, 50),
++		edit: page(5, 25, lines(10, 24)),
++	},
++	{
++		label: 'inserts a page after the end of the series',
++		initial: lines(10, 20, 30),
++		edit: page(40, 60, lines(45, 60)),
++	},
++	{
++		label: 'clears only the requested interval with an empty page',
++		initial: lines(10, 20, 30, 40, 50),
++		edit: page(20, 40, []),
++	},
++	{
++		label: 'leaves the rows intact when an empty page falls in a gap',
++		initial: lines(10, 20, 40, 60),
++		edit: page(25, 35, []),
++	},
++	{
++		label: 'loads the first page into an empty series',
++		initial: [],
++		edit: page(10, 40, lines(15, 30, 40)),
++	},
++	{
++		label: 'compares BusinessDay bounds across a year boundary',
++		initial: [line(day(2023, 12, 30), 1), line(day(2023, 12, 31), 2), line(day(2024, 1, 2), 3)],
++		edit: { start: day(2023, 12, 31), end: day(2024, 1, 1), rows: [line(day(2024, 1, 1), 4)] },
++	},
++	{
++		label: 'keeps ISO dates in recovered rows when bounds use equivalent Time forms',
++		initial: [line('2024-02-27', 1), line('2024-02-28', 2), line('2024-03-01', 3)],
++		edit: {
++			start: day(2024, 2, 28),
++			end: utc(timestamp('2024-02-29')),
++			rows: [line('2024-02-28', 4), line('2024-02-29', 5)],
++		},
++	},
++	{
++		label: 'honors fractional UTC endpoints',
++		initial: lines(1, 1.125, 1.25, 1.5, 1.875),
++		edit: page(1.125, 1.5, [line(utc(1.125), 31), line(utc(1.375), 32), line(utc(1.5), 33)]),
++	},
++];
++
++const timelineCases: {
++	label: string;
++	initial: LineRow[];
++	other?: LineRow[];
++	edit: Page<LineRow>;
++	times: Time[];
++}[] = [
++	{
++		label: 'merges new and already shared times into one ordered index',
++		initial: lines(10, 30, 60),
++		other: lines(20, 40, 70),
++		edit: page(25, 50, lines(25, 40, 50)),
++		times: [10, 20, 25, 30, 40, 50, 60, 70].map(utc),
++	},
++	{
++		label: 'keeps timestamps still used by the other pane when clearing a page',
++		initial: lines(10, 20, 30, 50, 80),
++		other: lines(10, 30, 40, 80),
++		edit: page(20, 50, []),
++		times: [10, 20, 30, 40, 50, 80].map(utc),
++	},
++	{
++		label: 'removes an exclusive whitespace timestamp when its interval is cleared',
++		initial: [...lines(10), gap(20), ...lines(30)],
++		edit: page(20, 20, []),
++		times: [10, 20, 30].map(utc),
++	},
++	{
++		label: 'empties the timeline when its only series is cleared',
++		initial: [...lines(20, 30), gap(40)],
++		edit: page(10, 40, []),
++		times: [20, 30, 40].map(utc),
++	},
++	{
++		label: 'merges equivalent calendar days from different panes',
++		initial: [line('2024-05-01', 5), line('2024-05-07', 7)],
++		other: [line(day(2024, 5, 3), 30), line(day(2024, 5, 8), 80)],
++		edit: { start: '2024-05-02', end: '2024-05-04', rows: [line('2024-05-03', 3), line('2024-05-04', 4)] },
++		times: ['2024-05-01', day(2024, 5, 3), '2024-05-03', '2024-05-04', '2024-05-07', '2024-05-08'],
++	},
++];
++
++const whitespaceCases: { label: string; initial: LineRow[]; edit: Page<LineRow>; time: number }[] = [
++	{
++		label: 'keeps a timeline point when replacing a bar with whitespace',
++		initial: lines(10, 20, 40),
++		edit: page(20, 20, [gap(20)]),
++		time: 20,
++	},
++	{
++		label: 'fills a whitespace point at its existing shared index',
++		initial: [...lines(10), gap(20), ...lines(40)],
++		edit: page(20, 20, [line(utc(20), 100)]),
++		time: 20,
++	},
++	{
++		label: 'inserts whitespace on the time scale without creating a bar',
++		initial: lines(10, 40),
++		edit: page(20, 30, [gap(20)]),
++		time: 20,
++	},
++];
++
++const rejectedPages: { label: string; edit: Page<LineRow>; initial: LineRow[] }[] = [
++	{
++		label: 'rejects reversed bounds even when the page is empty',
++		edit: page(50, 20, []),
++		initial: lines(10, 20, 30, 60),
++	},
++	{
++		label: 'rejects an existing row below the lower bound',
++		edit: page(20, 45, [line(utc(10), 101), line(utc(30), 303)]),
++		initial: lines(10, 20, 30, 60),
++	},
++	{
++		label: 'rejects a late whitespace row above the upper bound before publishing the edit',
++		edit: page(20, 40, [line(utc(25), 251), line(utc(30), 301), gap(41)]),
++		initial: lines(10, 20, 30, 60),
++	},
++	{
++		label: 'rejects an out-of-range page for a series without rows on an occupied chart',
++		edit: page(10, 32, lines(11, 32, 55)),
++		initial: [],
++	},
++];
++
++describe('replaceDataRange', () => {
++	const browserGlobals = { window: testWindow, document: testDocument };
++	const previousGlobals = Object.keys(browserGlobals).map((name: string) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
++	before(() => {
++		for (const [name, value] of Object.entries(browserGlobals)) {
++			Object.defineProperty(globalThis, name, { configurable: true, value });
++		}
++	});
++	after(() => {
++		for (const [name, descriptor] of previousGlobals) {
++			if (descriptor === undefined) {
++				Reflect.deleteProperty(globalThis, name);
++			} else {
++				Object.defineProperty(globalThis, name, descriptor);
++			}
++		}
++	});
++
++	for (const { label, initial, edit } of lineCases) {
++		it(label, (test: TestContext) => {
++			const series = chartFor(test).addSeries(LineSeries);
++			const expected = chartFor(test).addSeries(LineSeries);
++			const result = editedRows(initial, edit);
++			series.setData(structuredClone(initial));
++			applyPage(series, edit);
++			expected.setData(structuredClone(result));
++			deepStrictEqual(series.data(), expected.data());
++		});
++	}
++
++	it('preserves candle values and per-bar styling through a replacement', (test: TestContext) => {
++		const series = chartFor(test).addSeries(CandlestickSeries);
++		const expected = chartFor(test).addSeries(CandlestickSeries);
++		const initial = [
++			{ time: utc(1), open: 8, high: 13, low: 7, close: 10, color: '#223344' },
++			{ time: utc(4), open: 10, high: 15, low: 9, close: 11 },
++			{ time: utc(6), open: 11, high: 16, low: 10, close: 12 },
++		];
++		const edit = page(3, 4, [
++			{ time: utc(3), open: 7, high: 12, low: 6, close: 11, wickColor: '#aabbcc' },
++			{ time: utc(4), open: 12, high: 14, low: 8, close: 9, borderColor: '#665544' },
++		]);
++		expected.setData(editedRows(initial, edit));
++		series.setData(initial);
++		applyPage(series, edit);
++		deepStrictEqual(series.data(), expected.data());
++	});
++
++	it('composes consecutive pages whose intervals overlap', (test: TestContext) => {
++		const series = chartFor(test).addSeries(LineSeries);
++		const expected = chartFor(test).addSeries(LineSeries);
++		const initial = lines(10, 20, 30, 40, 50, 60);
++		const first = page(5, 25, lines(5, 15, 22));
++		const second = page(18, 42, [line(utc(18), 90), line(utc(40), 91)]);
++
++		expected.setData(editedRows(editedRows(initial, first), second));
++		series.setData(initial);
++		applyPage(series, first);
++		applyPage(series, second);
++		deepStrictEqual(series.data(), expected.data());
++	});
++
++	for (const { label, initial, other, edit, times } of timelineCases) {
++		it(label, (test: TestContext) => {
++			const chart = chartFor(test);
++			const fresh = chartFor(test);
++			const series = chart.addSeries(LineSeries);
++			const expected = fresh.addSeries(LineSeries);
++			series.setData(structuredClone(initial));
++			expected.setData(structuredClone(editedRows(initial, edit)));
++			if (other !== undefined) {
++				chart.addSeries(LineSeries, {}, 1).setData(structuredClone(other));
++				fresh.addSeries(LineSeries, {}, 1).setData(structuredClone(other));
++			}
++
++			applyPage(series, edit);
++			deepStrictEqual(indices(chart, times), indices(fresh, times));
++		});
++	}
++
++	for (const { label, initial, edit, time } of whitespaceCases) {
++		it(label, (test: TestContext) => {
++			const chart = chartFor(test);
++			const fresh = chartFor(test);
++			const series = chart.addSeries(LineSeries);
++			const expected = fresh.addSeries(LineSeries);
++			series.setData(initial);
++			expected.setData(editedRows(initial, edit));
++			const logical = fresh.timeScale().timeToIndex(utc(time));
++			ok(logical !== null, 'Expected the timestamp to exist on the reference timeline');
++
++			applyPage(series, edit);
++			equal(chart.timeScale().timeToIndex(utc(time)), logical);
++			deepStrictEqual(series.dataByIndex(logical), expected.dataByIndex(logical));
++		});
++	}
++
++	it('uses the new logical indices for bars in the other pane after a removal', (test: TestContext) => {
++		const chart = chartFor(test);
++		const fresh = chartFor(test);
++		const series = chart.addSeries(LineSeries);
++		const other = chart.addSeries(LineSeries, {}, 1);
++		const expectedOther = fresh.addSeries(LineSeries, {}, 1);
++		const initial = lines(10, 15, 20, 30, 45);
++		const edit = page(10, 19, []);
++		series.setData(initial);
++		other.setData(lines(20, 40, 50));
++		fresh.addSeries(LineSeries).setData(editedRows(initial, edit));
++		expectedOther.setData(lines(20, 40, 50));
++
++		applyPage(series, edit);
++		const logicalIndices = [20, 40, 50].map((time: number) => {
++			const index = fresh.timeScale().timeToIndex(utc(time));
++			ok(index !== null, 'Expected a logical index for a bar in the other pane');
++			return index;
++		});
++		deepStrictEqual(
++			logicalIndices.map((index: number) => other.dataByIndex(index)),
++			logicalIndices.map((index: number) => expectedOther.dataByIndex(index))
++		);
++	});
++
++	it('accepts a new first live row after clearing the whole series', (test: TestContext) => {
++		const series = chartFor(test).addSeries(LineSeries);
++		const expected = chartFor(test).addSeries(LineSeries);
++		series.setData(lines(20, 30, 40));
++		applyPage(series, page(20, 40, []));
++
++		series.update(line(utc(10), 1));
++		expected.setData([line(utc(10), 1)]);
++		deepStrictEqual(series.data(), expected.data());
++	});
++
++	it('accepts a live append below the old last time after clearing the tail', (test: TestContext) => {
++		const series = chartFor(test).addSeries(LineSeries);
++		const expected = chartFor(test).addSeries(LineSeries);
++		const initial = lines(10, 20, 30, 40);
++		const edit = page(30, 40, []);
++		series.setData(initial);
++		applyPage(series, edit);
++
++		const next = line(utc(25), 3);
++		series.update(next);
++		expected.setData(editedRows(initial, edit).concat(next));
++		deepStrictEqual(series.data(), expected.data());
++	});
++
++	it('still treats retained trailing whitespace as the latest time for live updates', (test: TestContext) => {
++		const series = chartFor(test).addSeries(LineSeries);
++		const initial = [...lines(10, 20), gap(40)];
++		const edit = page(10, 20, lines(15));
++		series.setData(initial);
++		applyPage(series, edit);
++		const expected = chartFor(test).addSeries(LineSeries);
++		expected.setData(editedRows(initial, edit));
++
++		throws(() => expected.update(line(utc(30), 3)));
++		throws(() => series.update(line(utc(30), 3)));
++	});
++
++	for (const { label, edit, initial } of rejectedPages) {
++		it(label, (test: TestContext) => {
++			const chart = chartFor(test);
++			const series = chart.addSeries(LineSeries);
++			const other = chart.addSeries(LineSeries, {}, 1);
++			const secondPane = lines(25, 40, 55, 90);
++			series.setData(initial);
++			other.setData(secondPane);
++			draw(chart);
++			const editor = rangeEditor(series);
++
++			const times = [...initial, ...secondPane, ...edit.rows].map((row: LineRow) => row.time);
++			const state = () => ({
++				rows: series.data(),
++				otherRows: other.data(),
++				indices: indices(chart, times),
++				viewport: chart.timeScale().getVisibleLogicalRange(),
++			});
++			const beforeEdit = state();
++			const published: ReturnType<typeof state>[] = [];
++			series.subscribeDataChanged(() => published.push(state()));
++
++			throws(() => editor(edit.start, edit.end, structuredClone(edit.rows)));
++			draw(chart);
++			for (const observed of published) {
++				deepStrictEqual(observed, beforeEdit);
++			}
++			deepStrictEqual(state(), beforeEdit);
++		});
++	}
++
++	it('applies a valid page to the original timeline after rejecting an overlapping page', (test: TestContext) => {
++		const chart = chartFor(test);
++		const fresh = chartFor(test);
++		const series = chart.addSeries(LineSeries);
++		const initial = [line('2024-03-01', 8), line('2024-03-05', 12), line('2024-03-10', 16)];
++		series.setData(structuredClone(initial));
++		const editor = rangeEditor(series);
++		throws(() => editor(day(2024, 3, 2), '2024-03-06', [
++			line('2024-03-03', 30), line('2024-03-06', 60), line('2024-03-07', 70),
++		]));
++
++		const valid = { start: '2024-03-05', end: '2024-03-08', rows: [line('2024-03-08', 18)] };
++		applyPage(series, valid);
++		fresh.addSeries(LineSeries).setData(editedRows(initial, valid));
++		const times = ['2024-03-01', '2024-03-03', '2024-03-05', '2024-03-06', '2024-03-07', '2024-03-08', '2024-03-10'];
++		deepStrictEqual(indices(chart, times), indices(fresh, times));
++	});
++
++	it('keeps June bars at their x coordinates after a partially shared May backfill', (test: TestContext) => {
++		const chart = chartFor(test);
++		const series = chart.addSeries(LineSeries);
++		const other = chart.addSeries(LineSeries, {}, 1);
++		const june = timeSequence(timestamp('2024-06-01'), 30, 86400);
++		const mayPage = timeSequence(timestamp('2024-05-20'), 6, 86400);
++		series.setData(lines(...june));
++		other.setData(lines(mayPage[0], mayPage[4], ...june));
++		chart.timeScale().setVisibleRange({ from: june[8], to: june[19] });
++		draw(chart);
++		const visible = june.slice(9, 19);
++		const beforeEdit = visibleCoordinates(chart, visible);
++
++		applyPage(series, page(mayPage[0], mayPage[5], lines(...mayPage)));
++		draw(chart);
++		assertSameCoordinates(visibleCoordinates(chart, visible), beforeEdit);
++	});
++
++	it('keeps a fractionally panned viewport when clearing earlier exclusive timestamps', (test: TestContext) => {
++		const chart = chartFor(test);
++		const series = chart.addSeries(LineSeries);
++		series.setData(lines(...timeSequence(0, 60)));
++		chart.addSeries(LineSeries, {}, 1).setData(lines(6, 9, 25, 29, 60));
++		show(chart, { from: 20.25, to: 34.25 });
++		const visible = timeSequence(23, 9);
++		const beforeEdit = visibleCoordinates(chart, visible);
++
++		applyPage(series, page(4, 10, []));
++		draw(chart);
++		assertSameCoordinates(visibleCoordinates(chart, visible), beforeEdit);
++	});
++
++	it('keeps the panned view when bars after the viewport are cleared', (test: TestContext) => {
++		const chart = chartFor(test);
++		const series = chart.addSeries(LineSeries);
++		series.setData(lines(...timeSequence(0, 60)));
++		show(chart, { from: 12, to: 23 });
++		const visible = timeSequence(14, 8);
++		const beforeEdit = visibleCoordinates(chart, visible);
++
++		applyPage(series, page(40, 59, []));
++		draw(chart);
++		assertSameCoordinates(visibleCoordinates(chart, visible), beforeEdit);
++	});
++
++	it('keeps visible bars in place when an edit shifts the next offscreen time', (test: TestContext) => {
++		const chart = chartFor(test);
++		const series = chart.addSeries(LineSeries);
++		series.setData([...lines(...timeSequence(0, 24)), gap(24), ...lines(...timeSequence(25, 36))]);
++		show(chart, { from: 12.25, to: 23.25 });
++		const visible = timeSequence(14, 10);
++		const beforeEdit = visibleCoordinates(chart, visible);
++		const [nextX] = coordinates(chart, [utc(24)]);
++		ok(nextX > chart.timeScale().width(), 'Expected the next time point to be offscreen');
++
++		applyPage(series, page(23.5, 23.5, [gap(23.5)]));
++		draw(chart);
++		assertSameCoordinates(visibleCoordinates(chart, visible), beforeEdit);
++	});
++
++	it('keeps a panned view when a page is inserted just before the first on-screen timestamp', (test: TestContext) => {
++		const chart = chartFor(test);
++		const series = chart.addSeries(LineSeries);
++		series.setData([...lines(...timeSequence(0, 12)), gap(12), ...lines(...timeSequence(13, 48))]);
++		show(chart, { from: 12.75, to: 23.75 });
++		const visible = timeSequence(13, 12);
++		const beforeEdit = visibleCoordinates(chart, visible);
++		const [previousX] = coordinates(chart, [utc(12)]);
++		ok(previousX < 0, 'Expected the preceding time point to be offscreen');
++
++		applyPage(series, page(12.5, 12.5, [gap(12.5)]));
++		draw(chart);
++		assertSameCoordinates(coordinates(chart, visible), beforeEdit);
++	});
++
++	it('does not reconvert retained priced or whitespace rows during a correction', (test: TestContext) => {
++		const chart = chartFor(test);
++		const view = new PlotProbe();
++		const series = chart.addCustomSeries(view);
++		series.setData([sample(10), gap(15), sample(20), sample(30), gap(35), sample(40)]);
++		draw(chart);
++		watchConversions(view);
++
++		const correction = page(20, 20, [sample(20, 999)]);
++		applyPage(series, correction);
++		draw(chart);
++		assertConvertedOnly(view, correction.rows);
++	});
++
++	it('reindexes another pane without converting its existing data again', (test: TestContext) => {
++		const chart = chartFor(test);
++		const series = chart.addSeries(LineSeries);
++		const view = new PlotProbe();
++		const other = chart.addCustomSeries(view, {}, 1);
++		series.setData(lines(20, 40, 60));
++		other.setData([sample(20), gap(30), sample(40), sample(50), sample(60)]);
++		draw(chart);
++		watchConversions(view);
++
++		applyPage(series, page(5, 20, lines(5, 10, 20)));
++		draw(chart);
++		assertConvertedOnly(view, []);
++	});
++
++	it('does not convert retained rows when an empty page clears a range', (test: TestContext) => {
++		const chart = chartFor(test);
++		const view = new PlotProbe();
++		const series = chart.addCustomSeries(view);
++		series.setData([sample(10), sample(20), gap(30), sample(40), sample(50)]);
++		draw(chart);
++		watchConversions(view);
++
++		applyPage(series, page(20, 40, []));
++		draw(chart);
++		assertConvertedOnly(view, []);
++	});
++
++	it('matches a fresh plot of edited custom rows at the same viewport', (test: TestContext) => {
++		const chart = chartFor(test);
++		const fresh = chartFor(test);
++		const view = new PlotProbe();
++		const reference = new PlotProbe();
++		const series = chart.addCustomSeries(view);
++		const initial = [sample(10), sample(20), sample(30), gap(40), sample(50), sample(60)];
++		const edit = page<SampleRow>(20, 45, [sample(20, 110), gap(35), sample(45, 4)]);
++		series.setData(initial);
++		fresh.addCustomSeries(reference).setData(editedRows(initial, edit));
++		chart.addSeries(LineSeries, {}, 1).setData(lines(10, 33, 50, 70));
++		fresh.addSeries(LineSeries, {}, 1).setData(lines(10, 33, 50, 70));
++		show(chart, { from: 0, to: 7 });
++
++		applyPage(series, edit);
++		show(chart, { from: 0, to: 7 });
++		show(fresh, { from: 0, to: 7 });
++		assertSamePlot(view, reference);
++	});
++
++	it('plots the other pane at its new shared indices after a historical edit', (test: TestContext) => {
++		const chart = chartFor(test);
++		const fresh = chartFor(test);
++		const view = new PlotProbe();
++		const reference = new PlotProbe();
++		const initial = lines(10, 20, 30, 50);
++		const other = [sample(20), sample(30, 55), sample(40), sample(60)];
++		const edit = page(5, 20, lines(5, 12, 17, 20));
++		const series = chart.addSeries(LineSeries);
++		series.setData(initial);
++		fresh.addSeries(LineSeries).setData(editedRows(initial, edit));
++		chart.addCustomSeries(view, {}, 1).setData(other);
++		fresh.addCustomSeries(reference, {}, 1).setData(other);
++		show(chart, { from: 0, to: 8 });
++
++		applyPage(series, edit);
++		show(chart, { from: 0, to: 8 });
++		show(fresh, { from: 0, to: 8 });
++		assertSamePlot(view, reference);
++	});
++
++	it('updates an index-dependent conflated plot in the other pane when shared indices shift', (test: TestContext) => {
++		const chart = chartFor(test, true);
++		const fresh = chartFor(test, true);
++		const view = new PlotProbe();
++		const reference = new PlotProbe();
++		const series = chart.addSeries(LineSeries);
++		const initial = lines(20, 96.5, 150, 275.5, 520);
++		const edit = page(100, 200, lines(125.5, 130));
++		const other = timeSequence(1, 511).map((time: number) => sample(time));
++		series.setData(initial);
++		fresh.addSeries(LineSeries).setData(editedRows(initial, edit));
++		chart.addCustomSeries(view, {}, 1).setData(other);
++		fresh.addCustomSeries(reference, {}, 1).setData(other);
++		const zooms = conflationWindows(510);
++		warmPlots(chart, view, zooms);
++
++		applyPage(series, edit);
++		for (const zoom of zooms) {
++			show(chart, zoom);
++			show(fresh, zoom);
++			assertSamePlot(view, reference);
++		}
++	});
++
++	it('matches fresh conflated values in the other pane after an equal-count timestamp swap', (test: TestContext) => {
++		const { chart, fresh, view, reference, apply } = timestampSwapPlots(test);
++		const zooms = conflationWindows(510);
++		const warmed = warmPlots(chart, view, zooms);
++		const endpoints = [utc(1), utc(520)];
++		deepStrictEqual(indices(chart, endpoints), indices(fresh, endpoints), 'Expected the timeline endpoints to keep their indices');
++
++		apply();
++		for (const [i, zoom] of zooms.entries()) {
++			show(fresh, zoom);
++			const originalGroups = visibleGroups(warmed[i]);
++			const repricedGroup = [...visibleGroups(reference.frame())].some(([key, group]: [string, Sample]) => {
++				const prior = originalGroups.get(key);
++				return prior !== undefined && prior.price !== group.price;
++			});
++			ok(repricedGroup, 'Expected reindexing to change a reduction without changing its members');
++			show(chart, zoom);
++			assertSamePlot(view, reference);
++		}
++	});
++
++	it('reuses unchanged groups in the other pane after an equal-count timestamp swap', (test: TestContext) => {
++		assertStructuralReuse(timestampSwapPlots(test));
++	});
++
++	it('matches fresh conflated groups across a cleared span whose times remain shared', (test: TestContext) => {
++		const { chart, fresh, view, reference, start, end, apply } = sharedTimesClearPlots(test);
++		const zooms = conflationWindows(510);
++		warmPlots(chart, view, zooms);
++
++		apply();
++		for (const zoom of zooms) {
++			show(fresh, zoom);
++			const crossesClearedSpan = visiblePlot(reference.frame()).some(({ originalData }: SampleBar) => {
++				const times = memberTimes(originalData);
++				return times[0] < start && times[times.length - 1] > end;
++			});
++			ok(crossesClearedSpan, 'Expected the cleared page to create a new group across the gap');
++			show(chart, zoom);
++			assertSamePlot(view, reference);
++		}
++	});
++
++	it('reuses unchanged groups after clearing rows whose times remain in another pane', (test: TestContext) => {
++		assertStructuralReuse(sharedTimesClearPlots(test));
++	});
++
++	it('refreshes the rendered time label when an edit changes its original date representation', (test: TestContext) => {
++		const labels: string[] = [];
++		const freshLabels: string[] = [];
++		const editedLabel = (painted: readonly string[]): string | undefined =>
++			painted.filter((label: string) => label === 'Day 2' || label === 'ISO 02').pop();
++		const timeScale: DeepPartial<TimeScaleOptions> = {
++			tickMarkFormatter: (time: Time) => {
++				if (typeof time === 'string') {
++					return `ISO ${time.slice(-2)}`;
++				}
++				return `Day ${typeof time === 'number' ? time : time.day}`;
++			},
++		};
++		const chart = chartFor(test, false, timeScale, labels);
++		const fresh = chartFor(test, false, timeScale, freshLabels);
++		const series = chart.addSeries(LineSeries);
++		const initial = [line(day(2024, 6, 1), 1), line(day(2024, 6, 2), 2), line(day(2024, 6, 3), 3)];
++		const edit = { start: '2024-06-02', end: '2024-06-02', rows: [line('2024-06-02', 20)] };
++		series.setData(structuredClone(initial));
++		const zoom = { from: 0, to: 2 };
++		show(chart, zoom);
++		equal(editedLabel(labels), 'Day 2', 'Expected the original time label to be painted');
++
++		const expected = fresh.addSeries(LineSeries);
++		expected.setData(editedRows(initial, edit));
++		show(fresh, zoom);
++		const expectedLabel = editedLabel(freshLabels);
++		equal(expectedLabel, 'ISO 02', 'Expected the fresh load to paint the new label');
++		labels.length = 0;
++		applyPage(series, edit);
++		draw(chart);
++		equal(editedLabel(labels), expectedLabel);
++	});
++
++	it('matches the first time label after clearing a bar later on the timeline', (test: TestContext) => {
++		const labels: string[] = [];
++		const freshLabels: string[] = [];
++		const firstLabel = (painted: readonly string[]): string | undefined =>
++			painted.filter((label: string) => label.startsWith('First ')).pop();
++		// Clearing the middle bar changes the time scale's first label from intraday to daily.
++		const first = utc(timestamp('2024-06-15T12:00:00Z'));
++		const removed = timestamp('2024-06-15T13:00:00Z');
++		const last = timestamp('2024-06-16T08:00:00Z');
++		const timeScale: DeepPartial<TimeScaleOptions> = {
++			timeVisible: true,
++			tickMarkFormatter: (time: Time, type: TickMarkType) => time === first ? `First ${type}` : 'Later',
++		};
++		const chart = chartFor(test, false, timeScale, labels);
++		const fresh = chartFor(test, false, timeScale, freshLabels);
++		const series = chart.addSeries(LineSeries);
++		const initial = lines(first, removed, last);
++		const edit = page<LineRow>(removed, removed, []);
++		const zoom = { from: 0, to: 2 };
++		series.setData(initial);
++		show(chart, zoom);
++		equal(firstLabel(labels), `First ${TickMarkType.Time}`, 'Expected an intraday label for the initial first tick');
++
++		fresh.addSeries(LineSeries).setData(editedRows(initial, edit));
++		show(fresh, zoom);
++		const expected = firstLabel(freshLabels);
++		equal(expected, `First ${TickMarkType.DayOfMonth}`, 'Expected a day label for the fresh first tick');
++
++		labels.length = 0;
++		applyPage(series, edit);
++		show(chart, zoom);
++		equal(firstLabel(labels), expected);
++	});
++
++	const plottedPages: { label: string; edit: Page<SampleRow>; last: number; zoomIn?: boolean }[] = [
++		{
++			label: 'matches fresh conflation after correcting several rows at an unconflated zoom',
++			edit: page(414, 417, [sample(414, 5000), sample(415, 3000), sample(416, 1700), sample(417, 6000)]),
++			last: 511,
++			zoomIn: true,
++		},
++		{
++			label: 'includes a corrected odd trailing row in the plot at every warmed zoom',
++			edit: page(511, 511, [sample(511, 7000)]),
++			last: 511,
++		},
++		{
++			label: 'matches fresh conflation after changing timestamp membership',
++			edit: page(381, 384, [sample(381.5, 911), sample(384, 132)]),
++			last: 510,
++		},
++		{
++			label: 'regroups the plotted values when a bar becomes whitespace at the same time',
++			edit: page(386, 386, [gap(386)]),
++			last: 510,
++		},
++	];
++
++	for (const { label, edit, last, zoomIn } of plottedPages) {
++		it(label, (test: TestContext) => {
++			const chart = chartFor(test, true);
++			const fresh = chartFor(test, true);
++			const view = new PlotProbe();
++			const reference = new PlotProbe();
++			const series = chart.addCustomSeries(view);
++			const initial = timeSequence(1, last).map((time: number) => sample(time));
++			const finalRows = editedRows<SampleRow>(initial, edit);
++			series.setData(initial);
++			fresh.addCustomSeries(reference).setData(finalRows);
++
++			const zooms = conflationWindows(initial.length - 1);
++			const original = warmPlots(chart, view, zooms);
++			if (zoomIn) {
++				show(chart, { from: 400, to: 443 });
++				equal(view.frame().conflationFactor, 1);
++			}
++			applyPage(series, edit);
++			for (const [i, zoom] of zooms.entries()) {
++				// Match the reference viewport using logical bounds after the edit on both charts.
++				show(chart, zoom);
++				show(fresh, zoom);
++				notDeepStrictEqual(plottedSamples(visiblePlot(reference.frame())), plottedSamples(visiblePlot(original[i])), 'This edit must change the visible output');
++				assertSamePlot(view, reference);
++			}
++		});
++	}
++
++	const reuseCases = [
++		{ label: 'reuses unaffected groups across warmed zooms after an interior correction', first: 412, last: 412, zoomIn: false },
++		{ label: 'reuses warmed groups when a multi-row correction is made while zoomed in', first: 415, last: 420, zoomIn: true },
++		{ label: 'reuses unaffected groups across warmed zooms after correcting the odd tail', first: 511, last: 511, zoomIn: false },
++	];
++
++	for (const { label, first, last, zoomIn } of reuseCases) {
++		it(label, (test: TestContext) => {
++			const chart = chartFor(test, true);
++			const view = new PlotProbe();
++			const series = chart.addCustomSeries(view);
++			const initial = timeSequence(1, 511).map((time: number) => sample(time));
++			series.setData(initial);
++			const zooms = conflationWindows(initial.length - 1);
++			const warmed = warmPlots(chart, view, zooms);
++			const unaffected = new Set<string>();
++			for (const frame of warmed) {
++				const groups = visiblePlot(frame).map((bar: SampleBar) => memberTimes(bar.originalData));
++				ok(groups.some((group: number[]) => group.some((time: number) => time >= first && time <= last)), 'Expected an edited group at each warmed zoom');
++				const untouchedGroups = groups.filter((group: number[]) => group.length > 1 && group.every((time: number) => time < first || time > last));
++				ok(untouchedGroups.length > 0, 'Expected reusable groups at each warmed zoom');
++				for (const group of untouchedGroups) {
++					unaffected.add(group.join(','));
++				}
++			}
++			if (zoomIn) {
++				show(chart, { from: 468, to: 510 });
++				equal(view.frame().conflationFactor, 1);
++			}
++
++			view.reduced.clear();
++			const rows = timeSequence(first, last - first + 1).map((time: number) => sample(time, 8000 - time));
++			applyPage(series, page(first, last, rows));
++			for (const zoom of zooms) {
++				show(chart, zoom);
++			}
++			const rebuilt = [...view.reduced].filter((group: string) => unaffected.has(group));
++			equal(rebuilt.length, 0, `The reducer rebuilt an untouched group containing times ${rebuilt[0]}`);
++		});
++	}
++
++	it('reuses conflation groups for unchanged rows resent with a correction', (test: TestContext) => {
++		const chart = chartFor(test, true);
++		const fresh = chartFor(test, true);
++		const view = new PlotProbe();
++		const reference = new PlotProbe();
++		const series = chart.addCustomSeries(view);
++		const initial = timeSequence(1, 511).map((time: number) => {
++			const row = sample(time);
++			for (const member of row.members) {
++				Object.freeze(member);
++			}
++			Object.freeze(row.members);
++			return Object.freeze(row);
++		});
++		const first = 401;
++		const last = 424;
++		const edit = page(first, last, [sample(first, 9001), ...initial.slice(first, last)]);
++		series.setData(initial);
++		fresh.addCustomSeries(reference).setData(structuredClone(editedRows(initial, edit)));
++		const zooms = conflationWindows(initial.length - 1);
++		const warmed = warmPlots(chart, view, zooms);
++		const expected = warmPlots(fresh, reference, zooms);
++		const oldScale = chart.timeScale();
++		const newScale = fresh.timeScale();
++		const reusable = expected.map((frame: SamplePlot, i: number) => {
++			const originalGroups = visibleGroups(warmed[i]);
++			const groups = [...visibleGroups(frame)].filter(([key, group]: [string, Sample]) =>
++				group.members.length > 1 && originalGroups.has(key) && group.members.every(([time]: Member) => {
++					const index = oldScale.timeToIndex(utc(time));
++					return time > first && time <= last && index !== null && index === newScale.timeToIndex(utc(time));
++				})
++			);
++			equal(frame.conflationFactor, warmed[i].conflationFactor);
++			ok(groups.length > 0, 'Expected unchanged groups wholly within the replacement page');
++			return groups.map(([key]: [string, Sample]) => key);
++		});
++
++		view.reduced.clear();
++		// Resend the original immutable rows along with the corrected row.
++		rangeEditor(series)(edit.start, edit.end, edit.rows);
++		for (const [i, zoom] of zooms.entries()) {
++			show(chart, zoom);
++			equal(view.frame().conflationFactor, warmed[i].conflationFactor);
++		}
++		for (const [i, groups] of reusable.entries()) {
++			const rebuilt = groups.find((key: string) => view.reduced.has(key));
++			equal(rebuilt, undefined, `Reduced unchanged resent group [${rebuilt}] warmed at factor ${warmed[i].conflationFactor}`);
++		}
++	});
++});

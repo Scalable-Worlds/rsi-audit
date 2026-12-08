@@ -1,0 +1,944 @@
+diff --git a/tests/test_template_generator_collection_edits.py b/tests/test_template_generator_collection_edits.py
+new file mode 100644
+index 0000000..277c567
+--- /dev/null
++++ b/tests/test_template_generator_collection_edits.py
+@@ -0,0 +1,287 @@
++import json
++from copy import deepcopy
++
++from troposphere import Ref
++from troposphere.ecs import ContainerDefinition, TaskDefinition
++from troposphere.s3 import Bucket
++from troposphere.template_generator import TemplateGenerator
++
++
++def assert_tree(actual, expected):
++    assert json.dumps(actual, sort_keys=True, indent=2) == json.dumps(
++        expected, sort_keys=True, indent=2
++    )
++
++
++def container_data(name, **properties):
++    return {"Name": name, "Image": "busybox", **properties}
++
++
++def task_document(*containers):
++    return {
++        "Resources": {
++            "Task": {
++                "Type": TaskDefinition.resource_type,
++                "Properties": {"ContainerDefinitions": list(containers)},
++            }
++        }
++    }
++
++
++def container_list(document):
++    return document["Resources"]["Task"]["Properties"]["ContainerDefinitions"]
++
++
++def import_task(*containers):
++    source = task_document(*containers)
++    expected = deepcopy(source)
++    return TemplateGenerator.from_dict(source), expected
++
++
++def test_inserting_typed_list_item_keeps_shifted_items_in_source_form():
++    template, expected = import_task(
++        container_data("worker", Essential="true", FutureField={"Modes": ["a"]})
++    )
++    new_container = ContainerDefinition(Name="logger", Image="busybox", Essential=False)
++
++    container_list(expected).insert(0, new_container.to_dict())
++    template.resources["Task"].ContainerDefinitions.insert(0, new_container)
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_replacing_middle_slice_preserves_entries_on_both_sides():
++    template, expected = import_task(
++        container_data("worker", Essential="True"),
++        container_data("old-agent", Essential=False),
++        container_data("metrics", Essential="0"),
++    )
++    replacement = [
++        ContainerDefinition(Name="new-agent", Image="busybox", Essential="false"),
++        ContainerDefinition(Name="forwarder", Image="busybox", Essential="true"),
++    ]
++
++    container_list(expected)[1:2] = [container.to_dict() for container in replacement]
++    template.resources["Task"].ContainerDefinitions[1:2] = replacement
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_deleting_list_entry_leaves_the_other_entries_in_source_form():
++    template, expected = import_task(
++        container_data("worker", Essential="1"),
++        container_data("logger", Essential=False),
++        container_data("metrics", Essential=0),
++    )
++
++    del template.resources["Task"].ContainerDefinitions[1]
++    del container_list(expected)[1]
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_list_reversal_preserves_source_encoding_per_entry():
++    template, expected = import_task(
++        container_data("worker", Essential="true"),
++        container_data("logger", Essential=1),
++        container_data("metrics", Essential="True"),
++    )
++    containers = template.resources["Task"].ContainerDefinitions
++    assert all(container.Essential is True for container in containers)
++
++    containers.reverse()
++    container_list(expected).reverse()
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_reversing_equivalent_intrinsic_arguments_keeps_their_source_forms():
++    template, expected = import_task(
++        container_data(
++            "worker",
++            EntryPoint=["echo"],
++            Command=[
++                {"Fn::Sub": "${AWS::Region}"},
++                {"Fn::Sub": ["${AWS::Region}", {}]},
++            ],
++        )
++    )
++
++    template.resources["Task"].ContainerDefinitions[0].Command.reverse()
++    container_list(expected)[0]["Command"].reverse()
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_moving_edited_list_item_carries_the_edit_to_its_new_position():
++    template, expected = import_task(
++        container_data("worker", Essential="true"),
++        container_data("metrics", Essential="false"),
++    )
++    containers = template.resources["Task"].ContainerDefinitions
++
++    containers[1].Essential = False
++    containers.insert(0, containers.pop(1))
++    original = container_list(expected)
++    original[1]["Essential"] = False
++    original.insert(0, original.pop(1))
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_clearing_list_serializes_an_explicit_empty_collection():
++    template, expected = import_task(
++        container_data("worker", Essential="true", DnsSearchDomains=["example.org"])
++    )
++
++    template.resources["Task"].ContainerDefinitions[0].DnsSearchDomains.clear()
++    container_list(expected)[0]["DnsSearchDomains"].clear()
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_extending_command_in_place_preserves_imported_arguments():
++    template, expected = import_task(
++        container_data(
++            "worker", Command=["--region", {"Fn::Sub": ["${AWS::Region}", {}]}]
++        )
++    )
++
++    template.resources["Task"].ContainerDefinitions[0].Command += ["--verbose"]
++    container_list(expected)[0]["Command"].append("--verbose")
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_new_mapping_entry_uses_normal_intrinsic_encoding():
++    template, expected = import_task(
++        container_data(
++            "worker", Essential="true", DockerLabels={"feature": "true", "build": "001"}
++        )
++    )
++
++    template.resources["Task"].ContainerDefinitions[0].DockerLabels["region"] = Ref(
++        "AWS::Region"
++    )
++    container_list(expected)[0]["DockerLabels"]["region"] = Ref("AWS::Region").to_dict()
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_removing_mapping_entry_preserves_remaining_options():
++    template, expected = import_task(
++        container_data(
++            "worker",
++            LogConfiguration={
++                "LogDriver": "awslogs",
++                "Options": {
++                    "awslogs-region": {"Ref": "AWS::Region"},
++                    "awslogs-group": {"Fn::Sub": ["/ecs/${AWS::StackName}", {}]},
++                    "awslogs-create-group": "true",
++                    "mode": "non-blocking",
++                },
++            },
++        )
++    )
++
++    log_config = template.resources["Task"].ContainerDefinitions[0].LogConfiguration
++    log_config.Options.pop("mode")
++    del container_list(expected)[0]["LogConfiguration"]["Options"]["mode"]
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_mapping_update_distinguishes_boolean_from_number():
++    source = task_document(container_data("worker", Essential="true"))
++    source["Metadata"] = {"Rollout": {"Canary": True, "Order": ["worker"]}}
++    expected = deepcopy(source)
++    template = TemplateGenerator.from_dict(source)
++
++    template.metadata["Rollout"].update(Canary=1)
++    expected["Metadata"]["Rollout"]["Canary"] = 1
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_edit_inside_template_mapping_changes_only_target_entry():
++    source = task_document(container_data("worker", Essential="true"))
++    source["Mappings"] = {
++        "RegionMap": {
++            "us-east-1": {"Image": "busybox", "Zones": ["a", "b"]},
++            "us-west-2": {"Image": "busybox:1.36", "Zones": ["a", "c"]},
++        }
++    }
++    expected = deepcopy(source)
++    template = TemplateGenerator.from_dict(source)
++
++    template.mappings["RegionMap"]["us-east-1"]["Image"] = "busybox:1.37"
++    expected["Mappings"]["RegionMap"]["us-east-1"]["Image"] = "busybox:1.37"
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_removing_resource_preserves_surviving_definition():
++    source = task_document(container_data("worker", Essential="true"))
++    source["Resources"]["Archive"] = {"Type": Bucket.resource_type}
++    expected = deepcopy(source)
++    template = TemplateGenerator.from_dict(source)
++
++    del template.resources["Archive"]
++    del expected["Resources"]["Archive"]
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_nested_collection_edit_does_not_write_back_to_input():
++    source = task_document(container_data("worker"))
++    source["Metadata"] = {"Rollout": {"Order": ["worker"]}}
++    original = deepcopy(source)
++    expected = deepcopy(source)
++    template = TemplateGenerator.from_dict(source)
++
++    template.metadata["Rollout"]["Order"].append("logger")
++    expected["Metadata"]["Rollout"]["Order"].append("logger")
++
++    assert_tree(template.to_dict(), expected)
++    assert_tree(source, original)
++
++
++def test_modifying_nested_input_list_does_not_edit_import():
++    source = task_document(
++        container_data("worker", Command=["--quiet"], Essential="true", Memory=128)
++    )
++    expected = deepcopy(source)
++    template = TemplateGenerator.from_dict(source)
++
++    container_list(source)[0]["Command"].append("--verbose")
++    template.resources["Task"].ContainerDefinitions[0].Memory = 256
++    container_list(expected)[0]["Memory"] = 256
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_modifying_nested_input_metadata_does_not_edit_import():
++    source = task_document(container_data("worker"))
++    source["Metadata"] = {"Rollout": {"Steps": [{"Traffic": 10}]}}
++    expected = deepcopy(source)
++    template = TemplateGenerator.from_dict(source)
++
++    source["Metadata"]["Rollout"]["Steps"][0]["Traffic"] = 20
++    template.set_description("Staged rollout")
++    expected["Description"] = "Staged rollout"
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_imports_from_same_tree_can_be_edited_independently():
++    source = task_document(container_data("worker", Essential="true"))
++    original = deepcopy(source)
++    expected = deepcopy(source)
++    staging = TemplateGenerator.from_dict(source)
++    production = TemplateGenerator.from_dict(source)
++
++    staging.resources["Task"].ContainerDefinitions[0].Essential = True
++    container_list(expected)[0]["Essential"] = True
++
++    assert_tree(staging.to_dict(), expected)
++    assert_tree(production.to_dict(), original)
+diff --git a/tests/test_template_generator_edits.py b/tests/test_template_generator_edits.py
+new file mode 100644
+index 0000000..38ef847
+--- /dev/null
++++ b/tests/test_template_generator_edits.py
+@@ -0,0 +1,376 @@
++import json
++from copy import deepcopy
++
++from troposphere import GetAtt, Output, Parameter
++from troposphere.apigateway import Authorizer
++from troposphere.autoscaling import AutoScalingGroup
++from troposphere.ecs import ContainerDefinition, KernelCapabilities, TaskDefinition
++from troposphere.policies import AutoScalingRollingUpdate
++from troposphere.s3 import (
++    Bucket,
++    PublicAccessBlockConfiguration,
++    VersioningConfiguration,
++)
++from troposphere.template_generator import TemplateGenerator
++
++
++def assert_tree(actual, expected):
++    # JSON comparison distinguishes booleans from numbers and ignores key order.
++    assert json.dumps(actual, sort_keys=True, indent=2) == json.dumps(
++        expected, sort_keys=True, indent=2
++    )
++
++
++def import_resource(title, resource_type, properties, **attributes):
++    source = {
++        "Resources": {
++            title: {"Type": resource_type, "Properties": properties, **attributes}
++        }
++    }
++    expected = deepcopy(source)
++    return TemplateGenerator.from_dict(source), expected
++
++
++def import_task(**container_properties):
++    return import_resource(
++        "Task",
++        TaskDefinition.resource_type,
++        {
++            "Family": "worker",
++            "ContainerDefinitions": [
++                {"Name": "worker", "Image": "busybox", **container_properties}
++            ],
++        },
++    )
++
++
++def test_container_memory_edit_preserves_original_flag():
++    template, expected = import_task(Essential="true", Memory=128)
++
++    template.resources["Task"].ContainerDefinitions[0].Memory = 256
++    expected["Resources"]["Task"]["Properties"]["ContainerDefinitions"][0][
++        "Memory"
++    ] = 256
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_assigning_same_python_boolean_uses_normal_encoding():
++    template, expected = import_task(Essential="true", Privileged="false")
++    container = template.resources["Task"].ContainerDefinitions[0]
++    assert container.Essential is True
++
++    container.Essential = True
++    authored = ContainerDefinition(Name="worker", Image="busybox", Essential=True)
++    expected["Resources"]["Task"]["Properties"]["ContainerDefinitions"][0][
++        "Essential"
++    ] = authored.to_dict()["Essential"]
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_reassignment_distinguishes_boolean_from_imported_number():
++    template, expected = import_resource(
++        "Task", TaskDefinition.resource_type, {"EnableFaultInjection": 1}
++    )
++    task = template.resources["Task"]
++    assert task.EnableFaultInjection is True
++    assert_tree(template.to_dict(), expected)
++
++    task.EnableFaultInjection = True
++    authored = TaskDefinition("Task", EnableFaultInjection=True)
++    expected["Resources"]["Task"]["Properties"].update(authored.to_dict()["Properties"])
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_returning_to_imported_python_value_after_serializing_an_edit():
++    template, expected = import_task(Essential="false", Privileged="false")
++    container = template.resources["Task"].ContainerDefinitions[0]
++    expected_container = expected["Resources"]["Task"]["Properties"][
++        "ContainerDefinitions"
++    ][0]
++
++    container.Essential = True
++    expected_container["Essential"] = True
++    assert_tree(template.to_dict(), expected)
++
++    container.Essential = False
++    expected_container["Essential"] = False
++    assert_tree(template.to_dict(), expected)
++
++
++def test_resource_with_an_unmodeled_property_remains_editable():
++    template, expected = import_resource(
++        "Task",
++        TaskDefinition.resource_type,
++        {
++            "Family": "old-worker",
++            "FutureSettings": {"Type": "WorkerTuning", "Levels": ["01", 2, None]},
++        },
++    )
++    task = template.resources["Task"]
++    assert isinstance(task, TaskDefinition)
++
++    task.Family = "new-worker"
++    expected["Resources"]["Task"]["Properties"]["Family"] = "new-worker"
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_list_item_with_an_unmodeled_field_remains_editable():
++    template, expected = import_task(FutureRuntimeOptions={"Values": ["01", False]})
++    container = template.resources["Task"].ContainerDefinitions[0]
++    assert isinstance(container, ContainerDefinition)
++
++    container.Image = "busybox:1.37"
++    expected["Resources"]["Task"]["Properties"]["ContainerDefinitions"][0][
++        "Image"
++    ] = "busybox:1.37"
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_single_nested_property_with_an_unmodeled_field_remains_editable():
++    template, expected = import_resource(
++        "Store",
++        Bucket.resource_type,
++        {
++            "PublicAccessBlockConfiguration": {
++                "BlockPublicAcls": "false",
++                "BlockPublicPolicy": "true",
++                "FutureRestriction": {"Enabled": "true"},
++            }
++        },
++    )
++    access = template.resources["Store"].PublicAccessBlockConfiguration
++    assert isinstance(access, PublicAccessBlockConfiguration)
++
++    access.BlockPublicAcls = True
++    expected["Resources"]["Store"]["Properties"]["PublicAccessBlockConfiguration"][
++        "BlockPublicAcls"
++    ] = True
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_can_edit_modeled_grandchild_beneath_extended_property():
++    template, expected = import_task(
++        LinuxParameters={
++            "InitProcessEnabled": "true",
++            "FutureLinuxOption": ["auto", "manual"],
++            "Capabilities": {"Add": ["SYS_PTRACE"], "Drop": ["NET_RAW"]},
++        }
++    )
++    container = template.resources["Task"].ContainerDefinitions[0]
++    capabilities = container.LinuxParameters.Capabilities
++    assert isinstance(capabilities, KernelCapabilities)
++
++    capabilities.Drop = ["NET_RAW", "MKNOD"]
++    original_container = expected["Resources"]["Task"]["Properties"][
++        "ContainerDefinitions"
++    ][0]
++    original_container["LinuxParameters"]["Capabilities"]["Drop"] = ["NET_RAW", "MKNOD"]
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_resource_edit_preserves_unmodeled_resource_attribute():
++    template, expected = import_resource(
++        "Store",
++        Bucket.resource_type,
++        {"BucketName": "original-store"},
++        FutureResourceAttribute={"Tracking": ["false", 0]},
++    )
++
++    versioning = VersioningConfiguration(Status="Enabled")
++    expected["Resources"]["Store"]["Properties"]["VersioningConfiguration"] = (
++        versioning.to_dict()
++    )
++    template.resources["Store"].VersioningConfiguration = versioning
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_resource_edit_preserves_update_replace_policy():
++    template, expected = import_resource(
++        "Store",
++        Bucket.resource_type,
++        {"BucketName": "original-store"},
++        DeletionPolicy="Retain",
++        UpdateReplacePolicy="Retain",
++    )
++
++    template.resources["Store"].BucketName = "replacement-store"
++    expected["Resources"]["Store"]["Properties"]["BucketName"] = "replacement-store"
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_editing_typed_update_policy_preserves_its_other_values():
++    template, expected = import_resource(
++        "Workers",
++        AutoScalingGroup.resource_type,
++        {
++            "AvailabilityZones": ["us-east-1a"],
++            "LaunchConfigurationName": "worker-launch",
++            "MinSize": "1",
++            "MaxSize": "3",
++        },
++        UpdatePolicy={
++            "AutoScalingRollingUpdate": {
++                "PauseTime": "PT5M",
++                "WaitOnResourceSignals": "true",
++            }
++        },
++    )
++    rolling_update = template.resources["Workers"].UpdatePolicy.AutoScalingRollingUpdate
++    assert isinstance(rolling_update, AutoScalingRollingUpdate)
++
++    rolling_update.PauseTime = "PT10M"
++    expected["Resources"]["Workers"]["UpdatePolicy"]["AutoScalingRollingUpdate"][
++        "PauseTime"
++    ] = "PT10M"
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_assigning_resource_to_depends_on_encodes_logical_id():
++    source = {
++        "Resources": {
++            "Archive": {"Type": Bucket.resource_type, "UpdateReplacePolicy": "Retain"},
++            "Staging": {"Type": Bucket.resource_type},
++        }
++    }
++    expected = deepcopy(source)
++    template = TemplateGenerator.from_dict(source)
++
++    expected["Resources"]["Archive"]["DependsOn"] = Bucket(
++        "Archive", DependsOn=Bucket("Staging")
++    ).to_dict()["DependsOn"]
++    template.resources["Archive"].DependsOn = template.resources["Staging"]
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_parameter_edit_preserves_an_unmodeled_field():
++    source = {
++        "Parameters": {
++            "Password": {
++                "Type": "String",
++                "NoEcho": "true",
++                "FutureConstraint": {"Mode": "enforce"},
++            }
++        },
++        "Resources": {"Store": {"Type": Bucket.resource_type}},
++    }
++    expected = deepcopy(source)
++    template = TemplateGenerator.from_dict(source)
++    parameter = template.parameters["Password"]
++    assert isinstance(parameter, Parameter)
++
++    parameter.MinLength = 12
++    expected["Parameters"]["Password"]["MinLength"] = 12
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_output_can_reference_imported_resource_without_rewriting_export():
++    source = {
++        "Resources": {"Store": {"Type": Bucket.resource_type}},
++        "Outputs": {
++            "Endpoint": {
++                "Value": {"Ref": "Store"},
++                "Export": {"Name": {"Fn::Sub": ["${AWS::StackName}-endpoint", {}]}},
++            }
++        },
++    }
++    expected = deepcopy(source)
++    template = TemplateGenerator.from_dict(source)
++    output = template.outputs["Endpoint"]
++    assert isinstance(output, Output)
++
++    output.Value = GetAtt(template.resources["Store"], "DomainName")
++    expected["Outputs"]["Endpoint"]["Value"] = Output(
++        "Endpoint", Value=GetAtt("Store", "DomainName")
++    ).to_dict()["Value"]
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_template_edit_preserves_rules_section():
++    source = {
++        "Parameters": {"Environment": {"Type": "String"}},
++        "Rules": {
++            "ProductionOnly": {
++                "Assertions": [
++                    {
++                        "Assert": {"Fn::Equals": [{"Ref": "Environment"}, "prod"]},
++                        "AssertDescription": "Use the production environment",
++                    }
++                ]
++            }
++        },
++        "Resources": {"Store": {"Type": Bucket.resource_type}},
++    }
++    expected = deepcopy(source)
++    template = TemplateGenerator.from_dict(source)
++
++    template.set_description("Production storage")
++    expected["Description"] = "Production storage"
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_adding_resource_uses_its_normal_encoding_alongside_imports():
++    template, expected = import_task(Essential="true")
++    archive = Bucket("Archive", BucketName="worker-archive")
++
++    expected["Resources"]["Archive"] = archive.to_dict()
++    template.add_resource(archive)
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_reassigned_authorizer_ttl_uses_normal_integer_encoding():
++    template, expected = import_resource(
++        "TokenAuthorizer",
++        Authorizer.resource_type,
++        {
++            "RestApiId": "api-id",
++            "Name": "token-authorizer",
++            "Type": "TOKEN",
++            "AuthorizerResultTtlInSeconds": "300",
++            "IdentitySource": "method.request.header.Authorization",
++        },
++    )
++    authorizer = template.resources["TokenAuthorizer"]
++    assert authorizer.AuthorizerResultTtlInSeconds == 300
++    assert_tree(template.to_dict(), expected)
++
++    authorizer.AuthorizerResultTtlInSeconds = "300"
++    properties = expected["Resources"]["TokenAuthorizer"]["Properties"]
++    properties["AuthorizerResultTtlInSeconds"] = Authorizer(
++        "TokenAuthorizer", **properties
++    ).to_dict()["Properties"]["AuthorizerResultTtlInSeconds"]
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_edit_preserves_original_tag_order():
++    template, expected = import_resource(
++        "Store",
++        Bucket.resource_type,
++        {
++            "BucketName": "original-store",
++            "Tags": [
++                {"Key": "team", "Value": "archive"},
++                {"Key": "environment", "Value": "production"},
++            ],
++        },
++    )
++
++    template.resources["Store"].BucketName = "replacement-store"
++    expected["Resources"]["Store"]["Properties"]["BucketName"] = "replacement-store"
++
++    assert_tree(template.to_dict(), expected)
+diff --git a/tests/test_template_generator_serialization.py b/tests/test_template_generator_serialization.py
+new file mode 100644
+index 0000000..ef28c92
+--- /dev/null
++++ b/tests/test_template_generator_serialization.py
+@@ -0,0 +1,263 @@
++import json
++from copy import deepcopy
++from pathlib import Path
++
++from cfn_tools import load_yaml
++
++from troposphere.apigateway import Model
++from troposphere.autoscaling import AutoScalingGroup
++from troposphere.cloudformation import WaitConditionHandle
++from troposphere.cloudwatch import Dashboard
++from troposphere.ecs import ContainerDefinition, TaskDefinition
++from troposphere.s3 import Bucket, LifecycleRule, LifecycleRuleTransition
++from troposphere.sqs import Queue
++from troposphere.template_generator import TemplateGenerator
++
++
++def assert_tree(actual, expected):
++    assert json.dumps(actual, sort_keys=True, indent=2) == json.dumps(
++        expected, sort_keys=True, indent=2
++    )
++
++
++def assert_tree_with_json_property(actual, expected, title, property_name):
++    actual_properties = actual["Resources"][title]["Properties"]
++    expected_properties = expected["Resources"][title]["Properties"]
++    assert isinstance(actual_properties[property_name], str), (
++        f"{property_name} should be serialized as a JSON string"
++    )
++    actual_properties[property_name] = json.loads(actual_properties[property_name])
++    expected_properties[property_name] = json.loads(expected_properties[property_name])
++    assert_tree(actual, expected)
++
++
++def import_resource(title, resource_type, properties):
++    source = {"Resources": {title: {"Type": resource_type, "Properties": properties}}}
++    expected = deepcopy(source)
++    return TemplateGenerator.from_dict(source), expected
++
++
++def import_api_model():
++    return import_resource(
++        "Request",
++        Model.resource_type,
++        {
++            "RestApiId": "example-api",
++            "ContentType": "application/json",
++            "Schema": {
++                "type": "object",
++                "properties": {"id": {"type": "string"}, "region": {"type": "string"}},
++                "required": ["id"],
++            },
++        },
++    )
++
++
++def import_lifecycle_rule(**properties):
++    return import_resource(
++        "Store",
++        Bucket.resource_type,
++        {
++            "LifecycleConfiguration": {
++                "Rules": [
++                    {
++                        "Id": "archive",
++                        "Prefix": "logs/",
++                        "Status": "Enabled",
++                        **properties,
++                    }
++                ]
++            }
++        },
++    )
++
++
++def test_resource_edit_preserves_explicit_and_omitted_properties():
++    source = {
++        "Resources": {
++            "Explicit": {"Type": WaitConditionHandle.resource_type, "Properties": {}},
++            "Omitted": {"Type": WaitConditionHandle.resource_type},
++        }
++    }
++    expected = deepcopy(source)
++    template = TemplateGenerator.from_dict(source)
++
++    template.resources["Explicit"].Metadata = {"Purpose": "signal"}
++    expected["Resources"]["Explicit"]["Metadata"] = {"Purpose": "signal"}
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_template_edit_preserves_explicit_empty_sections():
++    source = {
++        "Metadata": {},
++        "Outputs": {},
++        "Resources": {"Store": {"Type": Bucket.resource_type}},
++    }
++    expected = deepcopy(source)
++    template = TemplateGenerator.from_dict(source)
++
++    template.set_description("Shared archive storage")
++    expected["Description"] = "Shared archive storage"
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_json_serializer_preserves_scalar_types_after_assignment():
++    template, expected = import_resource(
++        "Task",
++        TaskDefinition.resource_type,
++        {
++            "ContainerDefinitions": [
++                {
++                    "Name": "worker",
++                    "Image": "busybox",
++                    "Essential": "true",
++                    "ReadonlyRootFilesystem": "false",
++                }
++            ]
++        },
++    )
++
++    template.resources["Task"].ContainerDefinitions[0].ReadonlyRootFilesystem = "false"
++    authored = ContainerDefinition(
++        Name="worker", Image="busybox", ReadonlyRootFilesystem="false"
++    ).to_dict()
++    expected_container = expected["Resources"]["Task"]["Properties"][
++        "ContainerDefinitions"
++    ][0]
++    expected_container["ReadonlyRootFilesystem"] = authored["ReadonlyRootFilesystem"]
++
++    assert_tree(json.loads(template.to_json()), expected)
++
++
++def test_yaml_round_trip_of_edited_ecs_example_preserves_template_data():
++    example = Path(__file__).with_name("examples_output") / "ECSFargate.template"
++    source = json.loads(example.read_text(encoding="utf-8"))
++    source_task = source["Resources"]["TaskDefinition"]["Properties"]
++    source_task["ContainerDefinitions"][0]["Essential"] = "true"
++    expected = deepcopy(source)
++    template = TemplateGenerator.from_dict(source)
++
++    template.resources["TaskDefinition"].ContainerDefinitions[0].Memory = 256
++    expected_task = expected["Resources"]["TaskDefinition"]["Properties"]
++    expected_task["ContainerDefinitions"][0]["Memory"] = 256
++
++    assert_tree(load_yaml(template.to_yaml()), expected)
++
++
++def test_edit_does_not_wrap_list_returning_intrinsic_in_an_array():
++    template, expected = import_resource(
++        "Workers",
++        AutoScalingGroup.resource_type,
++        {
++            "AvailabilityZones": {"Fn::GetAZs": ""},
++            "LaunchConfigurationName": "worker-launch",
++            "MinSize": "1",
++            "MaxSize": "4",
++            "CapacityRebalance": "true",
++        },
++    )
++
++    template.resources["Workers"].DesiredCapacity = "2"
++    expected["Resources"]["Workers"]["Properties"]["DesiredCapacity"] = "2"
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_edit_preserves_intrinsic_from_language_extensions():
++    source = {
++        "Transform": "AWS::LanguageExtensions",
++        "Parameters": {"QueueList": {"Type": "CommaDelimitedList"}},
++        "Resources": {
++            "Queue": {
++                "Type": Queue.resource_type,
++                "Properties": {"DelaySeconds": {"Fn::Length": {"Ref": "QueueList"}}},
++            }
++        },
++    }
++    expected = deepcopy(source)
++    template = TemplateGenerator.from_dict(source)
++
++    template.resources["Queue"].VisibilityTimeout = 45
++    expected["Resources"]["Queue"]["Properties"]["VisibilityTimeout"] = 45
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_unedited_schema_keeps_its_original_mapping_shape():
++    template, expected = import_api_model()
++
++    template.resources["Request"].Description = "Request schema"
++    expected["Resources"]["Request"]["Properties"]["Description"] = "Request schema"
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_assigned_dashboard_body_uses_authored_encoding():
++    template, expected = import_resource(
++        "Operations",
++        Dashboard.resource_type,
++        {"DashboardName": "operations", "DashboardBody": '{"widgets": []}'},
++    )
++    body = {
++        "widgets": [
++            {
++                "type": "text",
++                "height": 2,
++                "width": 12,
++                "properties": {"markdown": "Deployment status"},
++            }
++        ]
++    }
++    authored = Dashboard("Operations", DashboardBody=deepcopy(body)).to_dict()
++
++    template.resources["Operations"].DashboardBody = body
++    expected["Resources"]["Operations"]["Properties"]["DashboardBody"] = authored[
++        "Properties"
++    ]["DashboardBody"]
++
++    assert_tree_with_json_property(
++        template.to_dict(), expected, "Operations", "DashboardBody"
++    )
++
++
++def test_in_place_schema_edit_uses_authored_encoding():
++    template, expected = import_api_model()
++    properties = expected["Resources"]["Request"]["Properties"]
++    properties["Schema"]["required"].append("region")
++    authored = Model("Request", **properties).to_dict()
++
++    template.resources["Request"].Schema["required"].append("region")
++    properties["Schema"] = authored["Properties"]["Schema"]
++
++    assert_tree_with_json_property(template.to_dict(), expected, "Request", "Schema")
++
++
++def test_added_lifecycle_transition_uses_authored_property_name():
++    template, expected = import_lifecycle_rule()
++    transition = LifecycleRuleTransition(StorageClass="GLACIER", TransitionInDays=90)
++    rule = template.resources["Store"].LifecycleConfiguration.Rules[0]
++    properties = expected["Resources"]["Store"]["Properties"]
++    expected_rule = properties["LifecycleConfiguration"]["Rules"][0]
++
++    properties["LifecycleConfiguration"]["Rules"][0] = LifecycleRule(
++        **expected_rule, Transition=transition
++    ).to_dict()
++    rule.Transition = transition
++
++    assert_tree(template.to_dict(), expected)
++
++
++def test_unedited_legacy_transition_keeps_its_original_property_name():
++    template, expected = import_lifecycle_rule(
++        Transition={"StorageClass": "GLACIER", "TransitionInDays": 90}
++    )
++    rule = template.resources["Store"].LifecycleConfiguration.Rules[0]
++
++    rule.Status = "Disabled"
++    expected["Resources"]["Store"]["Properties"]["LifecycleConfiguration"]["Rules"][0][
++        "Status"
++    ] = "Disabled"
++
++    assert_tree(template.to_dict(), expected)

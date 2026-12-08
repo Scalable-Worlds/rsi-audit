@@ -1,0 +1,3343 @@
+diff --git a/encoder/golang/encoder.go b/encoder/golang/encoder.go
+index f5ccf81..c2be59f 100644
+--- a/encoder/golang/encoder.go
++++ b/encoder/golang/encoder.go
+@@ -16,6 +16,10 @@ type Encoder struct {
+ }
+ 
+ func NewEncoder(logger *zap.Logger) *Encoder {
++	if logger == nil {
++		logger = zap.NewNop()
++	}
++
+ 	return &Encoder{
+ 		logger: logger,
+ 	}
+@@ -26,16 +30,27 @@ func (encoder *Encoder) EncodeDashboard(dashboard sdk.Board) (string, error) {
+ 		lit(dashboard.Title),
+ 	}
+ 
+-	// TODO: links, annotations
+-	dashboardStatements = append(dashboardStatements, encoder.encodeGeneralSettings(dashboard)...)
+-	dashboardStatements = append(dashboardStatements, encoder.encodeVariables(dashboard.Templating.List)...)
+-	dashboardStatements = append(dashboardStatements, encoder.encodePanels(dashboard)...)
++	dashboardStatements = appendNonNil(dashboardStatements, encoder.encodeGeneralSettings(dashboard)...)
++	dashboardStatements = appendNonNil(dashboardStatements, encoder.encodeDashboardLinks(dashboard.Links)...)
++	dashboardStatements = appendNonNil(dashboardStatements, encoder.encodeAnnotations(dashboard.Annotations.List)...)
++	dashboardStatements = appendNonNil(dashboardStatements, encoder.encodeVariables(dashboard.Templating.List)...)
++	dashboardStatements = appendNonNil(dashboardStatements, encoder.encodeLayout(dashboard)...)
+ 
+ 	file := jen.NewFile("main")
+ 	file.Func().Id("main").Params().Block(
+-		jen.Id("builder, err").Op(":=").Qual(packageImportPath+"/dashboard", "New").MultiLineCall(
++		jen.List(jen.Id("builder"), jen.Id("err")).Op(":=").Qual(packageImportPath+"/dashboard", "New").MultiLineCall(
+ 			dashboardStatements...,
+ 		),
++		jen.If(jen.Id("err").Op("!=").Nil()).Block(
++			jen.Qual("fmt", "Fprint").Call(jen.Qual("os", "Stderr"), jen.Id("err")),
++			jen.Qual("os", "Exit").Call(jen.Lit(1)),
++		),
++		jen.List(jen.Id("buf"), jen.Id("err")).Op(":=").Id("builder").Dot("MarshalIndentJSON").Call(),
++		jen.If(jen.Id("err").Op("!=").Nil()).Block(
++			jen.Qual("fmt", "Fprint").Call(jen.Qual("os", "Stderr"), jen.Id("err")),
++			jen.Qual("os", "Exit").Call(jen.Lit(1)),
++		),
++		jen.Qual("fmt", "Println").Call(jen.String().Call(jen.Id("buf"))),
+ 	)
+ 
+ 	buffer := &bytes.Buffer{}
+@@ -49,6 +64,10 @@ func (encoder *Encoder) EncodeDashboard(dashboard sdk.Board) (string, error) {
+ func (encoder *Encoder) encodeGeneralSettings(dashboard sdk.Board) []jen.Code {
+ 	var settings []jen.Code
+ 
++	if dashboard.ID != 0 {
++		settings = append(settings, dashboardQual("ID").Call(jen.Lit(int(dashboard.ID))))
++	}
++
+ 	if dashboard.UID != "" {
+ 		settings = append(settings, dashboardQual("UID").Call(lit(dashboard.UID)))
+ 	}
+@@ -57,76 +76,181 @@ func (encoder *Encoder) encodeGeneralSettings(dashboard sdk.Board) []jen.Code {
+ 		settings = append(settings, dashboardQual("Slug").Call(lit(dashboard.Slug)))
+ 	}
+ 
+-	if dashboard.SharedCrosshair {
++	if dashboard.SharedCrosshair || dashboard.GraphTooltip > 0 {
+ 		settings = append(settings, dashboardQual("SharedCrossHair").Call())
++	} else {
++		settings = append(settings, dashboardQual("DefaultTooltip").Call())
+ 	}
+ 
+-	if !dashboard.Editable {
++	if dashboard.Editable {
++		settings = append(settings, dashboardQual("Editable").Call())
++	} else {
+ 		settings = append(settings, dashboardQual("ReadOnly").Call())
+ 	}
+ 
+-	if dashboard.Refresh != nil && dashboard.Refresh.Value != "" {
++	if dashboard.Refresh != nil && (dashboard.Refresh.Value != "" || dashboard.Refresh.Flag) {
+ 		settings = append(settings, dashboardQual("AutoRefresh").Call(lit(dashboard.Refresh.Value)))
+ 	}
+ 
+-	if len(dashboard.Tags) != 0 {
+-		tagsLiterals := Map(dashboard.Tags, func(item string) jen.Code {
+-			return lit(item)
+-		})
+-		settings = append(settings, dashboardQual("Tags").Call(jen.List(tagsLiterals...)))
++	if dashboard.Tags != nil {
++		settings = append(settings, dashboardQual("Tags").Call(stringSliceLit(dashboard.Tags)))
+ 	}
+ 
+-	// TODO: timezone
++	switch dashboard.Timezone {
++	case "":
++	case "utc":
++		settings = append(settings, dashboardQual("Timezone").Call(dashboardQual("UTC")))
++	case "browser":
++		settings = append(settings, dashboardQual("Timezone").Call(dashboardQual("Browser")))
++	default:
++		settings = append(settings, dashboardQual("Timezone").Call(dashboardQual("TimezoneOption").Call(lit(dashboard.Timezone))))
++	}
+ 
+-	settings = append(
+-		settings,
+-		dashboardQual("Time").Call(
+-			lit(dashboard.Time.From),
+-			lit(dashboard.Time.To),
+-		),
+-	)
++	if dashboard.Time.From != "now-3h" || dashboard.Time.To != "now" {
++		settings = append(
++			settings,
++			dashboardQual("Time").Call(
++				lit(dashboard.Time.From),
++				lit(dashboard.Time.To),
++			),
++		)
++	}
+ 
+ 	return settings
+ }
+ 
+-func (encoder *Encoder) encodePanels(dashboard sdk.Board) []jen.Code {
+-	var currentRow *RowIR
+-	var convertedRows []jen.Code
+-
+-	for _, panel := range dashboard.Panels {
+-		if panel.Type == "row" {
+-			if currentRow != nil {
+-				convertedRows = append(convertedRows, encoder.encodeRow(*currentRow))
+-			}
+-
+-			currentRow = &RowIR{
+-				Title:     panel.Title,
+-				RepeatFor: panel.Repeat,
+-			}
++func (encoder *Encoder) encodeAnnotations(annotations []sdk.Annotation) []jen.Code {
++	var stmts []jen.Code
+ 
+-			if panel.RowPanel != nil && panel.RowPanel.Collapsed {
+-				currentRow.Collapsed = true
+-			}
++	for _, ann := range annotations {
++		if ann.Type != "tags" {
++			encoder.logger.Warn("unhandled annotation type: skipped", zap.String("type", ann.Type), zap.String("name", ann.Name))
+ 			continue
+ 		}
+ 
+-		if currentRow == nil {
+-			currentRow = &RowIR{
+-				Title: "Overview",
++		fields := jen.Dict{}
++		if ann.Name != "" {
++			fields[jen.Id("Name")] = lit(ann.Name)
++		}
++		if ds := datasourceName(ann.Datasource); ds != "" {
++			fields[jen.Id("Datasource")] = lit(ds)
++		}
++		if ann.IconColor != "" {
++			fields[jen.Id("IconColor")] = lit(ann.IconColor)
++		}
++		if ann.Tags != nil {
++			fields[jen.Id("Tags")] = stringSliceLit(ann.Tags)
++		}
++
++		stmts = append(
++			stmts,
++			dashboardQual("TagsAnnotation").Call(
++				dashboardQual("TagAnnotation").Values(fields),
++			),
++		)
++	}
++
++	return stmts
++}
++
++func (encoder *Encoder) encodeDashboardLinks(links []sdk.Link) []jen.Code {
++	var stmts []jen.Code
++
++	for i := 0; i < len(links); {
++		switch links[i].Type {
++		case "link":
++			var group []jen.Code
++			for i < len(links) && links[i].Type == "link" {
++				group = append(group, encoder.encodeExternalLink(links[i]))
++				i++
++			}
++			stmts = append(stmts, dashboardQual("ExternalLinks").MultiLineCall(group...))
++		case "dashboards":
++			var group []jen.Code
++			for i < len(links) && links[i].Type == "dashboards" {
++				group = append(group, encoder.encodeDashboardLink(links[i]))
++				i++
+ 			}
++			stmts = append(stmts, dashboardQual("DashboardLinks").MultiLineCall(group...))
++		default:
++			encoder.logger.Warn("unhandled dashboard link type: skipped", zap.String("type", links[i].Type), zap.String("title", links[i].Title))
++			i++
+ 		}
++	}
++
++	return stmts
++}
+ 
+-		convertedPanel, ok := encoder.encodeDataPanel(*panel)
+-		if ok {
+-			currentRow.Panels = append(currentRow.Panels, convertedPanel)
++func (encoder *Encoder) encodeExternalLink(link sdk.Link) jen.Code {
++	fields := jen.Dict{}
++	if link.Title != "" {
++		fields[jen.Id("Title")] = lit(link.Title)
++	}
++	if link.Tooltip != nil && *link.Tooltip != "" {
++		fields[jen.Id("Description")] = lit(*link.Tooltip)
++	}
++	if link.URL != nil && *link.URL != "" {
++		fields[jen.Id("URL")] = lit(*link.URL)
++	}
++	if link.Icon != nil && *link.Icon != "" && *link.Icon != "external" {
++		iconConsts := map[string]string{
++			"external":  "IconExternal",
++			"dashboard": "IconDashboard",
++			"question":  "IconQuestion",
++			"info":      "IconInfo",
++			"bolt":      "IconBolt",
++			"doc":       "IconDoc",
++			"cloud":     "IconCloud",
+ 		}
++		if constName, ok := iconConsts[*link.Icon]; ok {
++			fields[jen.Id("Icon")] = dashboardQual(constName)
++		} else {
++			fields[jen.Id("Icon")] = dashboardQual("LinkIcon").Call(lit(*link.Icon))
++		}
++	}
++	if link.KeepTime != nil && *link.KeepTime {
++		fields[jen.Id("IncludeTimeRange")] = lit(true)
++	}
++	if link.IncludeVars {
++		fields[jen.Id("IncludeVariableValues")] = lit(true)
+ 	}
++	if link.TargetBlank != nil && *link.TargetBlank {
++		fields[jen.Id("OpenInNewTab")] = lit(true)
++	}
++
++	return dashboardQual("ExternalLink").Values(fields)
++}
++
++func (encoder *Encoder) encodeDashboardLink(link sdk.Link) jen.Code {
++	fields := jen.Dict{}
++	if link.Title != "" {
++		fields[jen.Id("Title")] = lit(link.Title)
++	}
++	if link.Tags != nil {
++		fields[jen.Id("Tags")] = stringSliceLit(link.Tags)
++	}
++	if link.AsDropdown != nil && *link.AsDropdown {
++		fields[jen.Id("AsDropdown")] = lit(true)
++	}
++	if link.KeepTime != nil && *link.KeepTime {
++		fields[jen.Id("IncludeTimeRange")] = lit(true)
++	}
++	if link.IncludeVars {
++		fields[jen.Id("IncludeVariableValues")] = lit(true)
++	}
++	if link.TargetBlank != nil && *link.TargetBlank {
++		fields[jen.Id("OpenInNewTab")] = lit(true)
++	}
++
++	return dashboardQual("DashboardLink").Values(fields)
++}
+ 
+-	if currentRow != nil {
+-		convertedRows = append(convertedRows, encoder.encodeRow(*currentRow))
++func (encoder *Encoder) encodeLayout(dashboard sdk.Board) []jen.Code {
++	if len(dashboard.Rows) != 0 {
++		return encoder.encodeRows(dashboard.Rows)
+ 	}
+ 
+-	return convertedRows
++	return encoder.encodePanels(dashboard)
+ }
+ 
+ func (encoder *Encoder) encodeDataPanel(panel sdk.Panel) (jen.Code, bool) {
+@@ -141,16 +265,14 @@ func (encoder *Encoder) encodeDataPanel(panel sdk.Panel) (jen.Code, bool) {
+ 		return encoder.encodeGauge(panel), true
+ 	case "stat":
+ 		return encoder.encodeStat(panel), true
++	case "singlestat":
++		return encoder.encodeSingleStat(panel), true
++	case "table":
++		return encoder.encodeTable(panel), true
+ 	case "text":
+ 		return encoder.encodeText(panel), true
+ 	case "heatmap":
+ 		return encoder.encodeHeatmap(panel), true
+-	/*
+-		case "singlestat":
+-			return encoder.encodeSingleStat(panel), true
+-		case "table":
+-			return encoder.encodeTable(panel), true
+-	*/
+ 	default:
+ 		encoder.logger.Warn("unhandled panel type: skipped", zap.String("type", panel.Type), zap.String("title", panel.Title))
+ 	}
+diff --git a/encoder/golang/gauge.go b/encoder/golang/gauge.go
+index ed5955d..8ae2c29 100644
+--- a/encoder/golang/gauge.go
++++ b/encoder/golang/gauge.go
+@@ -9,99 +9,140 @@ import (
+ func (encoder *Encoder) encodeGauge(panel sdk.Panel) jen.Code {
+ 	settings := encoder.encodeCommonPanelProperties(panel, "gauge")
+ 
+-	settings = append(
++	gp := panel.GaugePanel
++	if gp == nil {
++		gp = &sdk.GaugePanel{}
++	}
++
++	settings = appendNonNil(
+ 		settings,
+-		encoder.encodeTargets(panel.GaugePanel.Targets, "gauge")...,
++		encoder.encodeTargets(gp.Targets, panel, "gauge")...,
+ 	)
+ 
+-	settings = append(settings, encoder.encodeGaugeSettings(panel)...)
+-	settings = append(settings, encoder.encodeGaugeOrientation(panel))
+-	settings = append(settings, encoder.encodeGaugeValueType(panel))
++	hasConfig := gp.FieldConfig.Defaults.Color.Mode != "" ||
++		len(gp.Options.ReduceOptions.Calcs) > 0 ||
++		gp.FieldConfig.Defaults.NoValue != "" ||
++		gp.FieldConfig.Defaults.Unit != "" ||
++		gp.FieldConfig.Defaults.Decimals != nil ||
++		gp.FieldConfig.Defaults.Thresholds.Mode != "" ||
++		gp.Options.Orientation != ""
++
++	settings = appendNonNil(
++		settings,
++		encoder.encodeColorScheme(gp.FieldConfig.Defaults.Color, "thresholds", "last", "gauge"),
++	)
+ 
+-	// todo: thresholds
++	settings = appendNonNil(settings, encoder.encodeGaugeSettings(gp, hasConfig)...)
++	settings = appendNonNil(settings, encoder.encodeGaugeOrientation(gp, hasConfig))
++	settings = appendNonNil(settings, encoder.encodeGaugeValueType(gp))
++	settings = appendNonNil(settings, encoder.encodeThresholdStepsOption(gp.FieldConfig.Defaults.Thresholds, "gauge"))
+ 
+ 	return rowQual("WithGauge").MultiLineCall(settings...)
+ }
+ 
+-func (encoder *Encoder) encodeGaugeSettings(panel sdk.Panel) []jen.Code {
+-	settings := []jen.Code{
+-		gaugeQual("Unit").Call(lit(panel.GaugePanel.FieldConfig.Defaults.Unit)),
+-	}
++func (encoder *Encoder) encodeGaugeSettings(gp *sdk.GaugePanel, hasConfig bool) []jen.Code {
++	var settings []jen.Code
++	defaults := gp.FieldConfig.Defaults
+ 
+-	if panel.GaugePanel.FieldConfig.Defaults.Decimals != nil {
++	if defaults.Unit != "" {
+ 		settings = append(
+ 			settings,
+-			gaugeQual("Decimals").Call(lit(*panel.GaugePanel.FieldConfig.Defaults.Decimals)),
++			gaugeQual("Unit").Call(lit(defaults.Unit)),
+ 		)
+ 	}
+ 
+-	if panel.GaugePanel.Options.Text != nil {
++	if defaults.Decimals != nil {
+ 		settings = append(
+ 			settings,
+-			gaugeQual("ValueFontSize").Call(lit(panel.GaugePanel.Options.Text.ValueSize)),
++			gaugeQual("Decimals").Call(lit(*defaults.Decimals)),
+ 		)
++	}
++
++	if hasConfig && defaults.NoValue != "N/A" {
+ 		settings = append(
+ 			settings,
+-			gaugeQual("TitleFontSize").Call(lit(panel.GaugePanel.Options.Text.TitleSize)),
++			gaugeQual("NoValue").Call(lit(defaults.NoValue)),
+ 		)
+ 	}
+ 
++	if gp.Options.Text != nil {
++		if gp.Options.Text.ValueSize != 0 {
++			settings = append(
++				settings,
++				gaugeQual("ValueFontSize").Call(lit(gp.Options.Text.ValueSize)),
++			)
++		}
++		if gp.Options.Text.TitleSize != 0 {
++			settings = append(
++				settings,
++				gaugeQual("TitleFontSize").Call(lit(gp.Options.Text.TitleSize)),
++			)
++		}
++	}
++
+ 	return settings
+ }
+ 
+-func (encoder *Encoder) encodeGaugeOrientation(panel sdk.Panel) jen.Code {
++func (encoder *Encoder) encodeGaugeOrientation(gp *sdk.GaugePanel, hasConfig bool) jen.Code {
++	if !hasConfig || gp.Options.Orientation == "vertical" {
++		return nil
++	}
++
+ 	var orientationConst string
+-	switch panel.GaugePanel.Options.Orientation {
+-	case "":
+-		orientationConst = "OrientationAuto"
+-	case "auto":
++	switch gp.Options.Orientation {
++	case "", "auto":
+ 		orientationConst = "OrientationAuto"
+ 	case "horizontal":
+ 		orientationConst = "OrientationHorizontal"
+ 	case "vertical":
+ 		orientationConst = "OrientationVertical"
+ 	default:
+-		encoder.logger.Warn("unknown orientation, defaulting to auto", zap.String("orientation", panel.GaugePanel.Options.Orientation))
++		encoder.logger.Warn("unknown orientation, defaulting to auto", zap.String("orientation", gp.Options.Orientation))
+ 		orientationConst = "OrientationAuto"
+ 	}
+ 
+ 	return gaugeQual("Orientation").Call(gaugeQual(orientationConst))
+ }
+ 
+-func (encoder *Encoder) encodeGaugeValueType(panel sdk.Panel) jen.Code {
++func (encoder *Encoder) encodeGaugeValueType(gp *sdk.GaugePanel) jen.Code {
++	if len(gp.Options.ReduceOptions.Calcs) != 1 {
++		return nil
++	}
++
++	valueType := gp.Options.ReduceOptions.Calcs[0]
+ 	valueTypeConst := "LastNonNull"
+ 
+-	if len(panel.GaugePanel.Options.ReduceOptions.Calcs) == 1 {
+-		valueType := panel.GaugePanel.Options.ReduceOptions.Calcs[0]
+-
+-		switch valueType {
+-		case "first":
+-			valueTypeConst = "First"
+-		case "firstNotNull":
+-			valueTypeConst = "FirstNonNull"
+-		case "last":
+-			valueTypeConst = "Last"
+-		case "lastNotNull":
+-			valueTypeConst = "LastNonNull"
+-
+-		case "min":
+-			valueTypeConst = "Min"
+-		case "max":
+-			valueTypeConst = "Max"
+-		case "mean":
+-			valueTypeConst = "Avg"
+-
+-		case "count":
+-			valueTypeConst = "Count"
+-		case "sum":
+-			valueTypeConst = "Total"
+-		case "range":
+-			valueTypeConst = "Range"
+-
+-		default:
+-			encoder.logger.Warn("unknown value type, defaulting to LastNonNull", zap.String("value type", valueType))
+-			valueTypeConst = "LastNonNull"
+-		}
++	switch valueType {
++	case "first":
++		valueTypeConst = "First"
++	case "firstNotNull":
++		valueTypeConst = "FirstNonNull"
++	case "last":
++		valueTypeConst = "Last"
++	case "lastNotNull":
++		valueTypeConst = "LastNonNull"
++
++	case "min":
++		valueTypeConst = "Min"
++	case "max":
++		valueTypeConst = "Max"
++	case "mean":
++		valueTypeConst = "Avg"
++
++	case "count":
++		valueTypeConst = "Count"
++	case "sum":
++		valueTypeConst = "Total"
++	case "range":
++		valueTypeConst = "Range"
++
++	default:
++		encoder.logger.Warn("unknown value type, defaulting to LastNonNull", zap.String("value type", valueType))
++		valueTypeConst = "LastNonNull"
++	}
++
++	if valueTypeConst == "LastNonNull" {
++		return nil
+ 	}
+ 
+ 	return gaugeQual("ValueType").Call(gaugeQual(valueTypeConst))
+diff --git a/encoder/golang/graph.go b/encoder/golang/graph.go
+index 0c5aa71..a2655a0 100644
+--- a/encoder/golang/graph.go
++++ b/encoder/golang/graph.go
+@@ -9,118 +9,184 @@ import (
+ func (encoder *Encoder) encodeGraph(panel sdk.Panel) jen.Code {
+ 	settings := encoder.encodeCommonPanelProperties(panel, "graph")
+ 
+-	settings = append(
+-		settings,
+-		encoder.encodeTargets(panel.GraphPanel.Targets, "graph")...,
+-	)
+-
+-	settings = append(
+-		settings,
+-		encoder.encodeGraphLegend(panel.GraphPanel.Legend),
+-	)
++	gp := panel.GraphPanel
++	if gp == nil {
++		gp = &sdk.GraphPanel{}
++	}
+ 
+-	settings = append(
++	settings = appendNonNil(
+ 		settings,
+-		encoder.encodeGraphDraw(*panel.GraphPanel),
++		encoder.encodeTargets(gp.Targets, panel, "graph")...,
+ 	)
+ 
+-	// TODO: SeriesOverride()
+-
+-	settings = append(
+-		settings,
+-		encoder.encodeGraphAxis("XAxis", panel.GraphPanel.Xaxis),
+-	)
++	hasConfig := gp.XAxis || gp.YAxis || len(gp.Yaxes) > 0 || gp.NullPointMode != "" ||
++		gp.Lines || gp.Bars || gp.Points || gp.Legend.Show ||
++		gp.Fill != 0 || gp.Linewidth != 0 || gp.Pointradius != 0 || gp.SteppedLine ||
++		len(gp.SeriesOverrides) > 0
+ 
+-	if len(panel.GraphPanel.Yaxes) >= 1 {
+-		settings = append(
+-			settings,
+-			encoder.encodeGraphAxis("LeftYAxis", panel.GraphPanel.Yaxes[0]),
+-		)
+-	}
+-	if len(panel.GraphPanel.Yaxes) >= 2 {
+-		settings = append(
++	if hasConfig {
++		settings = appendNonNil(
+ 			settings,
+-			encoder.encodeGraphAxis("RightYAxis", panel.GraphPanel.Yaxes[1]),
++			encoder.encodeGraphLegend(gp.Legend),
++			encoder.encodeGraphDraw(*gp),
+ 		)
+-	}
+ 
+-	// Null
+-	if panel.GraphPanel.NullPointMode != "" {
+-		modes := map[string]string{
+-			"null as zero": "AsZero",
+-			"null":         "AsNull",
+-			"connected":    "Connected",
++		for _, override := range gp.SeriesOverrides {
++			settings = appendNonNil(settings, encoder.encodeGraphSeriesOverride(override))
++		}
++
++		allowZeroLogBase := gp.Tooltip.Sort == 2
++		if gp.XAxis || gp.Xaxis.Format != "" || gp.Xaxis.LogBase != 0 || gp.Xaxis.Label != "" || gp.Xaxis.Min != nil || gp.Xaxis.Max != nil {
++			settings = appendNonNil(
++				settings,
++				encoder.encodeGraphAxis("XAxis", gp.Xaxis, sdk.Axis{Format: "time", Show: true, LogBase: 1}, allowZeroLogBase),
++			)
+ 		}
+ 
+-		constName, ok := modes[panel.GraphPanel.NullPointMode]
+-		if !ok {
+-			encoder.logger.Warn("unknown null point mode in graph", zap.String("mode", panel.GraphPanel.NullPointMode))
+-		} else {
+-			settings = append(settings, graphQual("Null").Call(graphQual(constName)))
++		if len(gp.Yaxes) >= 1 {
++			settings = appendNonNil(
++				settings,
++				encoder.encodeGraphAxis("LeftYAxis", gp.Yaxes[0], sdk.Axis{Format: "short", Show: true, LogBase: 1}, allowZeroLogBase),
++			)
++		}
++		if len(gp.Yaxes) >= 2 {
++			settings = appendNonNil(
++				settings,
++				encoder.encodeGraphAxis("RightYAxis", gp.Yaxes[1], sdk.Axis{Format: "short", Show: false, LogBase: 1}, allowZeroLogBase),
++			)
++		}
++
++		if gp.NullPointMode != "" && gp.NullPointMode != "null as zero" {
++			modes := map[string]string{
++				"null as zero": "AsZero",
++				"null":         "AsNull",
++				"connected":    "Connected",
++			}
++
++			constName, ok := modes[gp.NullPointMode]
++			if !ok {
++				encoder.logger.Warn("unknown null point mode in graph", zap.String("mode", gp.NullPointMode))
++			} else {
++				settings = append(settings, graphQual("Null").Call(graphQual(constName)))
++			}
++		}
++
++		if gp.Linewidth != 1 {
++			lw := gp.Linewidth
++			if lw > 10 {
++				lw = 10
++			}
++			settings = append(settings, graphQual("LineWidth").Call(lit(int(lw))))
++		}
++
++		if gp.Fill != 1 {
++			fill := clampInt(gp.Fill, 0, 10)
++			settings = append(settings, graphQual("Fill").Call(lit(fill)))
++		}
++
++		if gp.Pointradius != 5 {
++			pr := gp.Pointradius
++			if pr < 0 {
++				pr = 0
++			}
++			if pr > 10 {
++				pr = 10
++			}
++			settings = append(settings, graphQual("PointRadius").Call(spanLit(pr)))
++		}
++
++		if gp.SteppedLine {
++			settings = append(settings, graphQual("Staircase").Call())
+ 		}
+ 	}
+ 
+-	// LineWidth
+-	if panel.GraphPanel.Linewidth != 0 {
+-		settings = append(settings, graphQual("LineWidth").Call(lit(panel.GraphPanel.Linewidth)))
++	return qual("row", "WithGraph").MultiLineCall(
++		settings...,
++	)
++}
++
++func (encoder *Encoder) encodeGraphSeriesOverride(override sdk.SeriesOverride) jen.Code {
++	var opts []jen.Code
++
++	if override.Alias != "" {
++		opts = append(opts, qual("graph/series", "Alias").Call(lit(override.Alias)))
++	}
++	if override.Color != nil {
++		opts = append(opts, qual("graph/series", "Color").Call(lit(*override.Color)))
++	}
++	if override.Dashes != nil {
++		opts = append(opts, qual("graph/series", "Dashes").Call(lit(*override.Dashes)))
+ 	}
+-	// Fill
+-	if panel.GraphPanel.Fill != 0 {
+-		settings = append(settings, graphQual("Fill").Call(lit(panel.GraphPanel.Fill)))
++	if override.Lines != nil {
++		opts = append(opts, qual("graph/series", "Lines").Call(lit(*override.Lines)))
+ 	}
+-	// PointRadius
+-	if panel.GraphPanel.Pointradius != 0 {
+-		settings = append(settings, graphQual("PointRadius").Call(lit(panel.GraphPanel.Pointradius)))
++	if override.Fill != nil {
++		opts = append(opts, qual("graph/series", "Fill").Call(lit(clampInt(*override.Fill, 0, 10))))
+ 	}
+-	// Staircase
+-	if panel.GraphPanel.SteppedLine {
+-		settings = append(settings, graphQual("Staircase").Call())
++	if override.LineWidth != nil {
++		opts = append(opts, qual("graph/series", "LineWidth").Call(lit(clampInt(*override.LineWidth, 0, 10))))
+ 	}
+ 
+-	return qual("row", "WithGraph").MultiLineCall(
+-		settings...,
+-	)
++	return graphQual("SeriesOverride").Call(opts...)
+ }
+ 
+-func (encoder *Encoder) encodeGraphAxis(graphOptName string, axis sdk.Axis) jen.Code {
++func (encoder *Encoder) encodeGraphAxis(graphOptName string, axis sdk.Axis, defaultAxis sdk.Axis, allowZeroLogBase bool) jen.Code {
++	if axesEqual(axis, defaultAxis) {
++		return nil
++	}
++
+ 	var opts []jen.Code
+ 
+-	// Unit
+-	if axis.Format != "" {
+-		opts = append(opts, graphQual("Unit").Call(lit(axis.Format)))
++	// axis.New defaults: Format="short", Show=true, LogBase=1
++	if axis.Format != "short" {
++		opts = append(opts, graphAxisQual("Unit").Call(lit(axis.Format)))
+ 	}
+-	// Hide
+ 	if !axis.Show {
+-		opts = append(opts, graphQual("Hide").Call())
++		opts = append(opts, graphAxisQual("Hide").Call())
+ 	}
+-	// LogBase
+-	if axis.LogBase != 0 {
+-		opts = append(opts, graphQual("LogBase").Call(lit(axis.LogBase)))
++	if axis.LogBase != 1 && (axis.LogBase != 0 || allowZeroLogBase) {
++		opts = append(opts, graphAxisQual("LogBase").Call(lit(axis.LogBase)))
+ 	}
+-	// Label
+ 	if axis.Label != "" {
+-		opts = append(opts, graphQual("Label").Call(lit(axis.Label)))
++		opts = append(opts, graphAxisQual("Label").Call(lit(axis.Label)))
+ 	}
+-	// Min
+-	if axis.Min != nil {
+-		opts = append(opts, graphQual("Min").Call(lit(axis.Min.Value)))
++	if axis.Min != nil && axis.Min.Valid {
++		opts = append(opts, graphAxisQual("Min").Call(lit(axis.Min.Value)))
+ 	}
+-	// Max
+-	if axis.Max != nil {
+-		opts = append(opts, graphQual("Max").Call(lit(axis.Max.Value)))
++	if axis.Max != nil && axis.Max.Valid {
++		opts = append(opts, graphAxisQual("Max").Call(lit(axis.Max.Value)))
+ 	}
+ 
+-	if len(opts) == 0 {
+-		return nil
++	return graphQual(graphOptName).Call(opts...)
++}
++
++func axesEqual(a sdk.Axis, b sdk.Axis) bool {
++	if a.Format != b.Format || a.Show != b.Show || a.LogBase != b.LogBase || a.Label != b.Label {
++		return false
++	}
++	aMin := a.Min != nil && a.Min.Valid
++	bMin := b.Min != nil && b.Min.Valid
++	if aMin != bMin || (aMin && a.Min.Value != b.Min.Value) {
++		return false
++	}
++	aMax := a.Max != nil && a.Max.Valid
++	bMax := b.Max != nil && b.Max.Valid
++	if aMax != bMax || (aMax && a.Max.Value != b.Max.Value) {
++		return false
+ 	}
+ 
+-	return graphQual(graphOptName).Call(opts...)
++	return true
+ }
+ 
+ func (encoder *Encoder) encodeGraphLegend(legend sdk.Legend) jen.Code {
++	if legend.Show && legend.HideEmpty && legend.HideZero &&
++		!legend.AlignAsTable && !legend.RightSide &&
++		!legend.Min && !legend.Max && !legend.Avg && !legend.Current && !legend.Total {
++		return nil
++	}
++
+ 	var legendOpts []jen.Code
+ 
+-	// Hidden legend?
+ 	if !legend.Show {
+ 		legendOpts = append(legendOpts, graphQual("Hide"))
+ 	}
+@@ -153,14 +219,14 @@ func (encoder *Encoder) encodeGraphLegend(legend sdk.Legend) jen.Code {
+ 		legendOpts = append(legendOpts, graphQual("NoZeroSeries"))
+ 	}
+ 
+-	if len(legendOpts) == 0 {
+-		return nil
+-	}
+-
+ 	return graphQual("Legend").Call(legendOpts...)
+ }
+ 
+ func (encoder *Encoder) encodeGraphDraw(panel sdk.GraphPanel) jen.Code {
++	if !panel.Bars && panel.Lines && !panel.Points {
++		return nil
++	}
++
+ 	var opts []jen.Code
+ 
+ 	if panel.Bars {
+@@ -173,13 +239,13 @@ func (encoder *Encoder) encodeGraphDraw(panel sdk.GraphPanel) jen.Code {
+ 		opts = append(opts, graphQual("Points"))
+ 	}
+ 
+-	if len(opts) == 0 {
+-		return nil
+-	}
+-
+ 	return graphQual("Draw").Call(opts...)
+ }
+ 
+ func graphQual(name string) *jen.Statement {
+ 	return qual("graph", name)
+ }
++
++func graphAxisQual(name string) *jen.Statement {
++	return qual("axis", name)
++}
+diff --git a/encoder/golang/heatmap.go b/encoder/golang/heatmap.go
+index 2a312dd..de3e205 100644
+--- a/encoder/golang/heatmap.go
++++ b/encoder/golang/heatmap.go
+@@ -11,74 +11,68 @@ import (
+ func (encoder *Encoder) encodeHeatmap(panel sdk.Panel) jen.Code {
+ 	settings := encoder.encodeCommonPanelProperties(panel, "heatmap")
+ 
+-	settings = append(
++	hp := panel.HeatmapPanel
++	if hp == nil {
++		hp = &sdk.HeatmapPanel{}
++	}
++
++	settings = appendNonNil(
+ 		settings,
+-		encoder.encodeTargets(panel.HeatmapPanel.Targets, "heatmap")...,
++		encoder.encodeTargets(hp.Targets, panel, "heatmap")...,
+ 	)
+ 
+-	settings = append(settings, encoder.encodeHeatmapTooltip(panel.HeatmapPanel)...)
+-	settings = append(settings, encoder.encodeHeatmapYAxis(panel.HeatmapPanel))
++	hasConfig := hp.DataFormat != "" || hp.Color.Mode != "" || hp.YBucketBound != "" || hp.YAxis.Format != "" || hp.YAxis.Show || hp.YAxis.LogBase != 0
++
++	settings = appendNonNil(settings, encoder.encodeHeatmapTooltip(hp, hasConfig)...)
++	settings = appendNonNil(settings, encoder.encodeHeatmapYAxis(hp, hasConfig))
+ 
+-	// DataFormat
+-	if panel.HeatmapPanel.DataFormat != "" {
+-		switch panel.HeatmapPanel.DataFormat {
++	if hp.DataFormat != "" && hp.DataFormat != "tsbuckets" {
++		switch hp.DataFormat {
+ 		case "tsbuckets":
+ 			settings = append(settings, heatmapQual("DataFormat").Call(heatmapQual("TimeSeriesBuckets")))
+ 		case "timeseries":
+ 			settings = append(settings, heatmapQual("DataFormat").Call(heatmapQual("TimeSeries")))
+ 		default:
+-			encoder.logger.Warn("unknown heatmap data format", zap.String("data_format", panel.HeatmapPanel.DataFormat))
++			encoder.logger.Warn("unknown heatmap data format", zap.String("data_format", hp.DataFormat))
+ 		}
+ 	}
+ 
+-	// ShowZeroBuckets/HideZeroBuckets
+-	if !panel.HeatmapPanel.HideZeroBuckets {
+-		settings = append(settings, heatmapQual("ShowZeroBuckets").Call())
+-	} else {
+-		settings = append(settings, heatmapQual("HideZeroBuckets").Call())
+-	}
+-
+-	// HighlightCards/NoHighlightCards
+-	if !panel.HeatmapPanel.HighlightCards {
+-		settings = append(settings, heatmapQual("NoHighlightCards").Call())
+-	} else {
+-		settings = append(settings, heatmapQual("HighlightCards").Call())
++	if hasConfig {
++		if !hp.HideZeroBuckets {
++			settings = append(settings, heatmapQual("ShowZeroBuckets").Call())
++		}
++		if !hp.HighlightCards {
++			settings = append(settings, heatmapQual("NoHighlightCards").Call())
++		}
++		if !hp.XAxis.Show {
++			settings = append(settings, heatmapQual("HideXAxis").Call())
++		}
++		if !hp.Legend.Show {
++			settings = append(settings, heatmapQual("Legend").Call(heatmapQual("Hide")))
++		}
+ 	}
+ 
+-	// ReverseYBuckets
+-	if panel.HeatmapPanel.ReverseYBuckets {
++	if hp.ReverseYBuckets {
+ 		settings = append(settings, heatmapQual("ReverseYBuckets").Call())
+ 	}
+ 
+-	// HideXAxis
+-	if !panel.HeatmapPanel.XAxis.Show {
+-		settings = append(settings, heatmapQual("HideXAxis").Call())
+-	}
+-
+-	// Legend()
+-	if !panel.HeatmapPanel.Legend.Show {
+-		settings = append(settings, heatmapQual("Legend").Call(heatmapQual("Hide")))
+-	}
+-
+ 	return qual("row", "WithHeatmap").MultiLineCall(
+ 		settings...,
+ 	)
+ }
+ 
+-func (encoder *Encoder) encodeHeatmapYAxis(panel *sdk.HeatmapPanel) jen.Code {
++func (encoder *Encoder) encodeHeatmapYAxis(panel *sdk.HeatmapPanel, hasConfig bool) jen.Code {
+ 	var settings []jen.Code
+ 
+-	// Unit
+-	if panel.YAxis.Format != "" {
++	hasYAxis := panel.YAxis.Show || panel.YAxis.LogBase != 0 || hasConfig
++	if hasYAxis && panel.YAxis.Format != "short" {
+ 		settings = append(settings, heatmapAxisQual("Unit").Call(lit(panel.YAxis.Format)))
+ 	}
+ 
+-	// Decimals
+ 	if panel.YAxis.Decimals != nil {
+ 		settings = append(settings, heatmapAxisQual("Decimals").Call(lit(*panel.YAxis.Decimals)))
+ 	}
+ 
+-	// Min
+ 	if panel.YAxis.Min != nil {
+ 		asFloat, err := strconv.ParseFloat(*panel.YAxis.Min, 64)
+ 		if err != nil {
+@@ -88,11 +82,10 @@ func (encoder *Encoder) encodeHeatmapYAxis(panel *sdk.HeatmapPanel) jen.Code {
+ 		}
+ 	}
+ 
+-	// Max
+ 	if panel.YAxis.Max != nil {
+ 		asFloat, err := strconv.ParseFloat(*panel.YAxis.Max, 64)
+ 		if err != nil {
+-			encoder.logger.Warn("could not parse heatmap YAxis max as float", zap.Error(err), zap.String("min", *panel.YAxis.Max))
++			encoder.logger.Warn("could not parse heatmap YAxis max as float", zap.Error(err), zap.String("max", *panel.YAxis.Max))
+ 		} else {
+ 			settings = append(settings, heatmapAxisQual("Max").Call(lit(asFloat)))
+ 		}
+@@ -105,19 +98,20 @@ func (encoder *Encoder) encodeHeatmapYAxis(panel *sdk.HeatmapPanel) jen.Code {
+ 	return heatmapQual("YAxis").Call(settings...)
+ }
+ 
+-func (encoder *Encoder) encodeHeatmapTooltip(panel *sdk.HeatmapPanel) []jen.Code {
+-	settings := []jen.Code{
+-		heatmapQual("HideTooltipHistogram").Call(lit(panel.TooltipDecimals)),
+-	}
++func (encoder *Encoder) encodeHeatmapTooltip(panel *sdk.HeatmapPanel, hasConfig bool) []jen.Code {
++	var settings []jen.Code
+ 
+-	// HideTooltip
+-	if !panel.Tooltip.Show {
+-		settings = append(settings, heatmapQual("HideTooltip").Call())
++	if panel.TooltipDecimals != 0 {
++		settings = append(settings, heatmapQual("TooltipDecimals").Call(lit(panel.TooltipDecimals)))
+ 	}
+ 
+-	// HideTooltipHistogram
+-	if !panel.Tooltip.ShowHistogram {
+-		settings = append(settings, heatmapQual("HideTooltipHistogram").Call())
++	if hasConfig {
++		if !panel.Tooltip.Show {
++			settings = append(settings, heatmapQual("HideTooltip").Call())
++		}
++		if !panel.Tooltip.ShowHistogram {
++			settings = append(settings, heatmapQual("HideTooltipHistogram").Call())
++		}
+ 	}
+ 
+ 	return settings
+diff --git a/encoder/golang/logs.go b/encoder/golang/logs.go
+index 899fa0c..d0371c4 100644
+--- a/encoder/golang/logs.go
++++ b/encoder/golang/logs.go
+@@ -10,49 +10,53 @@ import (
+ func (encoder *Encoder) convertLogs(panel sdk.Panel) jen.Code {
+ 	settings := encoder.encodeCommonPanelProperties(panel, "logs")
+ 
+-	for _, target := range panel.LogsPanel.Targets {
+-		settings = append(
+-			settings,
+-			encoder.encodeLogsTarget(target),
+-		)
++	lp := panel.LogsPanel
++	if lp == nil {
++		return rowQual("WithLogs").MultiLineCall(settings...)
+ 	}
+ 
+-	return rowQual("WithLogs").MultiLineCall(
+-		append(settings, encoder.encodeLogsVizualizationSettings(panel)...)...,
++	settings = appendNonNil(
++		settings,
++		encoder.encodeTargets(lp.Targets, panel, "logs")...,
+ 	)
++
++	settings = appendNonNil(settings, encoder.encodeLogsVisualizationSettings(lp)...)
++
++	return rowQual("WithLogs").MultiLineCall(settings...)
+ }
+ 
+-func (encoder *Encoder) encodeLogsVizualizationSettings(panel sdk.Panel) []jen.Code {
++func (encoder *Encoder) encodeLogsVisualizationSettings(lp *sdk.LogsPanel) []jen.Code {
+ 	var settings []jen.Code
++	opts := lp.Options
+ 
+-	if panel.LogsPanel.Options.ShowTime {
++	if opts.ShowTime {
+ 		settings = append(settings, logsQual("Time").Call())
+ 	}
+-	if panel.LogsPanel.Options.ShowLabels {
++	if opts.ShowLabels {
+ 		settings = append(settings, logsQual("UniqueLabels").Call())
+ 	}
+-	if panel.LogsPanel.Options.ShowCommonLabels {
++	if opts.ShowCommonLabels {
+ 		settings = append(settings, logsQual("CommonLabels").Call())
+ 	}
+-	if panel.LogsPanel.Options.WrapLogMessage {
++	if opts.WrapLogMessage {
+ 		settings = append(settings, logsQual("WrapLines").Call())
+ 	}
+-	if panel.LogsPanel.Options.PrettifyLogMessage {
++	if opts.PrettifyLogMessage {
+ 		settings = append(settings, logsQual("PrettifyJSON").Call())
+ 	}
+-	if !panel.LogsPanel.Options.EnableLogDetails {
++	if !opts.EnableLogDetails {
+ 		settings = append(settings, logsQual("HideLogDetails").Call())
+ 	}
+-	if panel.LogsPanel.Options.SortOrder != "" {
++	if opts.SortOrder != "" && opts.SortOrder != string(logs.Desc) {
+ 		settings = append(
+ 			settings,
+-			logsQual("Order").Call(encoder.encodeLogsSortOrder(panel.LogsPanel.Options.SortOrder)),
++			logsQual("Order").Call(encoder.encodeLogsSortOrder(opts.SortOrder)),
+ 		)
+ 	}
+-	if panel.LogsPanel.Options.DedupStrategy != "" {
++	if opts.DedupStrategy != "" {
+ 		settings = append(
+ 			settings,
+-			logsQual("Deduplication").Call(encoder.encodeLogsDedupStrategy(panel.LogsPanel.Options.DedupStrategy)),
++			logsQual("Deduplication").Call(encoder.encodeLogsDedupStrategy(opts.DedupStrategy)),
+ 		)
+ 	}
+ 
+@@ -72,8 +76,8 @@ func (encoder *Encoder) encodeLogsDedupStrategy(sdkDedupStrategy string) jen.Cod
+ 	case "signature":
+ 		constantName = "Signature"
+ 	default:
+-		encoder.logger.Warn("unhandled logs dedup strategy: using none as default", zap.String("strategy", sdkDedupStrategy))
+-		constantName = "none"
++		encoder.logger.Warn("unhandled logs dedup strategy: using None as default", zap.String("strategy", sdkDedupStrategy))
++		constantName = "None"
+ 	}
+ 
+ 	return logsQual(constantName)
+@@ -88,31 +92,13 @@ func (encoder *Encoder) encodeLogsSortOrder(sdkSortOrder string) jen.Code {
+ 	case string(logs.Desc):
+ 		constantName = "Desc"
+ 	default:
+-		encoder.logger.Warn("unhandled sort order: using desc as default", zap.String("order", sdkSortOrder))
++		encoder.logger.Warn("unhandled sort order: using Desc as default", zap.String("order", sdkSortOrder))
+ 		constantName = "Desc"
+ 	}
+ 
+ 	return logsQual(constantName)
+ }
+ 
+-func (encoder *Encoder) encodeLogsTarget(target sdk.Target) jen.Code {
+-	settings := []jen.Code{
+-		lit(target.Expr),
+-	}
+-
+-	if target.RefID != "" {
+-		settings = append(settings, qual("target/loki", "Ref").Call(lit(target.RefID)))
+-	}
+-	if target.LegendFormat != "" {
+-		settings = append(settings, qual("target/loki", "Legend").Call(lit(target.LegendFormat)))
+-	}
+-	if target.Hide {
+-		settings = append(settings, qual("target/loki", "Hide").Call())
+-	}
+-
+-	return logsQual("WithLokiTarget").Call(settings...)
+-}
+-
+ func logsQual(name string) *jen.Statement {
+ 	return qual("logs", name)
+ }
+diff --git a/encoder/golang/panelcommon.go b/encoder/golang/panelcommon.go
+index 0f46d6a..8d8c724 100644
+--- a/encoder/golang/panelcommon.go
++++ b/encoder/golang/panelcommon.go
+@@ -21,10 +21,10 @@ func (encoder *Encoder) encodeCommonPanelProperties(panel sdk.Panel, grabanaPack
+ 	}
+ 
+ 	span := panelSpan(panel)
+-	if span != 0 {
++	if span != 0 && span != 6 {
+ 		settings = append(
+ 			settings,
+-			qual(grabanaPackage, "Span").Call(lit(span)),
++			qual(grabanaPackage, "Span").Call(spanLit(span)),
+ 		)
+ 	}
+ 
+@@ -34,50 +34,150 @@ func (encoder *Encoder) encodeCommonPanelProperties(panel sdk.Panel, grabanaPack
+ 			qual(grabanaPackage, "Description").Call(lit(*panel.Description)),
+ 		)
+ 	}
+-	if panel.Height != nil {
++	if height, ok := panelHeight(panel); ok {
+ 		settings = append(
+ 			settings,
+-			qual(grabanaPackage, "Height").Call(lit(*(panel.Height).(*string))),
++			qual(grabanaPackage, "Height").Call(lit(height)),
+ 		)
+ 	}
+ 	if panel.Transparent {
+ 		settings = append(
+ 			settings,
+-			qual(grabanaPackage, "Transparent").Call(lit(panel.Transparent)),
++			qual(grabanaPackage, "Transparent").Call(),
+ 		)
+ 	}
+-	if panel.Repeat != nil {
+-		settings = append(
+-			settings,
+-			qual(grabanaPackage, "Repeat").Call(lit(*panel.Repeat)),
+-		)
+-	}
+-	if panel.RepeatDirection != nil {
+-		directions := map[string]string{
+-			"v": "RepeatDirectionVertical",
+-			"h": "RepeatDirectionHorizontal",
+-		}
+ 
+-		constName, ok := directions[string(*panel.RepeatDirection)]
+-		if !ok {
+-			encoder.logger.Warn("unknown panel repeat direction", zap.String("direction", string(*panel.RepeatDirection)))
+-		} else {
+-			settings = append(settings,
+-				qual(grabanaPackage, "RepeatDirection").Call(jen.Qual(sdkImportPath, constName)),
++	if grabanaPackage != "text" && grabanaPackage != "table" {
++		if panel.Repeat != nil {
++			settings = append(
++				settings,
++				qual(grabanaPackage, "Repeat").Call(lit(*panel.Repeat)),
+ 			)
+ 		}
++		if panel.RepeatDirection != nil && *panel.RepeatDirection != "" {
++			directions := map[string]string{
++				"v": "RepeatDirectionVertical",
++				"h": "RepeatDirectionHorizontal",
++			}
+ 
+-		settings = append(
+-			settings,
+-			qual(grabanaPackage, "Repeat").Call(lit(*panel.Repeat)),
+-		)
++			constName, ok := directions[string(*panel.RepeatDirection)]
++			if !ok {
++				encoder.logger.Warn("unknown panel repeat direction", zap.String("direction", string(*panel.RepeatDirection)))
++			} else {
++				settings = append(settings,
++					qual(grabanaPackage, "RepeatDirection").Call(jen.Qual(sdkImportPath, constName)),
++				)
++			}
++		}
+ 	}
+-	if panel.Datasource != nil && panel.Datasource.LegacyName != "" {
+-		settings = append(
+-			settings,
+-			qual(grabanaPackage, "DataSource").Call(lit(panel.Datasource.LegacyName)),
+-		)
++
++	if grabanaPackage != "text" && panel.Datasource != nil {
++		if ds := datasourceName(panel.Datasource); ds != "" {
++			settings = append(
++				settings,
++				qual(grabanaPackage, "DataSource").Call(lit(ds)),
++			)
++		} else if panel.Datasource.Type == "" && panel.Datasource.UID == "" && panel.Datasource.LegacyName == "" {
++			settings = append(
++				settings,
++				qual(grabanaPackage, "DataSource").Call(lit("")),
++			)
++		}
+ 	}
+ 
+ 	return settings
+ }
++
++func (encoder *Encoder) encodeColorScheme(color sdk.FieldConfigColor, defaultMode string, defaultSeriesBy string, grabanaPackage string) jen.Code {
++	if color.Mode == "" {
++		return nil
++	}
++
++	seriesBy := color.SeriesBy
++	if seriesBy == "" {
++		seriesBy = "last"
++	}
++
++	if color.Mode == defaultMode {
++		if defaultMode == "palette-classic" {
++			return nil
++		}
++		if defaultMode == "fixed" && color.FixedColor == "green" {
++			return nil
++		}
++		if defaultSeriesBy == "" || seriesBy == defaultSeriesBy {
++			return nil
++		}
++	}
++
++	colorByConst := "Last"
++	switch seriesBy {
++	case "min":
++		colorByConst = "Min"
++	case "max":
++		colorByConst = "Max"
++	case "last", "":
++		colorByConst = "Last"
++	default:
++		encoder.logger.Warn("unknown color scheme seriesBy, defaulting to Last", zap.String("seriesBy", seriesBy))
++	}
++
++	var schemeOpt jen.Code
++	switch color.Mode {
++	case "fixed":
++		schemeOpt = qual("scheme", "SingleColor").Call(lit(color.FixedColor))
++	case "palette-classic":
++		schemeOpt = qual("scheme", "ClassicPalette").Call()
++	case "thresholds":
++		schemeOpt = qual("scheme", "ThresholdsValue").Call(qual("scheme", colorByConst))
++	case "continuous-GrYlRd":
++		schemeOpt = qual("scheme", "GreenYellowRed").Call(qual("scheme", colorByConst))
++	case "continuous-YlRd":
++		schemeOpt = qual("scheme", "YellowRed").Call(qual("scheme", colorByConst))
++	case "continuous-YlBl":
++		schemeOpt = qual("scheme", "YellowBlue").Call(qual("scheme", colorByConst))
++	case "continuous-RdYlGr":
++		schemeOpt = qual("scheme", "RedYellowGreen").Call(qual("scheme", colorByConst))
++	case "continuous-BlYlRd":
++		schemeOpt = qual("scheme", "BlueYellowRed").Call(qual("scheme", colorByConst))
++	case "continuous-BlPu":
++		schemeOpt = qual("scheme", "BluePurple").Call(qual("scheme", colorByConst))
++	default:
++		encoder.logger.Warn("unknown color scheme mode: skipped", zap.String("mode", color.Mode))
++		return nil
++	}
++
++	return qual(grabanaPackage, "ColorScheme").Call(schemeOpt)
++}
++
++func (encoder *Encoder) encodeThresholdStepsOption(thresholds sdk.Thresholds, grabanaPackage string) jen.Code {
++	if thresholds.Mode == "" || thresholds.Steps == nil {
++		return nil
++	}
++
++	var fnName string
++	switch thresholds.Mode {
++	case "absolute":
++		fnName = "AbsoluteThresholds"
++	case "percentage":
++		fnName = "RelativeThresholds"
++	default:
++		encoder.logger.Warn("unknown thresholds mode: skipped", zap.String("mode", thresholds.Mode))
++		return nil
++	}
++
++	stepsCode := make([]jen.Code, 0, len(thresholds.Steps))
++	for _, step := range thresholds.Steps {
++		fields := jen.Dict{
++			jen.Id("Color"): lit(step.Color),
++		}
++		if step.Value != nil {
++			fields[jen.Id("Value")] = float64PtrLit(*step.Value)
++		}
++		stepsCode = append(stepsCode, jen.Values(fields))
++	}
++
++	return qual(grabanaPackage, fnName).Call(
++		jen.Index().Add(qual(grabanaPackage, "ThresholdStep")).Values(stepsCode...),
++	)
++}
+diff --git a/encoder/golang/panellink.go b/encoder/golang/panellink.go
+index dcff4bf..8276a0f 100644
+--- a/encoder/golang/panellink.go
++++ b/encoder/golang/panellink.go
+@@ -16,9 +16,14 @@ func (encoder *Encoder) encodePanelLinks(links []sdk.Link) []jen.Code {
+ }
+ 
+ func (encoder *Encoder) encodePanelLink(link sdk.Link) jen.Code {
++	url := ""
++	if link.URL != nil {
++		url = *link.URL
++	}
++
+ 	settings := []jen.Code{
+ 		lit(link.Title),
+-		lit(*link.URL),
++		lit(url),
+ 	}
+ 
+ 	if link.TargetBlank != nil && *link.TargetBlank {
+diff --git a/encoder/golang/paneltargets.go b/encoder/golang/paneltargets.go
+index b4f02d9..df7f380 100644
+--- a/encoder/golang/paneltargets.go
++++ b/encoder/golang/paneltargets.go
+@@ -1,16 +1,18 @@
+ package golang
+ 
+ import (
++	"strings"
++
+ 	"github.com/K-Phoen/jennifer/jen"
+ 	"github.com/K-Phoen/sdk"
+ 	"go.uber.org/zap"
+ )
+ 
+-func (encoder *Encoder) encodeTargets(targets []sdk.Target, grabanaPackage string) []jen.Code {
++func (encoder *Encoder) encodeTargets(targets []sdk.Target, panel sdk.Panel, grabanaPackage string) []jen.Code {
+ 	var targetsStmt []jen.Code
+ 
+ 	for _, target := range targets {
+-		encodedTarget := encoder.encodeTarget(target, grabanaPackage)
++		encodedTarget := encoder.encodeTarget(target, panel, grabanaPackage)
+ 		if encodedTarget == nil {
+ 			continue
+ 		}
+@@ -21,34 +23,62 @@ func (encoder *Encoder) encodeTargets(targets []sdk.Target, grabanaPackage strin
+ 	return targetsStmt
+ }
+ 
+-func (encoder *Encoder) encodeTarget(target sdk.Target, grabanaPackage string) jen.Code {
+-	// looks like a prometheus target
+-	if target.Expr != "" {
+-		return encoder.encodePrometheusTarget(target, grabanaPackage)
++func (encoder *Encoder) encodeTarget(target sdk.Target, panel sdk.Panel, grabanaPackage string) jen.Code {
++	if grabanaPackage == "logs" {
++		if target.Expr != "" || target.RefID != "" || target.LegendFormat != "" || target.Hide {
++			return encoder.encodeLokiTarget(target, grabanaPackage)
++		}
++		encoder.logger.Warn("unhandled logs target: skipped", zap.Any("target", target))
++		return nil
+ 	}
+ 
+-	/*
+-		// looks like graphite
+-		if target.Target != "" {
+-			return encoder.encodeGraphiteTarget(target)
+-		}
++	if (target.MetricType != "" || target.MetricKind != "" || len(target.AlignOptions) > 0) && grabanaPackage != "table" {
++		return encoder.encodeStackdriverTarget(target, grabanaPackage)
++	}
+ 
+-		// looks like influxdb
+-		if target.Measurement != "" {
+-			return encoder.encodeInfluxDBTarget(target)
+-		}
++	if target.Target != "" {
++		return encoder.encodeGraphiteTarget(target, grabanaPackage)
++	}
+ 
+-		// looks like stackdriver
+-		if target.MetricType != "" {
+-			return encoder.encodeStackdriverTarget(target)
++	if target.Query != "" {
++		return encoder.encodeInfluxDBTarget(target, grabanaPackage)
++	}
++
++	if target.Expr != "" || target.Format != "" || target.Instant || target.IntervalFactor != 0 || target.LegendFormat != "" {
++		if grabanaPackage == "timeseries" && isLokiTargetOnTimeseries(target, panel) {
++			return encoder.encodeLokiTarget(target, grabanaPackage)
+ 		}
+-	*/
++
++		return encoder.encodePrometheusTarget(target, grabanaPackage)
++	}
+ 
+ 	encoder.logger.Warn("unhandled target type: skipped", zap.Any("target", target))
+ 
+ 	return nil
+ }
+ 
++func isLokiTargetOnTimeseries(target sdk.Target, panel sdk.Panel) bool {
++	if target.Datasource != nil && target.Datasource.Type != "" {
++		return strings.EqualFold(target.Datasource.Type, "loki")
++	}
++	if target.Format != "" || target.Instant || target.IntervalFactor != 0 || target.Interval != "" || target.Step != 0 {
++		return false
++	}
++	if panel.Datasource != nil && panel.Datasource.Type != "" {
++		return strings.EqualFold(panel.Datasource.Type, "loki")
++	}
++	if target.RefID == "" {
++		// Grabana's timeseries.WithPrometheusTarget always sets Format (default "time_series"),
++		// whereas timeseries.WithLokiTarget leaves Format, RefID, Instant, and IntervalFactor empty/zero.
++		return true
++	}
++	if ds := strings.ToLower(datasourceName(panel.Datasource)); strings.Contains(ds, "loki") {
++		return true
++	}
++
++	return false
++}
++
+ func (encoder *Encoder) encodePrometheusTarget(target sdk.Target, grabanaPackage string) jen.Code {
+ 	settings := []jen.Code{
+ 		lit(target.Expr),
+@@ -91,14 +121,12 @@ func (encoder *Encoder) encodePrometheusTarget(target sdk.Target, grabanaPackage
+ 		formatConstName = "FormatTable"
+ 	case "heatmap":
+ 		formatConstName = "FormatHeatmap"
+-	case "time_series":
+-	case "":
++	case "time_series", "":
+ 		formatConstName = "FormatTimeSeries"
+ 	default:
+ 		encoder.logger.Warn("unhandled prometheus target format: using 'time_series' instead", zap.String("format", target.Format))
+ 	}
+ 
+-	// only emit code if the default isn't used
+ 	if formatConstName != "FormatTimeSeries" {
+ 		settings = append(
+ 			settings,
+@@ -110,3 +138,219 @@ func (encoder *Encoder) encodePrometheusTarget(target sdk.Target, grabanaPackage
+ 
+ 	return qual(grabanaPackage, "WithPrometheusTarget").MultiLineCall(settings...)
+ }
++
++func (encoder *Encoder) encodeLokiTarget(target sdk.Target, grabanaPackage string) jen.Code {
++	settings := []jen.Code{
++		lit(target.Expr),
++	}
++
++	if target.RefID != "" {
++		settings = append(settings, qual("target/loki", "Ref").Call(lit(target.RefID)))
++	}
++	if target.LegendFormat != "" {
++		settings = append(settings, qual("target/loki", "Legend").Call(lit(target.LegendFormat)))
++	}
++	if target.Hide {
++		settings = append(settings, qual("target/loki", "Hide").Call())
++	}
++
++	return qual(grabanaPackage, "WithLokiTarget").MultiLineCall(settings...)
++}
++
++func (encoder *Encoder) encodeGraphiteTarget(target sdk.Target, grabanaPackage string) jen.Code {
++	settings := []jen.Code{
++		lit(target.Target),
++	}
++
++	if target.RefID != "" {
++		settings = append(settings, qual("target/graphite", "Ref").Call(lit(target.RefID)))
++	}
++	if target.Hide {
++		settings = append(settings, qual("target/graphite", "Hide").Call())
++	}
++
++	return qual(grabanaPackage, "WithGraphiteTarget").MultiLineCall(settings...)
++}
++
++func (encoder *Encoder) encodeInfluxDBTarget(target sdk.Target, grabanaPackage string) jen.Code {
++	settings := []jen.Code{
++		lit(target.Query),
++	}
++
++	if target.RefID != "" {
++		settings = append(settings, qual("target/influxdb", "Ref").Call(lit(target.RefID)))
++	}
++	if target.Hide {
++		settings = append(settings, qual("target/influxdb", "Hide").Call())
++	}
++
++	return qual(grabanaPackage, "WithInfluxDBTarget").MultiLineCall(settings...)
++}
++
++func (encoder *Encoder) encodeStackdriverTarget(target sdk.Target, grabanaPackage string) jen.Code {
++	constructor := "Delta"
++	switch strings.ToUpper(target.MetricKind) {
++	case "DELTA", "":
++		constructor = "Delta"
++	case "GAUGE":
++		constructor = "Gauge"
++	case "CUMULATIVE":
++		constructor = "Cumulative"
++	default:
++		encoder.logger.Warn("unknown stackdriver metric kind: defaulting to Delta", zap.String("metricKind", target.MetricKind))
++	}
++
++	opts := []jen.Code{
++		lit(target.MetricType),
++	}
++
++	if target.RefID != "" {
++		opts = append(opts, qual("target/stackdriver", "Ref").Call(lit(target.RefID)))
++	}
++	if target.Hide {
++		opts = append(opts, qual("target/stackdriver", "Hide").Call())
++	}
++	if target.AliasBy != "" {
++		opts = append(opts, qual("target/stackdriver", "Legend").Call(lit(target.AliasBy)))
++	}
++	if target.ProjectName != "" {
++		opts = append(opts, qual("target/stackdriver", "Project").Call(lit(target.ProjectName)))
++	}
++
++	if target.CrossSeriesReducer != "" && target.CrossSeriesReducer != "REDUCE_MEAN" {
++		reducers := map[string]string{
++			"REDUCE_NONE":          "ReduceNone",
++			"REDUCE_MEAN":          "ReduceMean",
++			"REDUCE_MIN":           "ReduceMin",
++			"REDUCE_MAX":           "ReduceMax",
++			"REDUCE_SUM":           "ReduceSum",
++			"REDUCE_STDDEV":        "ReduceStdDev",
++			"REDUCE_COUNT":         "ReduceCount",
++			"REDUCE_COUNT_TRUE":    "ReduceCountTrue",
++			"REDUCE_COUNT_FALSE":   "ReduceCountFalse",
++			"REDUCE_FRACTION_TRUE": "ReduceCountFractionTrue",
++			"REDUCE_PERCENTILE_99": "ReducePercentile99",
++			"REDUCE_PERCENTILE_95": "ReducePercentile95",
++			"REDUCE_PERCENTILE_50": "ReducePercentile50",
++			"REDUCE_PERCENTILE_05": "ReducePercentile05",
++		}
++		if constName, ok := reducers[target.CrossSeriesReducer]; ok {
++			opts = append(opts, qual("target/stackdriver", "Aggregation").Call(qual("target/stackdriver", constName)))
++		} else {
++			opts = append(opts, qual("target/stackdriver", "Aggregation").Call(qual("target/stackdriver", "Reducer").Call(lit(target.CrossSeriesReducer))))
++		}
++	}
++
++	hasStackdriverDefaults := len(target.AlignOptions) > 0 || target.ValueType != ""
++	aligner := target.PerSeriesAligner
++	period := target.AlignmentPeriod
++	if (hasStackdriverDefaults || aligner != "" || period != "") && !(aligner == "ALIGN_DELTA" && period == "stackdriver-auto") {
++		if !hasStackdriverDefaults {
++			if aligner == "" {
++				aligner = "ALIGN_DELTA"
++			}
++			if period == "" {
++				period = "stackdriver-auto"
++			}
++		}
++
++		aligners := map[string]string{
++			"ALIGN_NONE":           "AlignNone",
++			"ALIGN_DELTA":          "AlignDelta",
++			"ALIGN_RATE":           "AlignRate",
++			"ALIGN_INTERPOLATE":    "AlignInterpolate",
++			"ALIGN_NEXT_OLDER":     "AlignNextOlder",
++			"ALIGN_MIN":            "AlignMin",
++			"ALIGN_MAX":            "AlignMax",
++			"ALIGN_MEAN":           "AlignMean",
++			"ALIGN_COUNT":          "AlignCount",
++			"ALIGN_SUM":            "AlignSum",
++			"ALIGN_STDDEV":         "AlignStdDev",
++			"ALIGN_COUNT_TRUE":     "AlignCountTrue",
++			"ALIGN_COUNT_FALSE":    "AlignCountFalse",
++			"ALIGN_FRACTION_TRUE":  "AlignFractionTrue",
++			"ALIGN_PERCENTILE_99":  "AlignPercentile99",
++			"ALIGN_PERCENTILE_95":  "AlignPercentile95",
++			"ALIGN_PERCENTILE_50":  "AlignPercentile50",
++			"ALIGN_PERCENTILE_05":  "AlignPercentile05",
++			"ALIGN_PERCENT_CHANGE": "AlignPercentChange",
++		}
++
++		var alignerCode jen.Code
++		if constName, ok := aligners[aligner]; ok {
++			alignerCode = qual("target/stackdriver", constName)
++		} else {
++			alignerCode = qual("target/stackdriver", "Aligner").Call(lit(aligner))
++		}
++
++		var periodCode jen.Code
++		switch period {
++		case "stackdriver-auto":
++			periodCode = qual("target/stackdriver", "AlignmentStackdriverAuto")
++		case "grafana-auto":
++			periodCode = qual("target/stackdriver", "AlignmentGrafanaAuto")
++		default:
++			periodCode = lit(period)
++		}
++
++		opts = append(opts, qual("target/stackdriver", "Alignment").Call(alignerCode, periodCode))
++	}
++
++	if target.Preprocessor != "" {
++		switch target.Preprocessor {
++		case "rate":
++			opts = append(opts, qual("target/stackdriver", "Preprocessor").Call(qual("target/stackdriver", "PreprocessRate")))
++		case "delta":
++			opts = append(opts, qual("target/stackdriver", "Preprocessor").Call(qual("target/stackdriver", "PreprocessDelta")))
++		default:
++			opts = append(opts, qual("target/stackdriver", "Preprocessor").Call(qual("target/stackdriver", "PreprocessorMethod").Call(lit(target.Preprocessor))))
++		}
++	}
++
++	if filterOpts := encoder.encodeStackdriverFilters(target.Filters); len(filterOpts) > 0 {
++		opts = append(opts, qual("target/stackdriver", "Filter").Call(filterOpts...))
++	}
++
++	if len(target.GroupBys) > 0 {
++		groupBys := Map(target.GroupBys, func(g string) jen.Code {
++			return lit(g)
++		})
++		opts = append(opts, qual("target/stackdriver", "GroupBys").Call(groupBys...))
++	}
++
++	return qual(grabanaPackage, "WithStackdriverTarget").Call(
++		qual("target/stackdriver", constructor).MultiLineCall(opts...),
++	)
++}
++
++func (encoder *Encoder) encodeStackdriverFilters(rawFilters []string) []jen.Code {
++	var opts []jen.Code
++
++	for i := 0; i < len(rawFilters); {
++		if rawFilters[i] == "AND" {
++			i++
++			continue
++		}
++		if i+2 >= len(rawFilters) {
++			break
++		}
++
++		left, op, right := rawFilters[i], rawFilters[i+1], rawFilters[i+2]
++		i += 3
++
++		switch op {
++		case "=":
++			opts = append(opts, qual("target/stackdriver", "Eq").Call(lit(left), lit(right)))
++		case "!=":
++			opts = append(opts, qual("target/stackdriver", "Neq").Call(lit(left), lit(right)))
++		case "=~":
++			opts = append(opts, qual("target/stackdriver", "Matches").Call(lit(left), lit(right)))
++		case "!=~":
++			opts = append(opts, qual("target/stackdriver", "NotMatches").Call(lit(left), lit(right)))
++		default:
++			encoder.logger.Warn("unknown stackdriver filter operator: skipped", zap.String("operator", op))
++		}
++	}
++
++	return opts
++}
+diff --git a/encoder/golang/row.go b/encoder/golang/row.go
+index 0d3abc1..7540ce6 100644
+--- a/encoder/golang/row.go
++++ b/encoder/golang/row.go
+@@ -1,16 +1,151 @@
+ package golang
+ 
+ import (
++	"sort"
++
+ 	"github.com/K-Phoen/jennifer/jen"
++	"github.com/K-Phoen/sdk"
+ )
+ 
+ type RowIR struct {
+ 	Title     string
+ 	RepeatFor *string
+ 	Collapsed bool
++	HideTitle bool
+ 	Panels    []jen.Code
+ }
+ 
++func (encoder *Encoder) encodeRows(rows []*sdk.Row) []jen.Code {
++	var convertedRows []jen.Code
++
++	for _, r := range rows {
++		if r == nil {
++			continue
++		}
++
++		ir := RowIR{
++			Title:     r.Title,
++			RepeatFor: r.Repeat,
++			Collapsed: r.Collapse,
++			HideTitle: !r.ShowTitle,
++		}
++
++		for _, panel := range r.Panels {
++			convertedPanel, ok := encoder.encodeDataPanel(panel)
++			if ok && convertedPanel != nil {
++				ir.Panels = append(ir.Panels, convertedPanel)
++			}
++		}
++
++		convertedRows = append(convertedRows, encoder.encodeRow(ir))
++	}
++
++	return convertedRows
++}
++
++func (encoder *Encoder) encodePanels(dashboard sdk.Board) []jen.Code {
++	var currentRow *RowIR
++	var convertedRows []jen.Code
++
++	topPanels := make([]sdk.Panel, 0, len(dashboard.Panels))
++	for _, p := range dashboard.Panels {
++		if p != nil {
++			topPanels = append(topPanels, *p)
++		}
++	}
++	sortPanelsByGridPos(topPanels)
++
++	for _, panel := range topPanels {
++		if panel.Type == "row" {
++			if currentRow != nil {
++				convertedRows = append(convertedRows, encoder.encodeRow(*currentRow))
++			}
++
++			currentRow = &RowIR{
++				Title:     panel.Title,
++				RepeatFor: panel.Repeat,
++			}
++
++			if panel.RowPanel != nil {
++				if panel.RowPanel.Collapsed {
++					currentRow.Collapsed = true
++				}
++
++				nestedPanels := make([]sdk.Panel, len(panel.RowPanel.Panels))
++				copy(nestedPanels, panel.RowPanel.Panels)
++				sortPanelsByGridPos(nestedPanels)
++
++				for _, child := range nestedPanels {
++					convertedChild, ok := encoder.encodeDataPanel(child)
++					if ok && convertedChild != nil {
++						currentRow.Panels = append(currentRow.Panels, convertedChild)
++					}
++				}
++			}
++			continue
++		}
++
++		if currentRow == nil {
++			currentRow = &RowIR{
++				Title: "Overview",
++			}
++		}
++
++		convertedPanel, ok := encoder.encodeDataPanel(panel)
++		if ok && convertedPanel != nil {
++			currentRow.Panels = append(currentRow.Panels, convertedPanel)
++		}
++	}
++
++	if currentRow != nil {
++		convertedRows = append(convertedRows, encoder.encodeRow(*currentRow))
++	}
++
++	return convertedRows
++}
++
++func sortPanelsByGridPos(panels []sdk.Panel) {
++	if len(panels) <= 1 {
++		return
++	}
++
++	hasGridCoords := false
++	for _, p := range panels {
++		if p.GridPos.Y != nil || p.GridPos.X != nil {
++			hasGridCoords = true
++			break
++		}
++	}
++	if !hasGridCoords {
++		return
++	}
++
++	coordVal := func(v *int) int {
++		if v == nil {
++			return 0
++		}
++		return *v
++	}
++
++	sort.SliceStable(panels, func(i, j int) bool {
++		yi, yj := coordVal(panels[i].GridPos.Y), coordVal(panels[j].GridPos.Y)
++		if yi != yj {
++			return yi < yj
++		}
++
++		xi, xj := coordVal(panels[i].GridPos.X), coordVal(panels[j].GridPos.X)
++		if xi != xj {
++			return xi < xj
++		}
++
++		if (panels[i].Type == "row") != (panels[j].Type == "row") {
++			return panels[i].Type == "row"
++		}
++
++		return false
++	})
++}
++
+ func (encoder *Encoder) encodeRow(row RowIR) *jen.Statement {
+ 	rowSettings := []jen.Code{
+ 		lit(row.Title),
+@@ -24,7 +159,11 @@ func (encoder *Encoder) encodeRow(row RowIR) *jen.Statement {
+ 		rowSettings = append(rowSettings, rowQual("Collapse").Call())
+ 	}
+ 
+-	rowSettings = append(rowSettings, row.Panels...)
++	if row.HideTitle {
++		rowSettings = append(rowSettings, rowQual("HideTitle").Call())
++	}
++
++	rowSettings = appendNonNil(rowSettings, row.Panels...)
+ 
+ 	return dashboardQual("Row").MultiLineCall(rowSettings...)
+ }
+diff --git a/encoder/golang/singlestat.go b/encoder/golang/singlestat.go
+new file mode 100644
+index 0000000..5f5dce3
+--- /dev/null
++++ b/encoder/golang/singlestat.go
+@@ -0,0 +1,195 @@
++package golang
++
++import (
++	"strings"
++
++	"github.com/K-Phoen/jennifer/jen"
++	"github.com/K-Phoen/sdk"
++	"go.uber.org/zap"
++)
++
++func (encoder *Encoder) encodeSingleStat(panel sdk.Panel) jen.Code {
++	settings := encoder.encodeCommonPanelProperties(panel, "singlestat")
++
++	sp := panel.SinglestatPanel
++	if sp == nil {
++		sp = &sdk.SinglestatPanel{}
++	}
++
++	settings = appendNonNil(
++		settings,
++		encoder.encodeTargets(sp.Targets, panel, "singlestat")...,
++	)
++
++	hasConfig := sp.MappingType != nil ||
++		len(sp.Colors) > 0 ||
++		len(sp.ValueMaps) > 0 ||
++		len(sp.RangeMaps) > 0 ||
++		sp.ValueName != "" ||
++		sp.SparkLine.LineColor != nil ||
++		sp.SparkLine.FillColor != nil
++
++	if sp.Format != "" {
++		settings = append(settings, singleStatQual("Unit").Call(lit(sp.Format)))
++	}
++	if sp.Decimals != 0 {
++		settings = append(settings, singleStatQual("Decimals").Call(lit(sp.Decimals)))
++	}
++
++	if (hasConfig || sp.ValueName != "") && sp.ValueName != "avg" {
++		valueTypes := map[string]string{
++			"min":     "Min",
++			"max":     "Max",
++			"avg":     "Avg",
++			"current": "Current",
++			"total":   "Total",
++			"first":   "First",
++			"delta":   "Delta",
++			"diff":    "Diff",
++			"range":   "Range",
++			"name":    "Name",
++		}
++		if constName, ok := valueTypes[sp.ValueName]; ok {
++			settings = append(settings, singleStatQual("ValueType").Call(singleStatQual(constName)))
++		} else {
++			encoder.logger.Warn("unknown singlestat value type", zap.String("valueName", sp.ValueName))
++			settings = append(settings, singleStatQual("ValueType").Call(singleStatQual("StatType").Call(lit(sp.ValueName))))
++		}
++	}
++
++	if (hasConfig || sp.ValueFontSize != "") && sp.ValueFontSize != "100%" {
++		settings = append(settings, singleStatQual("ValueFontSize").Call(lit(sp.ValueFontSize)))
++	}
++	if sp.Prefix != nil {
++		settings = append(settings, singleStatQual("Prefix").Call(lit(*sp.Prefix)))
++	}
++	if sp.PrefixFontSize != nil {
++		settings = append(settings, singleStatQual("PrefixFontSize").Call(lit(*sp.PrefixFontSize)))
++	}
++	if sp.Postfix != nil {
++		settings = append(settings, singleStatQual("Postfix").Call(lit(*sp.Postfix)))
++	}
++	if sp.PostfixFontSize != nil {
++		settings = append(settings, singleStatQual("PostfixFontSize").Call(lit(*sp.PostfixFontSize)))
++	}
++
++	if sp.ColorValue {
++		settings = append(settings, singleStatQual("ColorValue").Call())
++	}
++	if sp.ColorBackground {
++		settings = append(settings, singleStatQual("ColorBackground").Call())
++	}
++
++	if sp.Thresholds != "" {
++		parts := strings.Split(sp.Thresholds, ",")
++		if len(parts) == 2 {
++			settings = append(
++				settings,
++				singleStatQual("Thresholds").Call(
++					jen.Index(jen.Lit(2)).String().Values(lit(parts[0]), lit(parts[1])),
++				),
++			)
++		}
++	}
++
++	if len(sp.Colors) == 3 && !isDefaultSingleStatColors(sp.Colors) {
++		settings = append(
++			settings,
++			singleStatQual("Colors").Call(
++				jen.Index(jen.Lit(3)).String().Values(lit(sp.Colors[0]), lit(sp.Colors[1]), lit(sp.Colors[2])),
++			),
++		)
++	}
++
++	if sp.SparkLine.Show {
++		if sp.SparkLine.Full {
++			settings = append(settings, singleStatQual("FullSparkLine").Call())
++		} else {
++			settings = append(settings, singleStatQual("SparkLine").Call())
++		}
++	}
++	if sp.SparkLine.LineColor != nil && *sp.SparkLine.LineColor != "rgb(31, 120, 193)" {
++		settings = append(settings, singleStatQual("SparkLineColor").Call(lit(*sp.SparkLine.LineColor)))
++	}
++	if sp.SparkLine.FillColor != nil && *sp.SparkLine.FillColor != "rgba(31, 118, 189, 0.18)" {
++		settings = append(settings, singleStatQual("SparkLineFillColor").Call(lit(*sp.SparkLine.FillColor)))
++	}
++	if sp.SparkLine.YMin != nil {
++		settings = append(settings, singleStatQual("SparkLineYMin").Call(lit(*sp.SparkLine.YMin)))
++	}
++	if sp.SparkLine.YMax != nil {
++		settings = append(settings, singleStatQual("SparkLineYMax").Call(lit(*sp.SparkLine.YMax)))
++	}
++
++	settings = appendNonNil(settings, encoder.encodeSingleStatMappings(sp)...)
++
++	return rowQual("WithSingleStat").MultiLineCall(settings...)
++}
++
++func (encoder *Encoder) encodeSingleStatMappings(sp *sdk.SinglestatPanel) []jen.Code {
++	var valueMapsOpt jen.Code
++	if (len(sp.ValueMaps) > 0 || (sp.ValueMaps != nil && sp.MappingType != nil)) && !isDefaultSingleStatValueMaps(sp.ValueMaps) {
++		items := make([]jen.Code, 0, len(sp.ValueMaps))
++		for _, vm := range sp.ValueMaps {
++			items = append(items, jen.Values(jen.Dict{
++				jen.Id("Value"): lit(vm.Value),
++				jen.Id("Text"):  lit(vm.TextType),
++			}))
++		}
++		valueMapsOpt = singleStatQual("ValuesToText").Call(
++			jen.Index().Add(singleStatQual("ValueMap")).Values(items...),
++		)
++	}
++
++	var rangeMapsOpt jen.Code
++	if len(sp.RangeMaps) > 0 || (sp.MappingType != nil && *sp.MappingType == 2) {
++		items := make([]jen.Code, 0, len(sp.RangeMaps))
++		for _, rm := range sp.RangeMaps {
++			if rm == nil {
++				continue
++			}
++			from, to, text := "", "", ""
++			if rm.From != nil {
++				from = *rm.From
++			}
++			if rm.To != nil {
++				to = *rm.To
++			}
++			if rm.Text != nil {
++				text = *rm.Text
++			}
++			items = append(items, jen.Values(jen.Dict{
++				jen.Id("From"): lit(from),
++				jen.Id("To"):   lit(to),
++				jen.Id("Text"): lit(text),
++			}))
++		}
++		rangeMapsOpt = singleStatQual("RangesToText").Call(
++			jen.Index().Add(singleStatQual("RangeMap")).Values(items...),
++		)
++	}
++
++	if sp.MappingType != nil && *sp.MappingType == 2 {
++		return appendNonNil(nil, valueMapsOpt, rangeMapsOpt)
++	}
++
++	return appendNonNil(nil, rangeMapsOpt, valueMapsOpt)
++}
++
++func isDefaultSingleStatColors(colors []string) bool {
++	return len(colors) == 3 &&
++		colors[0] == "#299c46" &&
++		colors[1] == "rgba(237, 129, 40, 0.89)" &&
++		colors[2] == "#d44a3a"
++}
++
++func isDefaultSingleStatValueMaps(vms []sdk.ValueMap) bool {
++	return len(vms) == 1 &&
++		vms[0].Op == "=" &&
++		vms[0].TextType == "N/A" &&
++		vms[0].Value == "null"
++}
++
++func singleStatQual(name string) *jen.Statement {
++	return qual("singlestat", name)
++}
+diff --git a/encoder/golang/stat.go b/encoder/golang/stat.go
+index 96a0588..2d357de 100644
+--- a/encoder/golang/stat.go
++++ b/encoder/golang/stat.go
+@@ -9,21 +9,40 @@ import (
+ func (encoder *Encoder) encodeStat(panel sdk.Panel) jen.Code {
+ 	settings := encoder.encodeCommonPanelProperties(panel, "stat")
+ 
+-	// TODO: ColorScheme
++	sp := panel.StatPanel
++	if sp == nil {
++		sp = &sdk.StatPanel{}
++	}
++
++	settings = appendNonNil(
++		settings,
++		encoder.encodeTargets(sp.Targets, panel, "stat")...,
++	)
+ 
+-	settings = append(
++	hasConfig := sp.FieldConfig.Defaults.Color.Mode != "" ||
++		len(sp.Options.ReduceOptions.Calcs) > 0 ||
++		sp.FieldConfig.Defaults.NoValue != "" ||
++		sp.FieldConfig.Defaults.Unit != "" ||
++		sp.FieldConfig.Defaults.Decimals != nil ||
++		sp.FieldConfig.Defaults.Thresholds.Mode != "" ||
++		sp.Options.Orientation != "" ||
++		sp.Options.TextMode != "" ||
++		sp.Options.ColorMode != "" ||
++		sp.Options.GraphMode != ""
++
++	settings = appendNonNil(
+ 		settings,
+-		encoder.encodeTargets(panel.StatPanel.Targets, "stat")...,
++		encoder.encodeColorScheme(sp.FieldConfig.Defaults.Color, "thresholds", "last", "stat"),
+ 	)
+ 
+-	settings = append(
++	settings = appendNonNil(
+ 		settings,
+-		encoder.encodeStatFieldConfigDefaults(panel.StatPanel.FieldConfig.Defaults)...,
++		encoder.encodeStatFieldConfigDefaults(sp.FieldConfig.Defaults, hasConfig)...,
+ 	)
+ 
+-	settings = append(
++	settings = appendNonNil(
+ 		settings,
+-		encoder.encodeStatOptions(panel.StatPanel.Options)...,
++		encoder.encodeStatOptions(sp.Options, hasConfig)...,
+ 	)
+ 
+ 	return qual("row", "WithStat").MultiLineCall(
+@@ -31,26 +50,22 @@ func (encoder *Encoder) encodeStat(panel sdk.Panel) jen.Code {
+ 	)
+ }
+ 
+-func (encoder *Encoder) encodeStatOptions(options sdk.StatOptions) []jen.Code {
++func (encoder *Encoder) encodeStatOptions(options sdk.StatOptions, hasConfig bool) []jen.Code {
+ 	var settings []jen.Code
+ 
+-	// SparkLine
+ 	if options.GraphMode == "area" {
+ 		settings = append(settings, statQual("SparkLine").Call())
+ 	}
+ 
+-	// ValueFontSize
+ 	if options.Text != nil && options.Text.ValueSize != 0 {
+ 		settings = append(settings, statQual("ValueFontSize").Call(lit(options.Text.ValueSize)))
+ 	}
+ 
+-	// TitleFontSize
+ 	if options.Text != nil && options.Text.TitleSize != 0 {
+ 		settings = append(settings, statQual("TitleFontSize").Call(lit(options.Text.TitleSize)))
+ 	}
+ 
+-	// Text
+-	if options.TextMode != "" {
++	if options.TextMode != "" && options.TextMode != "value" {
+ 		modes := map[string]string{
+ 			"auto":           "TextAuto",
+ 			"value":          "TextValue",
+@@ -67,8 +82,7 @@ func (encoder *Encoder) encodeStatOptions(options sdk.StatOptions) []jen.Code {
+ 		}
+ 	}
+ 
+-	// Orientation
+-	if options.Orientation != "" {
++	if hasConfig && options.Orientation != "vertical" {
+ 		modes := map[string]string{
+ 			"":           "OrientationAuto",
+ 			"auto":       "OrientationAuto",
+@@ -84,7 +98,7 @@ func (encoder *Encoder) encodeStatOptions(options sdk.StatOptions) []jen.Code {
+ 		}
+ 	}
+ 
+-	if options.ColorMode != "" {
++	if options.ColorMode != "" && options.ColorMode != "value" {
+ 		switch options.ColorMode {
+ 		case "none":
+ 			settings = append(settings, statQual("ColorNone").Call())
+@@ -95,9 +109,7 @@ func (encoder *Encoder) encodeStatOptions(options sdk.StatOptions) []jen.Code {
+ 		}
+ 	}
+ 
+-	// ValueType
+ 	if len(options.ReduceOptions.Calcs) == 1 {
+-		// Automatic calculations
+ 		calcs := map[string]string{
+ 			"first":        "First",
+ 			"firstNotNull": "FirstNonNull",
+@@ -113,13 +125,11 @@ func (encoder *Encoder) encodeStatOptions(options sdk.StatOptions) []jen.Code {
+ 			"range": "Range",
+ 		}
+ 
+-		for _, sdkCalc := range options.ReduceOptions.Calcs {
+-			constName, ok := calcs[sdkCalc]
+-			if !ok {
+-				encoder.logger.Warn("unknown calculation in timeseries legend", zap.String("calc", sdkCalc))
+-				continue
+-			}
+-
++		sdkCalc := options.ReduceOptions.Calcs[0]
++		constName, ok := calcs[sdkCalc]
++		if !ok {
++			encoder.logger.Warn("unknown calculation in stat", zap.String("calc", sdkCalc))
++		} else if constName != "Last" {
+ 			settings = append(settings, statQual("ValueType").Call(statQual(constName)))
+ 		}
+ 	}
+@@ -127,36 +137,26 @@ func (encoder *Encoder) encodeStatOptions(options sdk.StatOptions) []jen.Code {
+ 	return settings
+ }
+ 
+-func (encoder *Encoder) encodeStatFieldConfigDefaults(defaults sdk.FieldConfigDefaults) []jen.Code {
++func (encoder *Encoder) encodeStatFieldConfigDefaults(defaults sdk.FieldConfigDefaults, hasConfig bool) []jen.Code {
+ 	var settings []jen.Code
+ 
+-	// unit
+ 	if defaults.Unit != "" {
+ 		settings = append(settings, statQual("Unit").Call(lit(defaults.Unit)))
+ 	}
+-	// decimals
+ 	if defaults.Decimals != nil {
+ 		settings = append(settings, statQual("Decimals").Call(lit(*defaults.Decimals)))
+ 	}
+-	// sparkline Y min
+ 	if defaults.Min != nil {
+ 		settings = append(settings, statQual("SparkLineYMin").Call(lit(*defaults.Min)))
+ 	}
+-	// sparkline Y max
+ 	if defaults.Max != nil {
+ 		settings = append(settings, statQual("SparkLineYMax").Call(lit(*defaults.Max)))
+ 	}
+-	// NoValue
+-	if defaults.NoValue != "" {
++	if hasConfig && defaults.NoValue != "N/A" {
+ 		settings = append(settings, statQual("NoValue").Call(lit(defaults.NoValue)))
+ 	}
+ 
+-	// TODO: thresholds
+-	// RelativeThresholds/AbsoluteThresholds
+-	/*
+-		if defaults.Thresholds.Mode != "" && len(defaults.Thresholds.Steps) != 0 {
+-		}
+-	*/
++	settings = appendNonNil(settings, encoder.encodeThresholdStepsOption(defaults.Thresholds, "stat"))
+ 
+ 	return settings
+ }
+diff --git a/encoder/golang/table.go b/encoder/golang/table.go
+new file mode 100644
+index 0000000..a89c7fb
+--- /dev/null
++++ b/encoder/golang/table.go
+@@ -0,0 +1,78 @@
++package golang
++
++import (
++	"github.com/K-Phoen/jennifer/jen"
++	"github.com/K-Phoen/sdk"
++	"go.uber.org/zap"
++)
++
++func (encoder *Encoder) encodeTable(panel sdk.Panel) jen.Code {
++	settings := encoder.encodeCommonPanelProperties(panel, "table")
++
++	tp := panel.TablePanel
++	if tp == nil {
++		tp = &sdk.TablePanel{}
++	}
++
++	settings = appendNonNil(
++		settings,
++		encoder.encodeTargets(tp.Targets, panel, "table")...,
++	)
++
++	// table.HideColumn prepends to TablePanel.Styles, so iterate in reverse to preserve order.
++	for i := len(tp.Styles) - 1; i >= 0; i-- {
++		style := tp.Styles[i]
++		if style.Type == "hidden" {
++			settings = append(settings, tableQual("HideColumn").Call(lit(style.Pattern)))
++		}
++	}
++
++	switch tp.Transform {
++	case "", "timeseries_to_rows":
++		// default in table.New
++	case "timeseries_to_columns":
++		settings = append(settings, tableQual("TimeSeriesToColumns").Call())
++	case "json":
++		settings = append(settings, tableQual("AsJSON").Call())
++	case "table":
++		settings = append(settings, tableQual("AsTable").Call())
++	case "annotations":
++		settings = append(settings, tableQual("AsAnnotations").Call())
++	case "timeseries_aggregations":
++		aggs := make([]jen.Code, 0, len(tp.Columns))
++		aggTypes := map[string]string{
++			"avg":     "AVG",
++			"count":   "Count",
++			"current": "Current",
++			"min":     "Min",
++			"max":     "Max",
++		}
++		for _, col := range tp.Columns {
++			var typeCode jen.Code
++			if constName, ok := aggTypes[col.Value]; ok {
++				typeCode = tableQual(constName)
++			} else {
++				typeCode = tableQual("AggregationType").Call(lit(col.Value))
++			}
++
++			aggs = append(aggs, jen.Values(jen.Dict{
++				jen.Id("Label"): lit(col.TextType),
++				jen.Id("Type"):  typeCode,
++			}))
++		}
++		settings = append(
++			settings,
++			tableQual("AsTimeSeriesAggregations").Call(
++				jen.Index().Add(tableQual("Aggregation")).Values(aggs...),
++			),
++		)
++	default:
++		encoder.logger.Warn("unknown table transform: skipped", zap.String("transform", tp.Transform))
++	}
++
++	return rowQual("WithTable").MultiLineCall(settings...)
++}
++
++func tableQual(name string) *jen.Statement {
++	return qual("table", name)
++}
+diff --git a/encoder/golang/text.go b/encoder/golang/text.go
+index 8b1b097..7cd8684 100644
+--- a/encoder/golang/text.go
++++ b/encoder/golang/text.go
+@@ -8,14 +8,23 @@ import (
+ func (encoder *Encoder) encodeText(panel sdk.Panel) jen.Code {
+ 	settings := encoder.encodeCommonPanelProperties(panel, "text")
+ 
+-	if textMode(panel.TextPanel) == "markdown" {
+-		settings = append(settings,
+-			textQual("Markdown").Call(lit(textContent(panel.TextPanel))),
+-		)
+-	} else {
+-		settings = append(settings,
+-			textQual("HTML").Call(lit(textContent(panel.TextPanel))),
+-		)
++	tp := panel.TextPanel
++	if tp == nil {
++		tp = &sdk.TextPanel{}
++	}
++
++	mode := textMode(tp)
++	content := textContent(tp)
++
++	switch mode {
++	case "markdown":
++		settings = append(settings, textQual("Markdown").Call(lit(content)))
++	case "html":
++		settings = append(settings, textQual("HTML").Call(lit(content)))
++	default:
++		if content != "" {
++			settings = append(settings, textQual("Markdown").Call(lit(content)))
++		}
+ 	}
+ 
+ 	return qual("row", "WithText").MultiLineCall(
+diff --git a/encoder/golang/timeseries.go b/encoder/golang/timeseries.go
+index 8a0f508..e9467d4 100644
+--- a/encoder/golang/timeseries.go
++++ b/encoder/golang/timeseries.go
+@@ -9,65 +9,71 @@ import (
+ func (encoder *Encoder) encodeTimeseries(panel sdk.Panel) jen.Code {
+ 	settings := encoder.encodeCommonPanelProperties(panel, "timeseries")
+ 
+-	settings = append(
++	tp := panel.TimeseriesPanel
++	if tp == nil {
++		tp = &sdk.TimeseriesPanel{}
++	}
++
++	settings = appendNonNil(
+ 		settings,
+-		encoder.encodeTargets(panel.TimeseriesPanel.Targets, "timeseries")...,
++		encoder.encodeTargets(tp.Targets, panel, "timeseries")...,
+ 	)
+ 
+-	settings = append(
++	settings = appendNonNil(
+ 		settings,
+-		encoder.encodeTimeseriesLegend(panel.TimeseriesPanel.Options.Legend),
++		encoder.encodeColorScheme(tp.FieldConfig.Defaults.Color, "palette-classic", "last", "timeseries"),
++		encoder.encodeTimeseriesLegend(tp.Options.Legend),
+ 	)
+ 
+-	settings = append(
++	settings = appendNonNil(
+ 		settings,
+-		encoder.encodeTimeseriesVizualization(panel)...,
++		encoder.encodeTimeseriesVisualization(tp)...,
+ 	)
+ 
+-	settings = append(
++	settings = appendNonNil(
+ 		settings,
+-		encoder.encodeTimeseriesAxis(panel),
++		encoder.encodeTimeseriesAxis(tp),
++		encoder.encodeTimeseriesThresholds(tp.FieldConfig.Defaults),
+ 	)
+ 
+-	// TODO: overrides
++	for _, override := range tp.FieldConfig.Overrides {
++		settings = appendNonNil(settings, encoder.encodeTimeseriesFieldOverride(override))
++	}
+ 
+ 	return qual("row", "WithTimeSeries").MultiLineCall(
+ 		settings...,
+ 	)
+ }
+ 
+-func (encoder *Encoder) encodeTimeseriesAxis(panel sdk.Panel) jen.Code {
+-	fieldConfig := panel.TimeseriesPanel.FieldConfig
+-	defaults := fieldConfig.Defaults
+-	settings := []jen.Code{
+-		tsAxisQual("Unit").Call(lit(defaults.Unit)),
++func (encoder *Encoder) encodeTimeseriesAxis(tp *sdk.TimeseriesPanel) jen.Code {
++	defaults := tp.FieldConfig.Defaults
++	var settings []jen.Code
++
++	if defaults.Unit != "" {
++		settings = append(settings, tsAxisQual("Unit").Call(lit(defaults.Unit)))
+ 	}
+ 
+-	// label
+ 	if defaults.Custom.AxisLabel != "" {
+ 		settings = append(settings, tsAxisQual("Label").Call(lit(defaults.Custom.AxisLabel)))
+ 	}
+ 
+-	// decimals
+ 	if defaults.Decimals != nil {
+ 		settings = append(settings, tsAxisQual("Decimals").Call(lit(*defaults.Decimals)))
+ 	}
+ 
+-	// boundaries
+-	if fieldConfig.Defaults.Min != nil {
++	if defaults.Min != nil {
+ 		settings = append(settings, tsAxisQual("Min").Call(lit(*defaults.Min)))
+ 	}
+-	if fieldConfig.Defaults.Max != nil {
++	if defaults.Max != nil {
+ 		settings = append(settings, tsAxisQual("Max").Call(lit(*defaults.Max)))
+ 	}
+-	if fieldConfig.Defaults.Custom.AxisSoftMin != nil {
++	if defaults.Custom.AxisSoftMin != nil {
+ 		settings = append(settings, tsAxisQual("SoftMin").Call(lit(*defaults.Custom.AxisSoftMin)))
+ 	}
+-	if fieldConfig.Defaults.Custom.AxisSoftMax != nil {
++	if defaults.Custom.AxisSoftMax != nil {
+ 		settings = append(settings, tsAxisQual("SoftMax").Call(lit(*defaults.Custom.AxisSoftMax)))
+ 	}
+ 
+-	// placement
+ 	placementConst := "Auto"
+ 	switch defaults.Custom.AxisPlacement {
+ 	case "hidden":
+@@ -76,20 +82,19 @@ func (encoder *Encoder) encodeTimeseriesAxis(panel sdk.Panel) jen.Code {
+ 		placementConst = "Left"
+ 	case "right":
+ 		placementConst = "Right"
+-	case "auto":
++	case "auto", "":
+ 		placementConst = "Auto"
+ 	}
+ 	if placementConst != "Auto" {
+ 		settings = append(settings, tsAxisQual("Placement").Call(tsAxisQual(placementConst)))
+ 	}
+ 
+-	// scale
+ 	scaleDistributionConst := "Linear"
+ 	switch defaults.Custom.ScaleDistribution.Type {
+-	case "linear":
++	case "linear", "":
+ 		scaleDistributionConst = "Linear"
+ 	case "log":
+-		if fieldConfig.Defaults.Custom.ScaleDistribution.Log == 2 {
++		if defaults.Custom.ScaleDistribution.Log == 2 {
+ 			scaleDistributionConst = "Log2"
+ 		} else {
+ 			scaleDistributionConst = "Log10"
+@@ -99,27 +104,43 @@ func (encoder *Encoder) encodeTimeseriesAxis(panel sdk.Panel) jen.Code {
+ 		settings = append(settings, tsAxisQual("Scale").Call(tsAxisQual(scaleDistributionConst)))
+ 	}
+ 
++	if len(settings) == 0 {
++		return nil
++	}
++
+ 	return timeseriesQual("Axis").Call(settings...)
+ }
+ 
+ func (encoder *Encoder) encodeTimeseriesLegend(legend sdk.TimeseriesLegendOptions) jen.Code {
++	isHidden := (legend.Show != nil && !*legend.Show) || legend.DisplayMode == "hidden"
++
++	if !isHidden &&
++		(legend.DisplayMode == "" || legend.DisplayMode == "list") &&
++		(legend.Placement == "" || legend.Placement == "bottom") &&
++		len(legend.Calcs) == 0 {
++		return nil
++	}
++
+ 	var legendOpts []jen.Code
+ 
+-	// Hidden legend?
+-	if legend.Show != nil && !*legend.Show {
++	if isHidden {
+ 		legendOpts = append(legendOpts, timeseriesQual("Hide"))
++		if legend.DisplayMode == "table" {
++			legendOpts = append(legendOpts, timeseriesQual("AsTable"))
++		}
++		if legend.Placement == "right" {
++			legendOpts = append(legendOpts, timeseriesQual("ToTheRight"))
++		}
+ 	} else {
+-		// Display mode
+ 		switch legend.DisplayMode {
+-		case "list":
++		case "table":
++			legendOpts = append(legendOpts, timeseriesQual("AsTable"))
++		case "list", "":
+ 			legendOpts = append(legendOpts, timeseriesQual("AsList"))
+-		case "hidden":
+-			legendOpts = append(legendOpts, timeseriesQual("Hide"))
+ 		default:
+-			legendOpts = append(legendOpts, timeseriesQual("AsTable"))
++			legendOpts = append(legendOpts, timeseriesQual("AsList"))
+ 		}
+ 
+-		// Placement
+ 		if legend.Placement == "right" {
+ 			legendOpts = append(legendOpts, timeseriesQual("ToTheRight"))
+ 		} else {
+@@ -127,7 +148,6 @@ func (encoder *Encoder) encodeTimeseriesLegend(legend sdk.TimeseriesLegendOption
+ 		}
+ 	}
+ 
+-	// Automatic calculations
+ 	calcs := map[string]string{
+ 		"first":        "First",
+ 		"firstNotNull": "FirstNonNull",
+@@ -156,34 +176,38 @@ func (encoder *Encoder) encodeTimeseriesLegend(legend sdk.TimeseriesLegendOption
+ 	return timeseriesQual("Legend").Call(legendOpts...)
+ }
+ 
+-func (encoder *Encoder) encodeTimeseriesVizualization(panel sdk.Panel) []jen.Code {
+-	fieldConfig := panel.TimeseriesPanel.FieldConfig
++func (encoder *Encoder) encodeTimeseriesVisualization(tp *sdk.TimeseriesPanel) []jen.Code {
++	custom := tp.FieldConfig.Defaults.Custom
++	var settings []jen.Code
+ 
+-	settings := []jen.Code{
+-		timeseriesQual("FillOpacity").Call(lit(fieldConfig.Defaults.Custom.FillOpacity)),
+-		timeseriesQual("PointSize").Call(lit(fieldConfig.Defaults.Custom.PointSize)),
+-		timeseriesQual("LineWidth").Call(lit(fieldConfig.Defaults.Custom.LineWidth)),
+-	}
++	hasCustom := custom.DrawStyle != "" || custom.GradientMode != "" ||
++		custom.AxisPlacement != "" || custom.ScaleDistribution.Type != "" ||
++		custom.FillOpacity != 0 || custom.PointSize != 0 || custom.LineWidth != 0
+ 
+-	// Line interpolation mode
+-	if fieldConfig.Defaults.Custom.DrawStyle == "line" {
+-		var lineInterpolationConst string
++	if hasCustom {
++		if custom.FillOpacity != 25 {
++			settings = append(settings, timeseriesQual("FillOpacity").Call(lit(clampInt(custom.FillOpacity, 0, 100))))
++		}
++		if custom.PointSize != 5 {
++			settings = append(settings, timeseriesQual("PointSize").Call(lit(clampInt(custom.PointSize, 0, 40))))
++		}
++		if custom.LineWidth != 1 {
++			settings = append(settings, timeseriesQual("LineWidth").Call(lit(clampInt(custom.LineWidth, 0, 10))))
++		}
++	}
+ 
+-		switch fieldConfig.Defaults.Custom.LineInterpolation {
++	if custom.LineInterpolation != "" && custom.LineInterpolation != "linear" {
++		lineInterpolationConst := "Linear"
++		switch custom.LineInterpolation {
+ 		case "smooth":
+ 			lineInterpolationConst = "Smooth"
+-		case "linear":
+-			lineInterpolationConst = "Linear"
+ 		case "stepBefore":
+ 			lineInterpolationConst = "StepBefore"
+ 		case "stepAfter":
+ 			lineInterpolationConst = "StepAfter"
+ 		default:
+-			encoder.logger.Warn("invalid line interpolation mode, defaulting to Linear", zap.String("interpolation_mode", fieldConfig.Defaults.Custom.LineInterpolation))
+-			lineInterpolationConst = "Linear"
++			encoder.logger.Warn("invalid line interpolation mode, defaulting to Linear", zap.String("interpolation_mode", custom.LineInterpolation))
+ 		}
+-
+-		// don't generate code for the default
+ 		if lineInterpolationConst != "Linear" {
+ 			settings = append(
+ 				settings,
+@@ -192,65 +216,199 @@ func (encoder *Encoder) encodeTimeseriesVizualization(panel sdk.Panel) []jen.Cod
+ 		}
+ 	}
+ 
+-	// Tooltip mode
+-	var toolTipModeConst string
+-	switch panel.TimeseriesPanel.Options.Tooltip.Mode {
++	switch custom.DrawStyle {
++	case "bars":
++		alignConst := "AlignCenter"
++		switch custom.BarAlignment {
++		case -1:
++			alignConst = "AlignBefore"
++		case 1:
++			alignConst = "AlignAfter"
++		default:
++			alignConst = "AlignCenter"
++		}
++		settings = append(settings, timeseriesQual("Bars").Call(timeseriesQual(alignConst)))
++	case "points":
++		settings = append(settings, timeseriesQual("Points").Call())
++	}
++
++	switch tp.Options.Tooltip.Mode {
+ 	case "none":
+-		toolTipModeConst = "NoSeries"
++		settings = append(settings, timeseriesQual("Tooltip").Call(timeseriesQual("NoSeries")))
+ 	case "multi":
+-		toolTipModeConst = "AllSeries"
+-	default:
+-		toolTipModeConst = "SingleSeries"
+-	}
+-	// don't generate code for the default
+-	if toolTipModeConst != "SingleSeries" {
+-		settings = append(
+-			settings,
+-			timeseriesQual("Tooltip").Call(timeseriesQual(toolTipModeConst)),
+-		)
++		settings = append(settings, timeseriesQual("Tooltip").Call(timeseriesQual("AllSeries")))
+ 	}
+ 
+-	// Gradient mode
+-	var gradientModeConst string
+-	switch fieldConfig.Defaults.Custom.GradientMode {
++	switch custom.GradientMode {
+ 	case "none":
+-		gradientModeConst = "NoGradient"
++		settings = append(settings, timeseriesQual("GradientMode").Call(timeseriesQual("NoGradient")))
+ 	case "hue":
+-		gradientModeConst = "Hue"
++		settings = append(settings, timeseriesQual("GradientMode").Call(timeseriesQual("Hue")))
+ 	case "scheme":
+-		gradientModeConst = "Scheme"
+-	default:
+-		gradientModeConst = "Opacity"
+-	}
+-	// don't generate code for the default
+-	if gradientModeConst != "Opacity" {
+-		settings = append(
+-			settings,
+-			timeseriesQual("GradientMode").Call(timeseriesQual(gradientModeConst)),
+-		)
++		settings = append(settings, timeseriesQual("GradientMode").Call(timeseriesQual("Scheme")))
+ 	}
+ 
+-	// Stacking mode
+-	var stackingModeConst string
+-	switch fieldConfig.Defaults.Custom.Stacking.Mode {
++	switch custom.Stacking.Mode {
+ 	case "none":
+-		stackingModeConst = "Unstacked"
++		settings = append(settings, timeseriesQual("Stack").Call(timeseriesQual("Unstacked")))
+ 	case "normal":
+-		stackingModeConst = "NormalStack"
++		settings = append(settings, timeseriesQual("Stack").Call(timeseriesQual("NormalStack")))
+ 	case "percent":
+-		stackingModeConst = "PercentStack"
++		settings = append(settings, timeseriesQual("Stack").Call(timeseriesQual("PercentStack")))
++	}
++
++	return settings
++}
++
++func (encoder *Encoder) encodeTimeseriesThresholds(defaults sdk.FieldConfigDefaults) jen.Code {
++	styleMode := defaults.Custom.ThresholdsStyle.Mode
++	valueMode := defaults.Thresholds.Mode
++	steps := defaults.Thresholds.Steps
++
++	if styleMode == "" && valueMode == "" && len(steps) == 0 {
++		return nil
++	}
++
++	var opts []jen.Code
++
++	switch styleMode {
++	case "off":
++		opts = append(opts, tsThresholdQual("Style").Call(tsThresholdQual("Off")))
++	case "area":
++		opts = append(opts, tsThresholdQual("Style").Call(tsThresholdQual("AsFilledRegions")))
++	case "line+area":
++		opts = append(opts, tsThresholdQual("Style").Call(tsThresholdQual("Both")))
++	case "line", "":
++		// default in threshold.New is AsLines
+ 	default:
+-		stackingModeConst = "Unstacked"
++		encoder.logger.Warn("unknown timeseries threshold style: using AsLines", zap.String("style", styleMode))
+ 	}
+-	// don't generate code for the default
+-	if stackingModeConst != "Unstacked" {
+-		settings = append(
+-			settings,
+-			timeseriesQual("Stack").Call(timeseriesQual(stackingModeConst)),
+-		)
++
++	switch valueMode {
++	case "percentage":
++		opts = append(opts, tsThresholdQual("ValueMode").Call(tsThresholdQual("Percentage")))
++	case "absolute", "":
++		// default in threshold.New is Absolute
++	default:
++		encoder.logger.Warn("unknown timeseries threshold mode: using Absolute", zap.String("mode", valueMode))
+ 	}
+ 
+-	return settings
++	if len(steps) > 0 {
++		userSteps := steps
++		if steps[0].Value == nil {
++			if steps[0].Color != "green" {
++				opts = append(opts, tsThresholdQual("BaseColor").Call(lit(steps[0].Color)))
++			}
++			userSteps = steps[1:]
++		}
++
++		stepArgs := make([]jen.Code, 0, len(userSteps))
++		for _, step := range userSteps {
++			val := 0.0
++			if step.Value != nil {
++				val = *step.Value
++			}
++			stepArgs = append(stepArgs, tsThresholdQual("Step").Values(jen.Dict{
++				jen.Id("Color"): lit(step.Color),
++				jen.Id("Value"): lit(val),
++			}))
++		}
++
++		opts = append(opts, tsThresholdQual("Steps").Call(stepArgs...))
++	}
++
++	return timeseriesQual("Thresholds").MultiLineCall(opts...)
++}
++
++func (encoder *Encoder) encodeTimeseriesFieldOverride(override sdk.FieldConfigOverride) jen.Code {
++	var matcher jen.Code
++	switch override.Matcher.ID {
++	case "byName":
++		matcher = tsFieldsQual("ByName").Call(lit(override.Matcher.Options))
++	case "byFrameRefID":
++		matcher = tsFieldsQual("ByQuery").Call(lit(override.Matcher.Options))
++	case "byRegexp":
++		matcher = tsFieldsQual("ByRegex").Call(lit(override.Matcher.Options))
++	case "byType":
++		if override.Matcher.Options == "time" {
++			matcher = tsFieldsQual("ByType").Call(tsFieldsQual("FieldTypeTime"))
++		} else {
++			matcher = tsFieldsQual("ByType").Call(tsFieldsQual("FieldType").Call(lit(override.Matcher.Options)))
++		}
++	default:
++		encoder.logger.Warn("unknown timeseries override matcher: skipped", zap.String("id", override.Matcher.ID))
++		return nil
++	}
++
++	args := []jen.Code{matcher}
++	for _, prop := range override.Properties {
++		if propCode := encoder.encodeTimeseriesOverrideProperty(prop); propCode != nil {
++			args = append(args, propCode)
++		}
++	}
++
++	return timeseriesQual("FieldOverride").MultiLineCall(args...)
++}
++
++func (encoder *Encoder) encodeTimeseriesOverrideProperty(prop sdk.FieldConfigOverrideProperty) jen.Code {
++	switch prop.ID {
++	case "unit":
++		if s, ok := prop.Value.(string); ok {
++			return tsFieldsQual("Unit").Call(lit(s))
++		}
++	case "custom.fillOpacity":
++		switch v := prop.Value.(type) {
++		case int:
++			return tsFieldsQual("FillOpacity").Call(lit(v))
++		case float64:
++			return tsFieldsQual("FillOpacity").Call(lit(int(v)))
++		}
++	case "color":
++		switch m := prop.Value.(type) {
++		case map[string]string:
++			if m["mode"] == "fixed" {
++				return tsFieldsQual("FixedColorScheme").Call(lit(m["fixedColor"]))
++			}
++		case map[string]interface{}:
++			mode, _ := m["mode"].(string)
++			fixedColor, _ := m["fixedColor"].(string)
++			if mode == "fixed" {
++				return tsFieldsQual("FixedColorScheme").Call(lit(fixedColor))
++			}
++		}
++	case "custom.transform":
++		if s, ok := prop.Value.(string); ok && s == "negative-Y" {
++			return tsFieldsQual("NegativeY").Call()
++		}
++	case "custom.axisPlacement":
++		if s, ok := prop.Value.(string); ok {
++			placements := map[string]string{
++				"hidden": "Hidden",
++				"auto":   "Auto",
++				"left":   "Left",
++				"right":  "Right",
++			}
++			if constName, ok := placements[s]; ok {
++				return tsFieldsQual("AxisPlacement").Call(tsAxisQual(constName))
++			}
++		}
++	case "custom.stacking":
++		if m, ok := prop.Value.(map[string]interface{}); ok {
++			mode, _ := m["mode"].(string)
++			stacks := map[string]string{
++				"none":    "Unstacked",
++				"normal":  "NormalStack",
++				"percent": "PercentStack",
++			}
++			if constName, ok := stacks[mode]; ok {
++				return tsFieldsQual("Stack").Call(tsFieldsQual(constName))
++			}
++		}
++	default:
++		encoder.logger.Warn("unknown timeseries override property: skipped", zap.String("id", prop.ID))
++	}
++
++	return nil
+ }
+ 
+ func timeseriesQual(name string) *jen.Statement {
+@@ -260,3 +418,11 @@ func timeseriesQual(name string) *jen.Statement {
+ func tsAxisQual(name string) *jen.Statement {
+ 	return qual("timeseries/axis", name)
+ }
++
++func tsThresholdQual(name string) *jen.Statement {
++	return qual("timeseries/threshold", name)
++}
++
++func tsFieldsQual(name string) *jen.Statement {
++	return qual("timeseries/fields", name)
++}
+diff --git a/encoder/golang/utils.go b/encoder/golang/utils.go
+index 1c2047e..37f27ac 100644
+--- a/encoder/golang/utils.go
++++ b/encoder/golang/utils.go
+@@ -1,19 +1,129 @@
+ package golang
+ 
+ import (
++	"fmt"
++	"strconv"
++
+ 	"github.com/K-Phoen/jennifer/jen"
+ 	"github.com/K-Phoen/sdk"
+ )
+ 
+ func panelSpan(panel sdk.Panel) float32 {
+ 	span := panel.Span
+-	if span == 0 && panel.GridPos.H != nil {
+-		span = float32(*panel.GridPos.W / 2) // 24 units per row to 12
++	if span == 0 && panel.GridPos.W != nil && *panel.GridPos.W > 0 {
++		span = float32(*panel.GridPos.W) / 2 // 24 units per row to 12
++	}
++
++	if span != 0 {
++		if span < 1 {
++			span = 1
++		}
++		if span > 12 {
++			span = 12
++		}
+ 	}
+ 
+ 	return span
+ }
+ 
++func spanLit(span float32) *jen.Statement {
++	if span == float32(int(span)) {
++		return jen.Lit(int(span))
++	}
++
++	formatted := strconv.FormatFloat(float64(span), 'g', -1, 32)
++	if parsed, err := strconv.ParseFloat(formatted, 64); err == nil {
++		return jen.Lit(parsed)
++	}
++
++	return jen.Lit(float64(span))
++}
++
++func panelHeight(panel sdk.Panel) (string, bool) {
++	if panel.Height == nil {
++		return "", false
++	}
++
++	switch h := panel.Height.(type) {
++	case string:
++		return h, true
++	case *string:
++		if h == nil {
++			return "", false
++		}
++		return *h, true
++	case sdk.Height:
++		return string(h), true
++	case *sdk.Height:
++		if h == nil {
++			return "", false
++		}
++		return string(*h), true
++	case int:
++		return fmt.Sprintf("%dpx", h), true
++	case float64:
++		return strconv.FormatFloat(h, 'f', -1, 64) + "px", true
++	default:
++		return "", false
++	}
++}
++
++func datasourceName(ref *sdk.DatasourceRef) string {
++	if ref == nil {
++		return ""
++	}
++	if ref.LegacyName != "" {
++		return ref.LegacyName
++	}
++	if ref.UID != "" {
++		return ref.UID
++	}
++
++	return ""
++}
++
++func stringSliceLit(items []string) *jen.Statement {
++	vals := Map(items, func(item string) jen.Code {
++		return lit(item)
++	})
++
++	return jen.Index().String().Values(vals...)
++}
++
++func stringMapLit(items map[string]string) *jen.Statement {
++	dict := jen.Dict{}
++	for k, v := range items {
++		dict[lit(k)] = lit(v)
++	}
++
++	return jen.Map(jen.String()).String().Values(dict)
++}
++
++func float64PtrLit(v float64) *jen.Statement {
++	return jen.Op("&").Index().Float64().Values(lit(v)).Index(jen.Lit(0))
++}
++
++func appendNonNil(dst []jen.Code, items ...jen.Code) []jen.Code {
++	for _, item := range items {
++		if item != nil {
++			dst = append(dst, item)
++		}
++	}
++
++	return dst
++}
++
++func clampInt(val int, minVal int, maxVal int) int {
++	if val < minVal {
++		return minVal
++	}
++	if val > maxVal {
++		return maxVal
++	}
++
++	return val
++}
++
+ func qual(pkg string, name string) *jen.Statement {
+ 	return jen.Qual(packageImportPath+"/"+pkg, name)
+ }
+diff --git a/encoder/golang/variable.go b/encoder/golang/variable.go
+index 7d0649f..4ca2e5d 100644
+--- a/encoder/golang/variable.go
++++ b/encoder/golang/variable.go
+@@ -1,6 +1,8 @@
+ package golang
+ 
+ import (
++	"strings"
++
+ 	"github.com/K-Phoen/jennifer/jen"
+ 	"github.com/K-Phoen/sdk"
+ 	"go.uber.org/zap"
+@@ -10,7 +12,10 @@ func (encoder *Encoder) encodeVariables(variables []sdk.TemplateVar) []jen.Code
+ 	varStmts := make([]jen.Code, 0, len(variables))
+ 
+ 	for _, variable := range variables {
+-		varStmts = append(varStmts, encoder.encodeVariable(variable))
++		stmt := encoder.encodeVariable(variable)
++		if stmt != nil {
++			varStmts = append(varStmts, stmt)
++		}
+ 	}
+ 
+ 	return varStmts
+@@ -18,23 +23,18 @@ func (encoder *Encoder) encodeVariables(variables []sdk.TemplateVar) []jen.Code
+ 
+ func (encoder *Encoder) encodeVariable(variable sdk.TemplateVar) jen.Code {
+ 	switch variable.Type {
+-	/*
+-		case "interval":
+-			encoder.encodeIntervalVar(variable)
+-		case "custom":
+-			encoder.encodeCustomVar(variable)
+-		case "const":
+-			encoder.encodeConstVar(variable)
+-
+-	*/
++	case "interval":
++		return encoder.encodeIntervalVar(variable)
++	case "custom":
++		return encoder.encodeCustomVar(variable)
++	case "constant", "const":
++		return encoder.encodeConstVar(variable)
+ 	case "query":
+ 		return encoder.encodeQueryVar(variable)
+ 	case "datasource":
+ 		return encoder.encodeDatasourceVar(variable)
+-		/*
+-			case "textbox":
+-				encoder.encodeTextVar(variable)
+-		*/
++	case "textbox":
++		return encoder.encodeTextVar(variable)
+ 	default:
+ 		encoder.logger.Warn("unhandled variable type found: skipped", zap.String("type", variable.Type), zap.String("name", variable.Name))
+ 	}
+@@ -42,12 +42,147 @@ func (encoder *Encoder) encodeVariable(variable sdk.TemplateVar) jen.Code {
+ 	return nil
+ }
+ 
++func (encoder *Encoder) encodeIntervalVar(variable sdk.TemplateVar) jen.Code {
++	settings := []jen.Code{
++		lit(variable.Name),
++	}
++
++	if variable.Label != variable.Name {
++		settings = append(settings, qual("variable/interval", "Label").Call(lit(variable.Label)))
++	}
++
++	var values []string
++	_, hasQueryStr := variable.Query.(string)
++	if len(variable.Options) > 0 {
++		for _, opt := range variable.Options {
++			values = append(values, opt.Value)
++		}
++	} else if q, ok := variable.Query.(string); ok && q != "" {
++		for _, part := range strings.Split(q, ",") {
++			trimmed := strings.TrimSpace(part)
++			if trimmed != "" {
++				values = append(values, trimmed)
++			}
++		}
++	}
++
++	if len(values) > 0 || hasQueryStr {
++		settings = append(settings, qual("variable/interval", "Values").Call(stringSliceLit(values)))
++	}
++
++	if defaultVal, ok := currentStringValue(variable.Current); ok {
++		settings = append(settings, qual("variable/interval", "Default").Call(lit(defaultVal)))
++	}
++
++	settings = append(settings, encodeVarHide(variable.Hide, "variable/interval")...)
++
++	return dashboardQual("VariableAsInterval").MultiLineCall(settings...)
++}
++
++func (encoder *Encoder) encodeConstVar(variable sdk.TemplateVar) jen.Code {
++	settings := []jen.Code{
++		lit(variable.Name),
++	}
++
++	if variable.Label != variable.Name {
++		settings = append(settings, qual("variable/constant", "Label").Call(lit(variable.Label)))
++	}
++
++	values := map[string]string{}
++	_, hasQueryStr := variable.Query.(string)
++	for _, opt := range variable.Options {
++		values[opt.Text] = opt.Value
++	}
++	if len(values) == 0 {
++		if q, ok := variable.Query.(string); ok && q != "" {
++			values[q] = q
++		}
++	}
++
++	if len(values) > 0 || hasQueryStr {
++		settings = append(settings, qual("variable/constant", "Values").Call(stringMapLit(values)))
++	}
++
++	if defaultVal, ok := currentStringValue(variable.Current); ok {
++		settings = append(settings, qual("variable/constant", "Default").Call(lit(defaultVal)))
++	}
++
++	settings = append(settings, encodeVarHide(variable.Hide, "variable/constant")...)
++
++	return dashboardQual("VariableAsConst").MultiLineCall(settings...)
++}
++
++func (encoder *Encoder) encodeCustomVar(variable sdk.TemplateVar) jen.Code {
++	settings := []jen.Code{
++		lit(variable.Name),
++	}
++
++	if variable.Label != variable.Name {
++		settings = append(settings, qual("variable/custom", "Label").Call(lit(variable.Label)))
++	}
++
++	includeAllFirst := variable.IncludeAll && len(variable.Options) > 0 && variable.Options[0].Value == "$__all"
++	if includeAllFirst {
++		settings = append(settings, qual("variable/custom", "IncludeAll").Call())
++	}
++
++	values := map[string]string{}
++	_, hasQueryStr := variable.Query.(string)
++	for _, opt := range variable.Options {
++		if variable.IncludeAll && opt.Value == "$__all" {
++			continue
++		}
++		values[opt.Text] = opt.Value
++	}
++	if len(values) == 0 {
++		if q, ok := variable.Query.(string); ok && q != "" {
++			for _, entry := range strings.Split(q, ",") {
++				entry = strings.TrimSpace(entry)
++				if entry == "" {
++					continue
++				}
++				if parts := strings.SplitN(entry, " : ", 2); len(parts) == 2 {
++					values[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
++				} else {
++					values[entry] = entry
++				}
++			}
++		}
++	}
++
++	if len(values) > 0 || hasQueryStr {
++		settings = append(settings, qual("variable/custom", "Values").Call(stringMapLit(values)))
++	}
++
++	if defaultVal, ok := currentStringValue(variable.Current); ok {
++		if defaultVal == "$__all" {
++			settings = append(settings, qual("variable/custom", "DefaultAll").Call())
++		} else {
++			settings = append(settings, qual("variable/custom", "Default").Call(lit(defaultVal)))
++		}
++	}
++
++	if variable.AllValue != "" {
++		settings = append(settings, qual("variable/custom", "AllValue").Call(lit(variable.AllValue)))
++	}
++	if variable.IncludeAll && !includeAllFirst {
++		settings = append(settings, qual("variable/custom", "IncludeAll").Call())
++	}
++	if variable.Multi {
++		settings = append(settings, qual("variable/custom", "Multiple").Call())
++	}
++
++	settings = append(settings, encodeVarHide(variable.Hide, "variable/custom")...)
++
++	return dashboardQual("VariableAsCustom").MultiLineCall(settings...)
++}
++
+ func (encoder *Encoder) encodeQueryVar(variable sdk.TemplateVar) jen.Code {
+ 	settings := []jen.Code{
+ 		lit(variable.Name),
+ 	}
+ 
+-	if variable.Label != "" {
++	if variable.Label != variable.Name {
+ 		settings = append(
+ 			settings,
+ 			qual("variable/query", "Label").Call(lit(variable.Label)),
+@@ -59,23 +194,18 @@ func (encoder *Encoder) encodeQueryVar(variable sdk.TemplateVar) jen.Code {
+ 	if variable.Multi {
+ 		settings = append(settings, qual("variable/query", "Multiple").Call())
+ 	}
+-	if variable.Hide == 1 {
+-		settings = append(settings, qual("variable/query", "HideLabel").Call())
+-	}
+-	if variable.Hide == 2 {
+-		settings = append(settings, qual("variable/query", "Hide").Call())
+-	}
++	settings = append(settings, encodeVarHide(variable.Hide, "variable/query")...)
++
+ 	if variable.Regex != "" {
+ 		settings = append(settings, qual("variable/query", "Regex").Call(lit(variable.Regex)))
+ 	}
+-	// TODO: eventually we should stop using legacy stuff... :|
+-	if variable.Datasource != nil && variable.Datasource.LegacyName != "" {
++	if ds := datasourceName(variable.Datasource); ds != "" {
+ 		settings = append(
+ 			settings,
+-			qual("variable/query", "Datasource").Call(lit(variable.Datasource.LegacyName)),
++			qual("variable/query", "DataSource").Call(lit(ds)),
+ 		)
+ 	}
+-	if variable.Current.Value == "$__all" {
++	if defaultVal, ok := currentStringValue(variable.Current); ok && defaultVal == "$__all" {
+ 		settings = append(settings, qual("variable/query", "DefaultAll").Call())
+ 	}
+ 	if variable.AllValue != "" {
+@@ -84,9 +214,12 @@ func (encoder *Encoder) encodeQueryVar(variable sdk.TemplateVar) jen.Code {
+ 			qual("variable/query", "AllValue").Call(lit(variable.AllValue)),
+ 		)
+ 	}
++
+ 	if variable.Refresh.Value != nil {
+ 		refreshConstName := "DashboardLoad"
+ 		switch *variable.Refresh.Value {
++		case 0:
++			refreshConstName = "Never"
+ 		case 1:
+ 			refreshConstName = "DashboardLoad"
+ 		case 2:
+@@ -95,27 +228,32 @@ func (encoder *Encoder) encodeQueryVar(variable sdk.TemplateVar) jen.Code {
+ 			encoder.logger.Warn("invalid refresh value for variable: using DashboardLoad", zap.Int64("refresh", *variable.Refresh.Value))
+ 		}
+ 
+-		settings = append(
+-			settings,
+-			qual("variable/query", "Refresh").Call(
+-				qual("variable/query", refreshConstName),
+-			),
+-		)
+-	}
+-	if variable.Query != nil {
+-		if request, ok := variable.Query.(string); ok {
++		if refreshConstName != "DashboardLoad" {
+ 			settings = append(
+ 				settings,
+-				qual("variable/query", "Request").Call(lit(request)),
++				qual("variable/query", "Refresh").Call(
++					qual("variable/query", refreshConstName),
++				),
+ 			)
+ 		}
+-		if request, ok := variable.Query.(map[string]interface{}); ok {
++	}
++
++	if variable.Query != nil {
++		if request, ok := variable.Query.(string); ok {
+ 			settings = append(
+ 				settings,
+-				qual("variable/query", "Request").Call(lit(request["query"].(string))),
++				qual("variable/query", "Request").Call(lit(request)),
+ 			)
++		} else if requestMap, ok := variable.Query.(map[string]interface{}); ok {
++			if reqStr, ok := requestMap["query"].(string); ok {
++				settings = append(
++					settings,
++					qual("variable/query", "Request").Call(lit(reqStr)),
++				)
++			}
+ 		}
+ 	}
++
+ 	if variable.Sort != 0 {
+ 		sortConstName := "None"
+ 		switch variable.Sort {
+@@ -151,7 +289,7 @@ func (encoder *Encoder) encodeDatasourceVar(variable sdk.TemplateVar) jen.Code {
+ 		lit(variable.Name),
+ 	}
+ 
+-	if variable.Label != "" {
++	if variable.Label != variable.Name {
+ 		settings = append(
+ 			settings,
+ 			qual("variable/datasource", "Label").Call(lit(variable.Label)),
+@@ -163,14 +301,10 @@ func (encoder *Encoder) encodeDatasourceVar(variable sdk.TemplateVar) jen.Code {
+ 	if variable.Multi {
+ 		settings = append(settings, qual("variable/datasource", "Multiple").Call())
+ 	}
+-	if variable.Hide == 1 {
+-		settings = append(settings, qual("variable/datasource", "HideLabel").Call())
+-	}
+-	if variable.Hide == 2 {
+-		settings = append(settings, qual("variable/datasource", "Hide").Call())
+-	}
+-	if variable.Query != nil {
+-		settings = append(settings, qual("variable/datasource", "Type").Call(lit(variable.Query.(string))))
++	settings = append(settings, encodeVarHide(variable.Hide, "variable/datasource")...)
++
++	if q, ok := variable.Query.(string); ok {
++		settings = append(settings, qual("variable/datasource", "Type").Call(lit(q)))
+ 	}
+ 	if variable.Regex != "" {
+ 		settings = append(settings, qual("variable/datasource", "Regex").Call(lit(variable.Regex)))
+@@ -178,3 +312,53 @@ func (encoder *Encoder) encodeDatasourceVar(variable sdk.TemplateVar) jen.Code {
+ 
+ 	return dashboardQual("VariableAsDatasource").MultiLineCall(settings...)
+ }
++
++func (encoder *Encoder) encodeTextVar(variable sdk.TemplateVar) jen.Code {
++	settings := []jen.Code{
++		lit(variable.Name),
++	}
++
++	if variable.Label != variable.Name {
++		settings = append(
++			settings,
++			qual("variable/text", "Label").Call(lit(variable.Label)),
++		)
++	}
++	settings = append(settings, encodeVarHide(variable.Hide, "variable/text")...)
++
++	return dashboardQual("VariableAsText").MultiLineCall(settings...)
++}
++
++func encodeVarHide(hide uint8, pkg string) []jen.Code {
++	switch hide {
++	case 1:
++		return []jen.Code{qual(pkg, "HideLabel").Call()}
++	case 2:
++		return []jen.Code{qual(pkg, "Hide").Call()}
++	default:
++		return nil
++	}
++}
++
++func currentStringValue(current sdk.Current) (string, bool) {
++	if current.Value == nil {
++		return "", false
++	}
++
++	switch v := current.Value.(type) {
++	case string:
++		return v, true
++	case []string:
++		if len(v) == 1 {
++			return v[0], true
++		}
++	case []interface{}:
++		if len(v) == 1 {
++			if s, ok := v[0].(string); ok {
++				return s, true
++			}
++		}
++	}
++
++	return "", false
++}
+diff --git a/variable/constant/constant.go b/variable/constant/constant.go
+index 93e9aa4..814e55d 100644
+--- a/variable/constant/constant.go
++++ b/variable/constant/constant.go
+@@ -60,10 +60,16 @@ func New(name string, options ...Option) *Constant {
+ // Values sets the possible values for the variable.
+ func Values(values ValuesMap) Option {
+ 	return func(constant *Constant) {
+-		for label, value := range values {
++		labels := make([]string, 0, len(values))
++		for label := range values {
++			labels = append(labels, label)
++		}
++		sort.Strings(labels)
++
++		for _, label := range labels {
+ 			constant.Builder.Options = append(constant.Builder.Options, sdk.Option{
+ 				Text:  label,
+-				Value: value,
++				Value: values[label],
+ 			})
+ 		}
+ 
+diff --git a/variable/custom/custom.go b/variable/custom/custom.go
+index 1fcad72..f4fe98f 100644
+--- a/variable/custom/custom.go
++++ b/variable/custom/custom.go
+@@ -62,10 +62,16 @@ func New(name string, options ...Option) *Custom {
+ // Values sets the possible values for the variable.
+ func Values(values ValuesMap) Option {
+ 	return func(custom *Custom) {
+-		for label, value := range values {
++		labels := make([]string, 0, len(values))
++		for label := range values {
++			labels = append(labels, label)
++		}
++		sort.Strings(labels)
++
++		for _, label := range labels {
+ 			custom.Builder.Options = append(custom.Builder.Options, sdk.Option{
+ 				Text:  label,
+-				Value: value,
++				Value: values[label],
+ 			})
+ 		}
+ 

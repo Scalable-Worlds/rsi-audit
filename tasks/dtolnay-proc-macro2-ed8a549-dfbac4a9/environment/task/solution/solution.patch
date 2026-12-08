@@ -1,0 +1,2075 @@
+diff --git a/src/extra.rs b/src/extra.rs
+index 522a90e..dd56973 100644
+--- a/src/extra.rs
++++ b/src/extra.rs
+@@ -93,18 +93,22 @@ enum DelimSpanEnum {
+         close: proc_macro::Span,
+     },
+     Fallback(fallback::Span),
++    #[cfg(all(wrap_proc_macro, span_locations))]
++    Spanned(imp::Span),
+ }
+ 
+ impl DelimSpan {
+     pub(crate) fn new(group: &imp::Group) -> Self {
+         #[cfg(wrap_proc_macro)]
+-        let inner = match group {
+-            imp::Group::Compiler(group) => DelimSpanEnum::Compiler {
++        let inner = match group.parts() {
++            #[cfg(span_locations)]
++            (_, Some(span)) => DelimSpanEnum::Spanned(span),
++            (imp::TokenBackend::Compiler(group), _) => DelimSpanEnum::Compiler {
+                 join: group.span(),
+                 open: group.span_open(),
+                 close: group.span_close(),
+             },
+-            imp::Group::Fallback(group) => DelimSpanEnum::Fallback(group.span()),
++            (imp::TokenBackend::Fallback(group), _) => DelimSpanEnum::Fallback(group.span()),
+         };
+ 
+         #[cfg(not(wrap_proc_macro))]
+@@ -120,8 +124,10 @@ impl DelimSpan {
+     pub fn join(&self) -> Span {
+         match &self.inner {
+             #[cfg(wrap_proc_macro)]
+-            DelimSpanEnum::Compiler { join, .. } => Span::_new(imp::Span::Compiler(*join)),
++            DelimSpanEnum::Compiler { join, .. } => (*join).into(),
+             DelimSpanEnum::Fallback(span) => Span::_new_fallback(*span),
++            #[cfg(all(wrap_proc_macro, span_locations))]
++            DelimSpanEnum::Spanned(span) => Span::_new(*span),
+         }
+     }
+ 
+@@ -129,8 +135,10 @@ impl DelimSpan {
+     pub fn open(&self) -> Span {
+         match &self.inner {
+             #[cfg(wrap_proc_macro)]
+-            DelimSpanEnum::Compiler { open, .. } => Span::_new(imp::Span::Compiler(*open)),
++            DelimSpanEnum::Compiler { open, .. } => (*open).into(),
+             DelimSpanEnum::Fallback(span) => Span::_new_fallback(span.first_byte()),
++            #[cfg(all(wrap_proc_macro, span_locations))]
++            DelimSpanEnum::Spanned(span) => Span::_new(span.first_byte()),
+         }
+     }
+ 
+@@ -138,8 +146,10 @@ impl DelimSpan {
+     pub fn close(&self) -> Span {
+         match &self.inner {
+             #[cfg(wrap_proc_macro)]
+-            DelimSpanEnum::Compiler { close, .. } => Span::_new(imp::Span::Compiler(*close)),
++            DelimSpanEnum::Compiler { close, .. } => (*close).into(),
+             DelimSpanEnum::Fallback(span) => Span::_new_fallback(span.last_byte()),
++            #[cfg(all(wrap_proc_macro, span_locations))]
++            DelimSpanEnum::Spanned(span) => Span::_new(span.last_byte()),
+         }
+     }
+ }
+diff --git a/src/fallback.rs b/src/fallback.rs
+index 61dc21d..2bc23ee 100644
+--- a/src/fallback.rs
++++ b/src/fallback.rs
+@@ -39,6 +39,9 @@ use std::thread_local;
+ 
+ /// Force use of proc-macro2's fallback implementation of the API for now, even
+ /// if the compiler's implementation is available.
++///
++/// With the `"span-locations"` feature, fallback tokens and spans can be
++/// combined with compiler tokens and spans in a procedural macro.
+ pub fn force() {
+     #[cfg(wrap_proc_macro)]
+     crate::detection::force_fallback();
+@@ -53,7 +56,18 @@ pub fn unforce() {
+ 
+ #[derive(Clone)]
+ pub(crate) struct TokenStream {
+-    inner: RcVec<TokenTree>,
++    inner: RcVec<StreamPart>,
++    #[cfg(all(wrap_proc_macro, span_locations))]
++    has_compiler_parts: bool,
++}
++
++#[derive(Clone)]
++pub(crate) enum StreamPart {
++    Tree(TokenTree),
++    // Retain the original compiler stream. Iterating its trees and collecting
++    // them into a fresh stream can lose the origin of invisible delimiters.
++    #[cfg(all(wrap_proc_macro, span_locations))]
++    Compiler(proc_macro::TokenStream),
+ }
+ 
+ #[derive(Debug)]
+@@ -77,6 +91,8 @@ impl TokenStream {
+     pub(crate) fn new() -> Self {
+         TokenStream {
+             inner: RcVecBuilder::new().build(),
++            #[cfg(all(wrap_proc_macro, span_locations))]
++            has_compiler_parts: false,
+         }
+     }
+ 
+@@ -102,37 +118,37 @@ impl TokenStream {
+         self.inner.len() == 0
+     }
+ 
+-    fn take_inner(self) -> RcVecBuilder<TokenTree> {
++    fn take_inner(self) -> RcVecBuilder<StreamPart> {
+         let nodrop = ManuallyDrop::new(self);
+         unsafe { ptr::read(&nodrop.inner) }.make_owned()
+     }
+-}
+ 
+-fn push_token_from_proc_macro(mut vec: RcVecMut<TokenTree>, token: TokenTree) {
+-    // https://github.com/dtolnay/proc-macro2/issues/235
+-    match token {
+-        TokenTree::Literal(crate::Literal {
+-            #[cfg(wrap_proc_macro)]
+-                inner: crate::imp::Literal::Fallback(literal),
+-            #[cfg(not(wrap_proc_macro))]
+-                inner: literal,
+-            ..
+-        }) if literal.repr.starts_with('-') => {
+-            push_negative_literal(vec, literal);
++    #[cfg(all(wrap_proc_macro, span_locations))]
++    pub(crate) fn append_compiler(&mut self, stream: proc_macro::TokenStream) {
++        if !stream.is_empty() {
++            self.inner.make_mut().push(StreamPart::Compiler(stream));
++            self.has_compiler_parts = true;
+         }
+-        _ => vec.push(token),
+     }
+ 
+-    #[cold]
+-    fn push_negative_literal(mut vec: RcVecMut<TokenTree>, mut literal: Literal) {
+-        literal.repr.remove(0);
+-        let mut punct = crate::Punct::new('-', Spacing::Alone);
+-        punct.set_span(crate::Span::_new_fallback(literal.span));
+-        vec.push(TokenTree::Punct(punct));
+-        vec.push(TokenTree::Literal(crate::Literal::_new_fallback(literal)));
++    #[cfg(all(wrap_proc_macro, span_locations))]
++    pub(crate) fn into_parts(self) -> RcVecIntoIter<StreamPart> {
++        self.take_inner().into_iter()
+     }
+ }
+ 
++fn push_token_from_proc_macro(mut vec: RcVecMut<StreamPart>, mut token: TokenTree) {
++    // https://github.com/dtolnay/proc-macro2/issues/235
++    if let TokenTree::Literal(literal) = &mut token {
++        if literal.inner.strip_minus() {
++            let mut punct = crate::Punct::new('-', Spacing::Alone);
++            punct.set_span(literal.span());
++            vec.push(StreamPart::Tree(TokenTree::Punct(punct)));
++        }
++    }
++    vec.push(StreamPart::Tree(token));
++}
++
+ // Nonrecursive to prevent stack overflow.
+ impl Drop for TokenStream {
+     fn drop(&mut self) {
+@@ -142,15 +158,14 @@ impl Drop for TokenStream {
+             None => return,
+         };
+         loop {
+-            while let Some(token) = current.next() {
+-                let group = match token {
+-                    TokenTree::Group(group) => group.inner,
+-                    _ => continue,
++            while let Some(part) = current.next() {
++                let StreamPart::Tree(TokenTree::Group(group)) = part else {
++                    continue;
+                 };
++                let group = group.inner;
+                 #[cfg(wrap_proc_macro)]
+-                let group = match group {
+-                    crate::imp::Group::Fallback(group) => group,
+-                    crate::imp::Group::Compiler(_) => continue,
++                let Some(group) = group.into_fallback() else {
++                    continue;
+                 };
+                 let mut group = group;
+                 if let Some(inner) = group.stream.inner.get_mut() {
+@@ -167,7 +182,7 @@ impl Drop for TokenStream {
+ }
+ 
+ pub(crate) struct TokenStreamBuilder {
+-    inner: RcVecBuilder<TokenTree>,
++    inner: RcVecBuilder<StreamPart>,
+ }
+ 
+ impl TokenStreamBuilder {
+@@ -184,12 +199,14 @@ impl TokenStreamBuilder {
+     }
+ 
+     pub(crate) fn push_token_from_parser(&mut self, tt: TokenTree) {
+-        self.inner.push(tt);
++        self.inner.push(StreamPart::Tree(tt));
+     }
+ 
+     pub(crate) fn build(self) -> TokenStream {
+         TokenStream {
+             inner: self.inner.build(),
++            #[cfg(all(wrap_proc_macro, span_locations))]
++            has_compiler_parts: false,
+         }
+     }
+ }
+@@ -224,21 +241,26 @@ impl Display for LexError {
+ 
+ impl Display for TokenStream {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
++        let mut first = true;
+         let mut joint = false;
+-        for (i, tt) in self.inner.iter().enumerate() {
+-            if i != 0 && !joint {
+-                write!(f, " ")?;
++        let mut write_tree = |tree: &TokenTree| {
++            if !first && !joint {
++                f.write_str(" ")?;
+             }
+-            joint = false;
+-            match tt {
+-                TokenTree::Group(tt) => write!(f, "{}", tt),
+-                TokenTree::Ident(tt) => write!(f, "{}", tt),
+-                TokenTree::Punct(tt) => {
+-                    joint = tt.spacing() == Spacing::Joint;
+-                    write!(f, "{}", tt)
++            first = false;
++            joint = matches!(tree, TokenTree::Punct(punct) if punct.spacing() == Spacing::Joint);
++            write!(f, "{}", tree)
++        };
++        for part in self.inner.iter() {
++            match part {
++                StreamPart::Tree(tree) => write_tree(tree)?,
++                #[cfg(all(wrap_proc_macro, span_locations))]
++                StreamPart::Compiler(stream) => {
++                    for tree in stream.clone() {
++                        write_tree(&imp::from_compiler_token(tree))?;
++                    }
+                 }
+-                TokenTree::Literal(tt) => write!(f, "{}", tt),
+-            }?;
++            }
+         }
+ 
+         Ok(())
+@@ -272,6 +294,8 @@ impl From<TokenTree> for TokenStream {
+         push_token_from_proc_macro(stream.as_mut(), tree);
+         TokenStream {
+             inner: stream.build(),
++            #[cfg(all(wrap_proc_macro, span_locations))]
++            has_compiler_parts: false,
+         }
+     }
+ }
+@@ -286,13 +310,21 @@ impl FromIterator<TokenTree> for TokenStream {
+ 
+ impl FromIterator<TokenStream> for TokenStream {
+     fn from_iter<I: IntoIterator<Item = TokenStream>>(streams: I) -> Self {
+-        let mut v = RcVecBuilder::new();
+-
++        let mut inner = RcVecBuilder::new();
++        #[cfg(all(wrap_proc_macro, span_locations))]
++        let mut has_compiler_parts = false;
+         for stream in streams {
+-            v.extend(stream.take_inner());
++            #[cfg(all(wrap_proc_macro, span_locations))]
++            {
++                has_compiler_parts |= stream.has_compiler_parts;
++            }
++            inner.extend(stream.take_inner());
++        }
++        TokenStream {
++            inner: inner.build(),
++            #[cfg(all(wrap_proc_macro, span_locations))]
++            has_compiler_parts,
+         }
+-
+-        TokenStream { inner: v.build() }
+     }
+ }
+ 
+@@ -307,18 +339,69 @@ impl Extend<TokenTree> for TokenStream {
+ 
+ impl Extend<TokenStream> for TokenStream {
+     fn extend<I: IntoIterator<Item = TokenStream>>(&mut self, streams: I) {
+-        self.inner.make_mut().extend(streams.into_iter().flatten());
++        let mut inner = self.inner.make_mut();
++        for stream in streams {
++            #[cfg(all(wrap_proc_macro, span_locations))]
++            {
++                self.has_compiler_parts |= stream.has_compiler_parts;
++            }
++            inner.extend(stream.take_inner());
++        }
+     }
+ }
+ 
+-pub(crate) type TokenTreeIter = RcVecIntoIter<TokenTree>;
++#[derive(Clone)]
++pub(crate) struct TokenTreeIter {
++    parts: RcVecIntoIter<StreamPart>,
++    #[cfg(all(wrap_proc_macro, span_locations))]
++    compiler: Option<proc_macro::token_stream::IntoIter>,
++    #[cfg(all(wrap_proc_macro, span_locations))]
++    has_compiler_parts: bool,
++}
++
++impl Iterator for TokenTreeIter {
++    type Item = TokenTree;
++
++    #[cfg(all(wrap_proc_macro, span_locations))]
++    fn next(&mut self) -> Option<Self::Item> {
++        loop {
++            if let Some(tree) = self.compiler.as_mut().and_then(Iterator::next) {
++                return Some(imp::from_compiler_token(tree));
++            }
++            match self.parts.next()? {
++                StreamPart::Tree(tree) => return Some(tree),
++                StreamPart::Compiler(stream) => self.compiler = Some(stream.into_iter()),
++            }
++        }
++    }
++
++    #[cfg(not(all(wrap_proc_macro, span_locations)))]
++    fn next(&mut self) -> Option<Self::Item> {
++        let StreamPart::Tree(tree) = self.parts.next()?;
++        Some(tree)
++    }
++
++    fn size_hint(&self) -> (usize, Option<usize>) {
++        #[cfg(all(wrap_proc_macro, span_locations))]
++        if self.has_compiler_parts {
++            return (0, None);
++        }
++        self.parts.size_hint()
++    }
++}
+ 
+ impl IntoIterator for TokenStream {
+     type Item = TokenTree;
+     type IntoIter = TokenTreeIter;
+ 
+     fn into_iter(self) -> TokenTreeIter {
+-        self.take_inner().into_iter()
++        TokenTreeIter {
++            #[cfg(all(wrap_proc_macro, span_locations))]
++            compiler: None,
++            #[cfg(all(wrap_proc_macro, span_locations))]
++            has_compiler_parts: self.has_compiler_parts,
++            parts: self.take_inner().into_iter(),
++        }
+     }
+ }
+ 
+@@ -686,6 +769,33 @@ impl Span {
+         }
+     }
+ 
++    #[cfg(span_locations)]
++    pub(crate) fn subspan<R: RangeBounds<usize>>(&self, range: R) -> Option<Self> {
++        use core::ops::Bound;
++
++        let lo = match range.start_bound() {
++            Bound::Included(start) => self.lo.checked_add(u32::try_from(*start).ok()?)?,
++            Bound::Excluded(start) => self
++                .lo
++                .checked_add(u32::try_from(*start).ok()?)?
++                .checked_add(1)?,
++            Bound::Unbounded => self.lo,
++        };
++        let hi = match range.end_bound() {
++            Bound::Included(end) => self
++                .lo
++                .checked_add(u32::try_from(*end).ok()?)?
++                .checked_add(1)?,
++            Bound::Excluded(end) => self.lo.checked_add(u32::try_from(*end).ok()?)?,
++            Bound::Unbounded => self.hi,
++        };
++        if lo <= hi && hi <= self.hi {
++            Some(Span { lo, hi })
++        } else {
++            None
++        }
++    }
++
+     #[cfg(span_locations)]
+     fn is_call_site(&self) -> bool {
+         self.lo == 0 && self.hi == 0
+@@ -739,6 +849,11 @@ impl Group {
+         self.stream.clone()
+     }
+ 
++    #[cfg(all(wrap_proc_macro, span_locations))]
++    pub(crate) fn into_stream(self) -> TokenStream {
++        self.stream
++    }
++
+     pub(crate) fn span(&self) -> Span {
+         self.span
+     }
+@@ -836,6 +951,15 @@ impl Ident {
+     pub(crate) fn set_span(&mut self, span: Span) {
+         self.span = span;
+     }
++
++    #[cfg(all(wrap_proc_macro, span_locations))]
++    pub(crate) fn into_compiler(self, span: proc_macro::Span) -> proc_macro::Ident {
++        if self.raw {
++            proc_macro::Ident::new_raw(&self.sym, span)
++        } else {
++            proc_macro::Ident::new(&self.sym, span)
++        }
++    }
+ }
+ 
+ pub(crate) fn is_ident_start(c: char) -> bool {
+@@ -1154,6 +1278,15 @@ impl Literal {
+         self.span = span;
+     }
+ 
++    pub(crate) fn strip_minus(&mut self) -> bool {
++        if self.repr.starts_with('-') {
++            self.repr.remove(0);
++            true
++        } else {
++            false
++        }
++    }
++
+     pub(crate) fn subspan<R: RangeBounds<usize>>(&self, range: R) -> Option<Span> {
+         #[cfg(not(span_locations))]
+         {
+@@ -1162,37 +1295,7 @@ impl Literal {
+         }
+ 
+         #[cfg(span_locations)]
+-        {
+-            use core::ops::Bound;
+-
+-            let lo = match range.start_bound() {
+-                Bound::Included(start) => {
+-                    let start = u32::try_from(*start).ok()?;
+-                    self.span.lo.checked_add(start)?
+-                }
+-                Bound::Excluded(start) => {
+-                    let start = u32::try_from(*start).ok()?;
+-                    self.span.lo.checked_add(start)?.checked_add(1)?
+-                }
+-                Bound::Unbounded => self.span.lo,
+-            };
+-            let hi = match range.end_bound() {
+-                Bound::Included(end) => {
+-                    let end = u32::try_from(*end).ok()?;
+-                    self.span.lo.checked_add(end)?.checked_add(1)?
+-                }
+-                Bound::Excluded(end) => {
+-                    let end = u32::try_from(*end).ok()?;
+-                    self.span.lo.checked_add(end)?
+-                }
+-                Bound::Unbounded => self.span.hi,
+-            };
+-            if lo <= hi && hi <= self.span.hi {
+-                Some(Span { lo, hi })
+-            } else {
+-                None
+-            }
+-        }
++        self.span.subspan(range)
+     }
+ }
+ 
+diff --git a/src/lib.rs b/src/lib.rs
+index f590f9b..7562ad0 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -449,6 +449,9 @@ impl Span {
+     /// This method is available when building with a nightly compiler, or when
+     /// building with rustc 1.29+ *without* semver exempt features.
+     ///
++    /// With the `"span-locations"` feature, any location or hygiene supplied
++    /// by the fallback implementation is replaced by that of the macro call site.
++    ///
+     /// # Panics
+     ///
+     /// Panics if called from outside of a procedural macro. Unlike
+diff --git a/src/parse.rs b/src/parse.rs
+index 7de0a5c..7d00bd2 100644
+--- a/src/parse.rs
++++ b/src/parse.rs
+@@ -166,7 +166,7 @@ fn word_break(input: Cursor) -> Result<Cursor, Reject> {
+ 
+ // Rustc's representation of a macro expansion error in expression position or
+ // type position.
+-const ERROR: &str = "(/*ERROR*/)";
++pub(crate) const ERROR: &str = "(/*ERROR*/)";
+ 
+ pub(crate) fn token_stream(mut input: Cursor) -> Result<TokenStream, LexError> {
+     let mut tokens = TokenStreamBuilder::new();
+diff --git a/src/wrapper.rs b/src/wrapper.rs
+index 6043c16..2e2d6db 100644
+--- a/src/wrapper.rs
++++ b/src/wrapper.rs
+@@ -1,4 +1,6 @@
+ use crate::detection::inside_proc_macro;
++#[cfg(span_locations)]
++use crate::fallback::StreamPart;
+ use crate::fallback::{self, FromStr2 as _};
+ #[cfg(span_locations)]
+ use crate::location::LineColumn;
+@@ -11,19 +13,26 @@ use crate::probe::proc_macro_span_location;
+ use crate::{Delimiter, Punct, Spacing, TokenTree};
+ #[cfg(all(span_locations, not(proc_macro_span_file)))]
+ use alloc::borrow::ToOwned as _;
++#[cfg(span_locations)]
++use alloc::boxed::Box;
+ use alloc::string::{String, ToString as _};
+ use alloc::vec::Vec;
+ use core::ffi::CStr;
+ use core::fmt::{self, Debug, Display};
+ #[cfg(span_locations)]
++use core::num::NonZeroU32;
++#[cfg(span_locations)]
+ use core::ops::Range;
+ use core::ops::RangeBounds;
+ #[cfg(span_locations)]
++use core::{iter, mem};
++#[cfg(span_locations)]
+ use std::path::PathBuf;
+ 
+ #[derive(Clone)]
+ pub(crate) enum TokenStream {
+     Compiler(DeferredTokenStream),
++    // Can hold native streams and wrapped trees together.
+     Fallback(fallback::TokenStream),
+ }
+ 
+@@ -46,6 +55,7 @@ pub(crate) enum LexError {
+     CompilerPanic,
+ }
+ 
++#[cfg(not(span_locations))]
+ #[cold]
+ fn mismatch(line: u32) -> ! {
+     #[cfg(procmacro2_backtrace)]
+@@ -114,6 +124,7 @@ impl TokenStream {
+         }
+     }
+ 
++    #[cfg(not(span_locations))]
+     fn unwrap_nightly(self) -> proc_macro::TokenStream {
+         match self {
+             TokenStream::Compiler(s) => s.into_token_stream(),
+@@ -121,12 +132,41 @@ impl TokenStream {
+         }
+     }
+ 
++    #[cfg(not(span_locations))]
+     fn unwrap_stable(self) -> fallback::TokenStream {
+         match self {
+             TokenStream::Compiler(_) => mismatch(line!()),
+             TokenStream::Fallback(s) => s,
+         }
+     }
++
++    #[cfg(span_locations)]
++    fn make_fallback(&mut self) -> &mut fallback::TokenStream {
++        if let TokenStream::Compiler(stream) = self {
++            let stream = mem::replace(
++                stream,
++                DeferredTokenStream::new(proc_macro::TokenStream::new()),
++            );
++            let mut fallback = fallback::TokenStream::new();
++            TokenStream::Compiler(stream).append_to_fallback(&mut fallback);
++            *self = TokenStream::Fallback(fallback);
++        }
++        match self {
++            TokenStream::Fallback(stream) => stream,
++            TokenStream::Compiler(_) => unreachable!(),
++        }
++    }
++
++    #[cfg(span_locations)]
++    fn append_to_fallback(self, target: &mut fallback::TokenStream) {
++        match self {
++            TokenStream::Compiler(stream) => {
++                target.append_compiler(stream.stream);
++                target.extend(stream.extra.into_iter().map(from_compiler_token));
++            }
++            TokenStream::Fallback(stream) => target.extend(iter::once(stream)),
++        }
++    }
+ }
+ 
+ impl Display for TokenStream {
+@@ -148,6 +188,9 @@ impl From<TokenStream> for proc_macro::TokenStream {
+     fn from(inner: TokenStream) -> Self {
+         match inner {
+             TokenStream::Compiler(inner) => inner.into_token_stream(),
++            #[cfg(span_locations)]
++            TokenStream::Fallback(inner) => into_compiler_stream(inner),
++            #[cfg(not(span_locations))]
+             TokenStream::Fallback(inner) => {
+                 proc_macro::TokenStream::from_str_unchecked(&inner.to_string())
+             }
+@@ -161,37 +204,117 @@ impl From<fallback::TokenStream> for TokenStream {
+     }
+ }
+ 
+-// Assumes inside_proc_macro().
++#[cfg(span_locations)]
++fn is_compiler_token(token: &TokenTree) -> bool {
++    match token {
++        TokenTree::Group(group) => matches!(group.inner, Token::Inline(TokenBackend::Compiler(_))),
++        TokenTree::Ident(ident) => matches!(ident.inner, Token::Inline(TokenBackend::Compiler(_))),
++        TokenTree::Literal(literal) => {
++            matches!(literal.inner, Token::Inline(TokenBackend::Compiler(_)))
++        }
++        TokenTree::Punct(punct) => matches!(punct.span().inner.kind(), SpanKind::Compiler(_)),
++    }
++}
++
++#[cfg(span_locations)]
++fn into_compiler_stream(stream: fallback::TokenStream) -> proc_macro::TokenStream {
++    // Walk local groups iteratively, like the fallback parser. A compiler
++    // group can be used directly, retaining its distinct delimiter spans.
++    let mut stack = Vec::new();
++    let mut parts = stream.into_parts();
++    let mut trees = Vec::new();
++    let mut streams = Vec::new();
++    // Each frame owns the suffix of these two buffers starting at its index.
++    let mut start = (0, 0);
++    loop {
++        match parts.next() {
++            Some(StreamPart::Compiler(stream)) => {
++                flush_trees(&mut trees, start.0, &mut streams);
++                streams.push(stream);
++            }
++            Some(StreamPart::Tree(TokenTree::Group(group))) => {
++                match group.inner.prepare_for_compiler() {
++                    Ok(group) => trees.push(group.into()),
++                    Err((group, span)) => {
++                        stack.push((parts, start, group.delimiter(), span));
++                        start = (trees.len(), streams.len());
++                        parts = group.into_stream().into_parts();
++                    }
++                }
++            }
++            Some(StreamPart::Tree(token)) => trees.push(into_compiler_token(token)),
++            None => {
++                let stream = if streams.len() == start.1 {
++                    trees.drain(start.0..).collect()
++                } else {
++                    flush_trees(&mut trees, start.0, &mut streams);
++                    streams.drain(start.1..).collect()
++                };
++                let Some((outer, outer_start, delimiter, span)) = stack.pop() else {
++                    return stream;
++                };
++                trees.push(new_compiler_group(delimiter, stream, span).into());
++                parts = outer;
++                start = outer_start;
++            }
++        }
++    }
++
++    fn flush_trees(
++        trees: &mut Vec<proc_macro::TokenTree>,
++        start: usize,
++        streams: &mut Vec<proc_macro::TokenStream>,
++    ) {
++        if trees.len() != start {
++            streams.push(trees.drain(start..).collect());
++        }
++    }
++}
++
++// Requires an active procedural macro invocation.
+ fn into_compiler_token(token: TokenTree) -> proc_macro::TokenTree {
+     match token {
+-        TokenTree::Group(tt) => proc_macro::TokenTree::Group(tt.inner.unwrap_nightly()),
++        TokenTree::Group(tt) => tt.inner.into_compiler().into(),
+         TokenTree::Punct(tt) => {
+             let spacing = match tt.spacing() {
+                 Spacing::Joint => proc_macro::Spacing::Joint,
+                 Spacing::Alone => proc_macro::Spacing::Alone,
+             };
+             let mut punct = proc_macro::Punct::new(tt.as_char(), spacing);
+-            punct.set_span(tt.span().inner.unwrap_nightly());
++            punct.set_span(tt.span().inner.into_compiler());
+             proc_macro::TokenTree::Punct(punct)
+         }
+-        TokenTree::Ident(tt) => proc_macro::TokenTree::Ident(tt.inner.unwrap_nightly()),
+-        TokenTree::Literal(tt) => proc_macro::TokenTree::Literal(tt.inner.unwrap_nightly()),
++        TokenTree::Ident(tt) => tt.inner.into_compiler().into(),
++        TokenTree::Literal(tt) => tt.inner.into_compiler(),
+     }
+ }
+ 
+ impl From<TokenTree> for TokenStream {
+     fn from(token: TokenTree) -> Self {
+         if inside_proc_macro() {
+-            TokenStream::Compiler(DeferredTokenStream::new(proc_macro::TokenStream::from(
+-                into_compiler_token(token),
+-            )))
+-        } else {
+-            TokenStream::Fallback(fallback::TokenStream::from(token))
++            #[cfg(span_locations)]
++            let native = is_compiler_token(&token);
++            #[cfg(not(span_locations))]
++            let native = true;
++            if native {
++                return TokenStream::Compiler(DeferredTokenStream::new(
++                    proc_macro::TokenStream::from(into_compiler_token(token)),
++                ));
++            }
+         }
++        TokenStream::Fallback(fallback::TokenStream::from(token))
+     }
+ }
+ 
+ impl FromIterator<TokenTree> for TokenStream {
++    #[cfg(span_locations)]
++    fn from_iter<I: IntoIterator<Item = TokenTree>>(tokens: I) -> Self {
++        let mut stream = TokenStream::new();
++        stream.extend(tokens);
++        stream
++    }
++
++    #[cfg(not(span_locations))]
+     fn from_iter<I: IntoIterator<Item = TokenTree>>(tokens: I) -> Self {
+         if inside_proc_macro() {
+             TokenStream::Compiler(DeferredTokenStream::new(
+@@ -206,24 +329,11 @@ impl FromIterator<TokenTree> for TokenStream {
+ impl FromIterator<TokenStream> for TokenStream {
+     fn from_iter<I: IntoIterator<Item = TokenStream>>(streams: I) -> Self {
+         let mut streams = streams.into_iter();
+-        match streams.next() {
+-            Some(TokenStream::Compiler(mut first)) => {
+-                first.evaluate_now();
+-                first.stream.extend(streams.map(|s| match s {
+-                    TokenStream::Compiler(s) => s.into_token_stream(),
+-                    TokenStream::Fallback(_) => mismatch(line!()),
+-                }));
+-                TokenStream::Compiler(first)
+-            }
+-            Some(TokenStream::Fallback(mut first)) => {
+-                first.extend(streams.map(|s| match s {
+-                    TokenStream::Fallback(s) => s,
+-                    TokenStream::Compiler(_) => mismatch(line!()),
+-                }));
+-                TokenStream::Fallback(first)
+-            }
+-            None => TokenStream::new(),
+-        }
++        let Some(mut first) = streams.next() else {
++            return TokenStream::new();
++        };
++        first.extend(streams);
++        first
+     }
+ }
+ 
+@@ -232,6 +342,18 @@ impl Extend<TokenTree> for TokenStream {
+         match self {
+             TokenStream::Compiler(tts) => {
+                 // Here is the reason for DeferredTokenStream.
++                #[cfg(span_locations)]
++                {
++                    let mut tokens = tokens.into_iter();
++                    for token in tokens.by_ref() {
++                        if !is_compiler_token(&token) {
++                            self.make_fallback().extend(iter::once(token).chain(tokens));
++                            return;
++                        }
++                        tts.extra.push(into_compiler_token(token));
++                    }
++                }
++                #[cfg(not(span_locations))]
+                 for token in tokens {
+                     tts.extra.push(into_compiler_token(token));
+                 }
+@@ -242,6 +364,50 @@ impl Extend<TokenTree> for TokenStream {
+ }
+ 
+ impl Extend<TokenStream> for TokenStream {
++    #[cfg(span_locations)]
++    fn extend<I: IntoIterator<Item = TokenStream>>(&mut self, streams: I) {
++        match self {
++            TokenStream::Compiler(first) => {
++                // Keep compiler streams intact until we know whether this
++                // append requires local storage for the wrapped trees.
++                let mut streams = streams.into_iter();
++                let mut compiler = Vec::new();
++                for stream in streams.by_ref() {
++                    match stream {
++                        TokenStream::Compiler(stream) => compiler.push(stream),
++                        TokenStream::Fallback(stream) if stream.is_empty() => {}
++                        stream @ TokenStream::Fallback(_) => {
++                            let target = self.make_fallback();
++                            for stream in compiler
++                                .into_iter()
++                                .map(TokenStream::Compiler)
++                                .chain(iter::once(stream))
++                                .chain(streams)
++                            {
++                                stream.append_to_fallback(target);
++                            }
++                            return;
++                        }
++                    }
++                }
++                if !compiler.is_empty() {
++                    first.evaluate_now();
++                    first.stream.extend(
++                        compiler
++                            .into_iter()
++                            .map(DeferredTokenStream::into_token_stream),
++                    );
++                }
++            }
++            TokenStream::Fallback(first) => {
++                for stream in streams {
++                    stream.append_to_fallback(first);
++                }
++            }
++        }
++    }
++
++    #[cfg(not(span_locations))]
+     fn extend<I: IntoIterator<Item = TokenStream>>(&mut self, streams: I) {
+         match self {
+             TokenStream::Compiler(tts) => {
+@@ -269,7 +435,7 @@ impl LexError {
+     pub(crate) fn span(&self) -> Span {
+         match self {
+             LexError::Compiler(_) | LexError::CompilerPanic => Span::call_site(),
+-            LexError::Fallback(e) => Span::Fallback(e.span()),
++            LexError::Fallback(e) => e.span().into(),
+         }
+     }
+ }
+@@ -314,10 +480,16 @@ impl Display for LexError {
+ 
+ #[derive(Clone)]
+ pub(crate) enum TokenTreeIter {
+-    Compiler(proc_macro::token_stream::IntoIter),
++    Compiler(CompilerTokenTreeIter),
+     Fallback(fallback::TokenTreeIter),
+ }
+ 
++#[cfg(not(span_locations))]
++type CompilerTokenTreeIter = proc_macro::token_stream::IntoIter;
++#[cfg(span_locations)]
++type CompilerTokenTreeIter =
++    iter::Chain<proc_macro::token_stream::IntoIter, alloc::vec::IntoIter<proc_macro::TokenTree>>;
++
+ impl IntoIterator for TokenStream {
+     type Item = TokenTree;
+     type IntoIter = TokenTreeIter;
+@@ -325,6 +497,12 @@ impl IntoIterator for TokenStream {
+     fn into_iter(self) -> TokenTreeIter {
+         match self {
+             TokenStream::Compiler(tts) => {
++                // The compiler can glue adjacent punctuation when we append
++                // the deferred trees. Keep their original spans until emission.
++                #[cfg(span_locations)]
++                return TokenTreeIter::Compiler(tts.stream.into_iter().chain(tts.extra));
++
++                #[cfg(not(span_locations))]
+                 TokenTreeIter::Compiler(tts.into_token_stream().into_iter())
+             }
+             TokenStream::Fallback(tts) => TokenTreeIter::Fallback(tts.into_iter()),
+@@ -340,26 +518,7 @@ impl Iterator for TokenTreeIter {
+             TokenTreeIter::Compiler(iter) => iter.next()?,
+             TokenTreeIter::Fallback(iter) => return iter.next(),
+         };
+-        Some(match token {
+-            proc_macro::TokenTree::Group(tt) => {
+-                TokenTree::Group(crate::Group::_new(Group::Compiler(tt)))
+-            }
+-            proc_macro::TokenTree::Punct(tt) => {
+-                let spacing = match tt.spacing() {
+-                    proc_macro::Spacing::Joint => Spacing::Joint,
+-                    proc_macro::Spacing::Alone => Spacing::Alone,
+-                };
+-                let mut o = Punct::new(tt.as_char(), spacing);
+-                o.set_span(crate::Span::_new(Span::Compiler(tt.span())));
+-                TokenTree::Punct(o)
+-            }
+-            proc_macro::TokenTree::Ident(s) => {
+-                TokenTree::Ident(crate::Ident::_new(Ident::Compiler(s)))
+-            }
+-            proc_macro::TokenTree::Literal(l) => {
+-                TokenTree::Literal(crate::Literal::_new(Literal::Compiler(l)))
+-            }
+-        })
++        Some(from_compiler_token(token))
+     }
+ 
+     fn size_hint(&self) -> (usize, Option<usize>) {
+@@ -370,359 +529,700 @@ impl Iterator for TokenTreeIter {
+     }
+ }
+ 
++pub(crate) fn from_compiler_token(token: proc_macro::TokenTree) -> TokenTree {
++    match token {
++        proc_macro::TokenTree::Group(tt) => {
++            TokenTree::Group(crate::Group::_new(Group::compiler(tt)))
++        }
++        proc_macro::TokenTree::Punct(tt) => {
++            let spacing = match tt.spacing() {
++                proc_macro::Spacing::Joint => Spacing::Joint,
++                proc_macro::Spacing::Alone => Spacing::Alone,
++            };
++            let mut punct = Punct::new(tt.as_char(), spacing);
++            punct.set_span(tt.span().into());
++            TokenTree::Punct(punct)
++        }
++        proc_macro::TokenTree::Ident(ident) => {
++            TokenTree::Ident(crate::Ident::_new(Ident::compiler(ident)))
++        }
++        proc_macro::TokenTree::Literal(lit) => {
++            TokenTree::Literal(crate::Literal::_new(Literal::compiler(lit)))
++        }
++    }
++}
++
++#[cfg(not(span_locations))]
+ #[derive(Copy, Clone)]
+ pub(crate) enum Span {
+     Compiler(proc_macro::Span),
+     Fallback(fallback::Span),
+ }
+ 
++#[cfg(not(span_locations))]
++use self::Span as SpanKind;
++
++#[cfg(span_locations)]
++#[derive(Copy, Clone)]
++pub(crate) struct Span {
++    // Real fallback source ranges start at 1. Use ranges ending at 0 for the
++    // fallback call site and the two kinds of compiler location. The nonzero
++    // lower bound also leaves a niche for Option<Span>.
++    lo: NonZeroU32,
++    hi: u32,
++    compiler: Option<proc_macro::Span>,
++}
++
++#[cfg(span_locations)]
++#[derive(Copy, Clone)]
++enum SpanKind {
++    Compiler(proc_macro::Span),
++    Fallback(fallback::Span),
++    CompilerLocation(proc_macro::Span),
++    FallbackWithHygiene(fallback::Span, proc_macro::Span),
++}
++
++enum SpanLocation {
++    Compiler(proc_macro::Span),
++    Fallback(fallback::Span),
++}
++
+ impl Span {
++    #[cfg(span_locations)]
++    const FALLBACK_CALL_SITE: NonZeroU32 = NonZeroU32::MIN;
++    #[cfg(span_locations)]
++    const COMPILER: u32 = 2;
++    #[cfg(span_locations)]
++    const COMPILER_LOCATION: u32 = 3;
++
++    fn from_kind(kind: SpanKind) -> Self {
++        #[cfg(not(span_locations))]
++        return kind;
++
++        #[cfg(span_locations)]
++        {
++            let (lo, hi, compiler) = match kind {
++                SpanKind::Compiler(span) => (Self::COMPILER, 0, Some(span)),
++                SpanKind::CompilerLocation(span) => (Self::COMPILER_LOCATION, 0, Some(span)),
++                SpanKind::Fallback(span) => (span.lo, span.hi, None),
++                SpanKind::FallbackWithHygiene(span, hygiene) => (span.lo, span.hi, Some(hygiene)),
++            };
++            Span {
++                lo: NonZeroU32::new(lo).unwrap_or(Self::FALLBACK_CALL_SITE),
++                hi,
++                compiler,
++            }
++        }
++    }
++
++    fn kind(self) -> SpanKind {
++        #[cfg(not(span_locations))]
++        return self;
++
++        #[cfg(span_locations)]
++        {
++            match (self.lo.get(), self.hi, self.compiler) {
++                (Self::COMPILER, 0, Some(span)) => SpanKind::Compiler(span),
++                (Self::COMPILER_LOCATION, 0, Some(span)) => SpanKind::CompilerLocation(span),
++                (lo, hi, hygiene) => {
++                    let location = if self.lo == Self::FALLBACK_CALL_SITE && hi == 0 {
++                        fallback::Span::call_site()
++                    } else {
++                        fallback::Span { lo, hi }
++                    };
++                    match hygiene {
++                        Some(hygiene) => SpanKind::FallbackWithHygiene(location, hygiene),
++                        None => SpanKind::Fallback(location),
++                    }
++                }
++            }
++        }
++    }
++
++    fn location(self) -> SpanLocation {
++        match self.kind() {
++            SpanKind::Compiler(span) => SpanLocation::Compiler(span),
++            SpanKind::Fallback(span) => SpanLocation::Fallback(span),
++            #[cfg(span_locations)]
++            SpanKind::CompilerLocation(span) => SpanLocation::Compiler(span),
++            #[cfg(span_locations)]
++            SpanKind::FallbackWithHygiene(span, _) => SpanLocation::Fallback(span),
++        }
++    }
++
++    #[cfg(span_locations)]
++    fn with_location(self, location: SpanLocation) -> Self {
++        let hygiene = match self.kind() {
++            SpanKind::Compiler(span) | SpanKind::FallbackWithHygiene(_, span) => Some(span),
++            SpanKind::Fallback(_) | SpanKind::CompilerLocation(_) => None,
++        };
++        Span::from_kind(match (location, hygiene) {
++            (SpanLocation::Compiler(location), Some(hygiene)) => {
++                SpanKind::Compiler(location.resolved_at(hygiene))
++            }
++            (SpanLocation::Compiler(location), None) => SpanKind::CompilerLocation(location),
++            (SpanLocation::Fallback(location), Some(hygiene)) => {
++                SpanKind::FallbackWithHygiene(location, hygiene)
++            }
++            (SpanLocation::Fallback(location), None) => SpanKind::Fallback(location),
++        })
++    }
++
++    #[cfg(span_locations)]
++    pub(crate) fn first_byte(self) -> Self {
++        match self.location() {
++            SpanLocation::Fallback(span) => {
++                self.with_location(SpanLocation::Fallback(span.first_byte()))
++            }
++            SpanLocation::Compiler(_) => self,
++        }
++    }
++
++    #[cfg(span_locations)]
++    pub(crate) fn last_byte(self) -> Self {
++        match self.location() {
++            SpanLocation::Fallback(span) => {
++                self.with_location(SpanLocation::Fallback(span.last_byte()))
++            }
++            SpanLocation::Compiler(_) => self,
++        }
++    }
++
+     pub(crate) fn call_site() -> Self {
+         if inside_proc_macro() {
+-            Span::Compiler(proc_macro::Span::call_site())
++            proc_macro::Span::call_site().into()
+         } else {
+-            Span::Fallback(fallback::Span::call_site())
++            fallback::Span::call_site().into()
+         }
+     }
+ 
+     pub(crate) fn mixed_site() -> Self {
+         if inside_proc_macro() {
+-            Span::Compiler(proc_macro::Span::mixed_site())
++            proc_macro::Span::mixed_site().into()
+         } else {
+-            Span::Fallback(fallback::Span::mixed_site())
++            fallback::Span::mixed_site().into()
+         }
+     }
+ 
+     #[cfg(super_unstable)]
+     pub(crate) fn def_site() -> Self {
+         if inside_proc_macro() {
+-            Span::Compiler(proc_macro::Span::def_site())
++            proc_macro::Span::def_site().into()
+         } else {
+-            Span::Fallback(fallback::Span::def_site())
++            fallback::Span::def_site().into()
+         }
+     }
+ 
+     pub(crate) fn resolved_at(&self, other: Span) -> Span {
+-        match (self, other) {
+-            (Span::Compiler(a), Span::Compiler(b)) => Span::Compiler(a.resolved_at(b)),
+-            (Span::Fallback(a), Span::Fallback(b)) => Span::Fallback(a.resolved_at(b)),
+-            (Span::Compiler(_), Span::Fallback(_)) => mismatch(line!()),
+-            (Span::Fallback(_), Span::Compiler(_)) => mismatch(line!()),
++        match (self.kind(), other.kind()) {
++            (SpanKind::Compiler(a), SpanKind::Compiler(b)) => a.resolved_at(b).into(),
++            (SpanKind::Fallback(a), SpanKind::Fallback(b)) => a.resolved_at(b).into(),
++            #[cfg(span_locations)]
++            _ => other.with_location(self.location()),
++            #[cfg(not(span_locations))]
++            _ => mismatch(line!()),
+         }
+     }
+ 
+     pub(crate) fn located_at(&self, other: Span) -> Span {
+-        match (self, other) {
+-            (Span::Compiler(a), Span::Compiler(b)) => Span::Compiler(a.located_at(b)),
+-            (Span::Fallback(a), Span::Fallback(b)) => Span::Fallback(a.located_at(b)),
+-            (Span::Compiler(_), Span::Fallback(_)) => mismatch(line!()),
+-            (Span::Fallback(_), Span::Compiler(_)) => mismatch(line!()),
++        match (self.kind(), other.kind()) {
++            (SpanKind::Compiler(a), SpanKind::Compiler(b)) => a.located_at(b).into(),
++            (SpanKind::Fallback(a), SpanKind::Fallback(b)) => a.located_at(b).into(),
++            #[cfg(span_locations)]
++            _ => self.with_location(other.location()),
++            #[cfg(not(span_locations))]
++            _ => mismatch(line!()),
+         }
+     }
+ 
+     pub(crate) fn unwrap(self) -> proc_macro::Span {
+-        match self {
+-            Span::Compiler(s) => s,
+-            Span::Fallback(_) => panic!("proc_macro::Span is only available in procedural macros"),
++        #[cfg(span_locations)]
++        return self.into_compiler();
++
++        #[cfg(not(span_locations))]
++        match self.kind() {
++            SpanKind::Compiler(s) => s,
++            SpanKind::Fallback(_) => {
++                panic!("proc_macro::Span is only available in procedural macros")
++            }
+         }
+     }
+ 
+     #[cfg(span_locations)]
+     pub(crate) fn byte_range(&self) -> Range<usize> {
+-        match self {
++        match self.location() {
+             #[cfg(proc_macro_span)]
+-            Span::Compiler(s) => proc_macro_span::byte_range(s),
++            SpanLocation::Compiler(s) => proc_macro_span::byte_range(&s),
+             #[cfg(not(proc_macro_span))]
+-            Span::Compiler(_) => 0..0,
+-            Span::Fallback(s) => s.byte_range(),
++            SpanLocation::Compiler(_) => 0..0,
++            SpanLocation::Fallback(s) => s.byte_range(),
+         }
+     }
+ 
+     #[cfg(span_locations)]
+     pub(crate) fn start(&self) -> LineColumn {
+-        match self {
++        match self.location() {
+             #[cfg(proc_macro_span_location)]
+-            Span::Compiler(s) => LineColumn {
+-                line: proc_macro_span_location::line(s),
+-                column: proc_macro_span_location::column(s).saturating_sub(1),
++            SpanLocation::Compiler(s) => LineColumn {
++                line: proc_macro_span_location::line(&s),
++                column: proc_macro_span_location::column(&s).saturating_sub(1),
+             },
+             #[cfg(not(proc_macro_span_location))]
+-            Span::Compiler(_) => LineColumn { line: 0, column: 0 },
+-            Span::Fallback(s) => s.start(),
++            SpanLocation::Compiler(_) => LineColumn { line: 0, column: 0 },
++            SpanLocation::Fallback(s) => s.start(),
+         }
+     }
+ 
+     #[cfg(span_locations)]
+     pub(crate) fn end(&self) -> LineColumn {
+-        match self {
++        match self.location() {
+             #[cfg(proc_macro_span_location)]
+-            Span::Compiler(s) => {
+-                let end = proc_macro_span_location::end(s);
++            SpanLocation::Compiler(s) => {
++                let end = proc_macro_span_location::end(&s);
+                 LineColumn {
+                     line: proc_macro_span_location::line(&end),
+                     column: proc_macro_span_location::column(&end).saturating_sub(1),
+                 }
+             }
+             #[cfg(not(proc_macro_span_location))]
+-            Span::Compiler(_) => LineColumn { line: 0, column: 0 },
+-            Span::Fallback(s) => s.end(),
++            SpanLocation::Compiler(_) => LineColumn { line: 0, column: 0 },
++            SpanLocation::Fallback(s) => s.end(),
+         }
+     }
+ 
+     #[cfg(span_locations)]
+     pub(crate) fn file(&self) -> String {
+-        match self {
++        match self.location() {
+             #[cfg(proc_macro_span_file)]
+-            Span::Compiler(s) => proc_macro_span_file::file(s),
++            SpanLocation::Compiler(s) => proc_macro_span_file::file(&s),
+             #[cfg(not(proc_macro_span_file))]
+-            Span::Compiler(_) => "<token stream>".to_owned(),
+-            Span::Fallback(s) => s.file(),
++            SpanLocation::Compiler(_) => "<token stream>".to_owned(),
++            SpanLocation::Fallback(s) => s.file(),
+         }
+     }
+ 
+     #[cfg(span_locations)]
+     pub(crate) fn local_file(&self) -> Option<PathBuf> {
+-        match self {
++        match self.location() {
+             #[cfg(proc_macro_span_file)]
+-            Span::Compiler(s) => proc_macro_span_file::local_file(s),
++            SpanLocation::Compiler(s) => proc_macro_span_file::local_file(&s),
+             #[cfg(not(proc_macro_span_file))]
+-            Span::Compiler(_) => None,
+-            Span::Fallback(s) => s.local_file(),
++            SpanLocation::Compiler(_) => None,
++            SpanLocation::Fallback(s) => s.local_file(),
+         }
+     }
+ 
+     pub(crate) fn join(&self, other: Span) -> Option<Span> {
+-        let ret = match (self, other) {
++        match (self.location(), other.location()) {
+             #[cfg(proc_macro_span)]
+-            (Span::Compiler(a), Span::Compiler(b)) => Span::Compiler(proc_macro_span::join(a, b)?),
+-            (Span::Fallback(a), Span::Fallback(b)) => Span::Fallback(a.join(b)?),
+-            _ => return None,
+-        };
+-        Some(ret)
++            (SpanLocation::Compiler(a), SpanLocation::Compiler(b)) => {
++                let joined = proc_macro_span::join(&a, b)?;
++                #[cfg(span_locations)]
++                if matches!(self.kind(), SpanKind::CompilerLocation(_)) {
++                    return Some(Span::from_kind(SpanKind::CompilerLocation(joined)));
++                }
++                Some(joined.into())
++            }
++            (SpanLocation::Fallback(a), SpanLocation::Fallback(b)) => {
++                let joined = a.join(b)?;
++                #[cfg(span_locations)]
++                return Some(self.with_location(SpanLocation::Fallback(joined)));
++                #[cfg(not(span_locations))]
++                Some(joined.into())
++            }
++            _ => None,
++        }
+     }
+ 
+     #[cfg(super_unstable)]
+     pub(crate) fn eq(&self, other: &Span) -> bool {
+-        match (self, other) {
+-            (Span::Compiler(a), Span::Compiler(b)) => a.eq(b),
+-            (Span::Fallback(a), Span::Fallback(b)) => a.eq(b),
++        match (self.kind(), other.kind()) {
++            (SpanKind::Compiler(a), SpanKind::Compiler(b)) => a.eq(&b),
++            (SpanKind::Fallback(a), SpanKind::Fallback(b)) => a.eq(&b),
++            (SpanKind::CompilerLocation(a), SpanKind::CompilerLocation(b)) => {
++                let call_site = proc_macro::Span::call_site();
++                a.resolved_at(call_site).eq(&b.resolved_at(call_site))
++            }
++            (SpanKind::FallbackWithHygiene(a, x), SpanKind::FallbackWithHygiene(b, y)) => {
++                a.eq(&b) && {
++                    let call_site = proc_macro::Span::call_site();
++                    x.located_at(call_site).eq(&y.located_at(call_site))
++                }
++            }
+             _ => false,
+         }
+     }
+ 
+     pub(crate) fn source_text(&self) -> Option<String> {
+-        match self {
++        match self.location() {
+             #[cfg(not(no_source_text))]
+-            Span::Compiler(s) => s.source_text(),
++            SpanLocation::Compiler(s) => s.source_text(),
+             #[cfg(no_source_text)]
+-            Span::Compiler(_) => None,
+-            Span::Fallback(s) => s.source_text(),
++            SpanLocation::Compiler(_) => None,
++            SpanLocation::Fallback(s) => s.source_text(),
+         }
+     }
+ 
+-    fn unwrap_nightly(self) -> proc_macro::Span {
+-        match self {
+-            Span::Compiler(s) => s,
+-            Span::Fallback(_) => mismatch(line!()),
++    fn into_compiler(self) -> proc_macro::Span {
++        match self.kind() {
++            SpanKind::Compiler(s) => s,
++            #[cfg(span_locations)]
++            SpanKind::CompilerLocation(s) => s.resolved_at(proc_macro::Span::call_site()),
++            #[cfg(span_locations)]
++            SpanKind::FallbackWithHygiene(_, s) => s.located_at(proc_macro::Span::call_site()),
++            #[cfg(span_locations)]
++            SpanKind::Fallback(_) => proc_macro::Span::call_site(),
++            #[cfg(not(span_locations))]
++            SpanKind::Fallback(_) => mismatch(line!()),
+         }
+     }
+ }
+ 
+ impl From<proc_macro::Span> for crate::Span {
+     fn from(proc_span: proc_macro::Span) -> Self {
+-        crate::Span::_new(Span::Compiler(proc_span))
++        crate::Span::_new(proc_span.into())
++    }
++}
++
++impl From<proc_macro::Span> for Span {
++    fn from(span: proc_macro::Span) -> Self {
++        Span::from_kind(SpanKind::Compiler(span))
+     }
+ }
+ 
+ impl From<fallback::Span> for Span {
+     fn from(inner: fallback::Span) -> Self {
+-        Span::Fallback(inner)
++        Span::from_kind(SpanKind::Fallback(inner))
+     }
+ }
+ 
+ impl Debug for Span {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+-        match self {
+-            Span::Compiler(s) => Debug::fmt(s, f),
+-            Span::Fallback(s) => Debug::fmt(s, f),
++        match self.location() {
++            SpanLocation::Compiler(s) => Debug::fmt(&s, f),
++            SpanLocation::Fallback(s) => Debug::fmt(&s, f),
+         }
+     }
+ }
+ 
+ pub(crate) fn debug_span_field_if_nontrivial(debug: &mut fmt::DebugStruct, span: Span) {
+-    match span {
+-        Span::Compiler(s) => {
++    match span.location() {
++        SpanLocation::Compiler(s) => {
+             debug.field("span", &s);
+         }
+-        Span::Fallback(s) => fallback::debug_span_field_if_nontrivial(debug, s),
++        SpanLocation::Fallback(s) => fallback::debug_span_field_if_nontrivial(debug, s),
+     }
+ }
+ 
+ #[derive(Clone)]
+-pub(crate) enum Group {
+-    Compiler(proc_macro::Group),
+-    Fallback(fallback::Group),
++pub(crate) enum TokenBackend<C, F> {
++    Compiler(C),
++    Fallback(F),
++}
++
++#[derive(Clone)]
++pub(crate) enum Token<C, F> {
++    Inline(TokenBackend<C, F>),
++    // A token can keep its original representation while carrying a span
++    // that cannot be stored in that representation.
++    #[cfg(span_locations)]
++    Spanned(Box<(TokenBackend<C, F>, Span)>),
++}
++
++impl<C, F> Token<C, F> {
++    fn compiler(token: C) -> Self {
++        Token::Inline(TokenBackend::Compiler(token))
++    }
++
++    fn fallback(token: F) -> Self {
++        Token::Inline(TokenBackend::Fallback(token))
++    }
++
++    pub(crate) fn parts(&self) -> (&TokenBackend<C, F>, Option<Span>) {
++        match self {
++            Token::Inline(token) => (token, None),
++            #[cfg(span_locations)]
++            Token::Spanned(token) => (&token.0, Some(token.1)),
++        }
++    }
++
++    fn into_parts(self) -> (TokenBackend<C, F>, Option<Span>) {
++        match self {
++            Token::Inline(token) => (token, None),
++            #[cfg(span_locations)]
++            Token::Spanned(token) => (token.0, Some(token.1)),
++        }
++    }
++
++    fn span_with(
++        &self,
++        compiler: fn(&C) -> proc_macro::Span,
++        fallback: fn(&F) -> fallback::Span,
++    ) -> Span {
++        let (token, span) = self.parts();
++        span.unwrap_or_else(|| match token {
++            TokenBackend::Compiler(token) => compiler(token).into(),
++            TokenBackend::Fallback(token) => fallback(token).into(),
++        })
++    }
++
++    fn set_span_with(
++        &mut self,
++        span: Span,
++        compiler: fn(&mut C, proc_macro::Span),
++        fallback: fn(&mut F, fallback::Span),
++    ) where
++        C: Clone,
++        F: Clone,
++    {
++        match (self, span.kind()) {
++            (Token::Inline(TokenBackend::Compiler(token)), SpanKind::Compiler(s)) => {
++                compiler(token, s);
++            }
++            (Token::Inline(TokenBackend::Fallback(token)), SpanKind::Fallback(s)) => {
++                fallback(token, s);
++            }
++            #[cfg(span_locations)]
++            (Token::Spanned(token), _) => token.1 = span,
++            #[cfg(span_locations)]
++            (this @ Token::Inline(_), _) => {
++                let token = this.parts().0.clone();
++                *this = Token::Spanned(Box::new((token, span)));
++            }
++            #[cfg(not(span_locations))]
++            _ => mismatch(line!()),
++        }
++    }
++}
++
++pub(crate) type Group = Token<proc_macro::Group, fallback::Group>;
++
++fn compiler_delimiter(delimiter: Delimiter) -> proc_macro::Delimiter {
++    match delimiter {
++        Delimiter::Parenthesis => proc_macro::Delimiter::Parenthesis,
++        Delimiter::Bracket => proc_macro::Delimiter::Bracket,
++        Delimiter::Brace => proc_macro::Delimiter::Brace,
++        Delimiter::None => proc_macro::Delimiter::None,
++    }
++}
++
++#[cfg(span_locations)]
++fn new_compiler_group(
++    delimiter: Delimiter,
++    stream: proc_macro::TokenStream,
++    span: Option<Span>,
++) -> proc_macro::Group {
++    let mut group = proc_macro::Group::new(compiler_delimiter(delimiter), stream);
++    if let Some(span) = span {
++        group.set_span(span.into_compiler());
++    }
++    group
+ }
+ 
+ impl Group {
+     pub(crate) fn new(delimiter: Delimiter, stream: TokenStream) -> Self {
+         match stream {
+-            TokenStream::Compiler(tts) => {
+-                let delimiter = match delimiter {
+-                    Delimiter::Parenthesis => proc_macro::Delimiter::Parenthesis,
+-                    Delimiter::Bracket => proc_macro::Delimiter::Bracket,
+-                    Delimiter::Brace => proc_macro::Delimiter::Brace,
+-                    Delimiter::None => proc_macro::Delimiter::None,
+-                };
+-                Group::Compiler(proc_macro::Group::new(delimiter, tts.into_token_stream()))
+-            }
++            TokenStream::Compiler(tts) => Group::compiler(proc_macro::Group::new(
++                compiler_delimiter(delimiter),
++                tts.into_token_stream(),
++            )),
+             TokenStream::Fallback(stream) => {
+-                Group::Fallback(fallback::Group::new(delimiter, stream))
++                Group::fallback(fallback::Group::new(delimiter, stream))
+             }
+         }
+     }
+ 
+     pub(crate) fn delimiter(&self) -> Delimiter {
+-        match self {
+-            Group::Compiler(g) => match g.delimiter() {
++        match self.parts().0 {
++            TokenBackend::Compiler(g) => match g.delimiter() {
+                 proc_macro::Delimiter::Parenthesis => Delimiter::Parenthesis,
+                 proc_macro::Delimiter::Bracket => Delimiter::Bracket,
+                 proc_macro::Delimiter::Brace => Delimiter::Brace,
+                 proc_macro::Delimiter::None => Delimiter::None,
+             },
+-            Group::Fallback(g) => g.delimiter(),
++            TokenBackend::Fallback(g) => g.delimiter(),
+         }
+     }
+ 
+     pub(crate) fn stream(&self) -> TokenStream {
+-        match self {
+-            Group::Compiler(g) => TokenStream::Compiler(DeferredTokenStream::new(g.stream())),
+-            Group::Fallback(g) => TokenStream::Fallback(g.stream()),
++        match self.parts().0 {
++            TokenBackend::Compiler(g) => g.stream().into(),
++            TokenBackend::Fallback(g) => g.stream().into(),
+         }
+     }
+ 
+     pub(crate) fn span(&self) -> Span {
+-        match self {
+-            Group::Compiler(g) => Span::Compiler(g.span()),
+-            Group::Fallback(g) => Span::Fallback(g.span()),
+-        }
++        self.span_with(proc_macro::Group::span, fallback::Group::span)
+     }
+ 
+     pub(crate) fn span_open(&self) -> Span {
+-        match self {
+-            Group::Compiler(g) => Span::Compiler(g.span_open()),
+-            Group::Fallback(g) => Span::Fallback(g.span_open()),
++        #[cfg(span_locations)]
++        if let Token::Spanned(token) = self {
++            return token.1.first_byte();
+         }
++        self.span_with(proc_macro::Group::span_open, fallback::Group::span_open)
+     }
+ 
+     pub(crate) fn span_close(&self) -> Span {
+-        match self {
+-            Group::Compiler(g) => Span::Compiler(g.span_close()),
+-            Group::Fallback(g) => Span::Fallback(g.span_close()),
++        #[cfg(span_locations)]
++        if let Token::Spanned(token) = self {
++            return token.1.last_byte();
+         }
++        self.span_with(proc_macro::Group::span_close, fallback::Group::span_close)
+     }
+ 
+     pub(crate) fn set_span(&mut self, span: Span) {
+-        match (self, span) {
+-            (Group::Compiler(g), Span::Compiler(s)) => g.set_span(s),
+-            (Group::Fallback(g), Span::Fallback(s)) => g.set_span(s),
+-            (Group::Compiler(_), Span::Fallback(_)) => mismatch(line!()),
+-            (Group::Fallback(_), Span::Compiler(_)) => mismatch(line!()),
++        self.set_span_with(span, proc_macro::Group::set_span, fallback::Group::set_span);
++    }
++
++    pub(crate) fn into_fallback(self) -> Option<fallback::Group> {
++        match self.into_parts().0 {
++            TokenBackend::Compiler(_) => None,
++            TokenBackend::Fallback(group) => Some(group),
+         }
+     }
+ 
+-    fn unwrap_nightly(self) -> proc_macro::Group {
+-        match self {
+-            Group::Compiler(g) => g,
+-            Group::Fallback(_) => mismatch(line!()),
++    fn prepare_for_compiler(self) -> Result<proc_macro::Group, (fallback::Group, Option<Span>)> {
++        let (token, span) = self.into_parts();
++        match token {
++            TokenBackend::Compiler(mut group) => {
++                if let Some(span) = span {
++                    group.set_span(span.into_compiler());
++                }
++                Ok(group)
++            }
++            TokenBackend::Fallback(group) => Err((group, span)),
++        }
++    }
++
++    fn into_compiler(self) -> proc_macro::Group {
++        match self.prepare_for_compiler() {
++            Ok(group) => group,
++            #[cfg(span_locations)]
++            Err((group, span)) => {
++                let delimiter = group.delimiter();
++                let stream = into_compiler_stream(group.into_stream());
++                new_compiler_group(delimiter, stream, span)
++            }
++            #[cfg(not(span_locations))]
++            Err(_) => mismatch(line!()),
+         }
+     }
+ }
+ 
+ impl From<fallback::Group> for Group {
+     fn from(g: fallback::Group) -> Self {
+-        Group::Fallback(g)
++        Group::fallback(g)
+     }
+ }
+ 
+ impl Display for Group {
+     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+-        match self {
+-            Group::Compiler(group) => Display::fmt(group, formatter),
+-            Group::Fallback(group) => Display::fmt(group, formatter),
++        match self.parts().0 {
++            TokenBackend::Compiler(group) => Display::fmt(group, formatter),
++            TokenBackend::Fallback(group) => Display::fmt(group, formatter),
+         }
+     }
+ }
+ 
+ impl Debug for Group {
+     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+-        match self {
+-            Group::Compiler(group) => Debug::fmt(group, formatter),
+-            Group::Fallback(group) => Debug::fmt(group, formatter),
++        let (token, span) = self.parts();
++        if let Some(span) = span {
++            let mut debug = formatter.debug_struct("Group");
++            debug.field("delimiter", &self.delimiter());
++            debug.field("stream", &self.stream());
++            debug_span_field_if_nontrivial(&mut debug, span);
++            return debug.finish();
++        }
++        match token {
++            TokenBackend::Compiler(group) => Debug::fmt(group, formatter),
++            TokenBackend::Fallback(group) => Debug::fmt(group, formatter),
+         }
+     }
+ }
+ 
+-#[derive(Clone)]
+-pub(crate) enum Ident {
+-    Compiler(proc_macro::Ident),
+-    Fallback(fallback::Ident),
+-}
++pub(crate) type Ident = Token<proc_macro::Ident, fallback::Ident>;
+ 
+ impl Ident {
+     #[track_caller]
+     pub(crate) fn new_checked(string: &str, span: Span) -> Self {
+-        match span {
+-            Span::Compiler(s) => Ident::Compiler(proc_macro::Ident::new(string, s)),
+-            Span::Fallback(s) => Ident::Fallback(fallback::Ident::new_checked(string, s)),
++        match span.kind() {
++            SpanKind::Compiler(s) => Ident::compiler(proc_macro::Ident::new(string, s)),
++            SpanKind::Fallback(s) => Ident::fallback(fallback::Ident::new_checked(string, s)),
++            #[cfg(span_locations)]
++            _ => Token::Spanned(Box::new((
++                TokenBackend::Fallback(fallback::Ident::new_checked(
++                    string,
++                    fallback::Span::call_site(),
++                )),
++                span,
++            ))),
+         }
+     }
+ 
+     #[track_caller]
+     pub(crate) fn new_raw_checked(string: &str, span: Span) -> Self {
+-        match span {
+-            Span::Compiler(s) => Ident::Compiler(proc_macro::Ident::new_raw(string, s)),
+-            Span::Fallback(s) => Ident::Fallback(fallback::Ident::new_raw_checked(string, s)),
++        match span.kind() {
++            SpanKind::Compiler(s) => Ident::compiler(proc_macro::Ident::new_raw(string, s)),
++            SpanKind::Fallback(s) => Ident::fallback(fallback::Ident::new_raw_checked(string, s)),
++            #[cfg(span_locations)]
++            _ => Token::Spanned(Box::new((
++                TokenBackend::Fallback(fallback::Ident::new_raw_checked(
++                    string,
++                    fallback::Span::call_site(),
++                )),
++                span,
++            ))),
+         }
+     }
+ 
+     pub(crate) fn span(&self) -> Span {
+-        match self {
+-            Ident::Compiler(t) => Span::Compiler(t.span()),
+-            Ident::Fallback(t) => Span::Fallback(t.span()),
+-        }
++        self.span_with(proc_macro::Ident::span, fallback::Ident::span)
+     }
+ 
+     pub(crate) fn set_span(&mut self, span: Span) {
+-        match (self, span) {
+-            (Ident::Compiler(t), Span::Compiler(s)) => t.set_span(s),
+-            (Ident::Fallback(t), Span::Fallback(s)) => t.set_span(s),
+-            (Ident::Compiler(_), Span::Fallback(_)) => mismatch(line!()),
+-            (Ident::Fallback(_), Span::Compiler(_)) => mismatch(line!()),
+-        }
++        self.set_span_with(span, proc_macro::Ident::set_span, fallback::Ident::set_span);
+     }
+ 
+-    fn unwrap_nightly(self) -> proc_macro::Ident {
+-        match self {
+-            Ident::Compiler(s) => s,
+-            Ident::Fallback(_) => mismatch(line!()),
++    fn into_compiler(self) -> proc_macro::Ident {
++        let (token, span) = self.into_parts();
++        match token {
++            TokenBackend::Compiler(mut ident) => {
++                if let Some(span) = span {
++                    ident.set_span(span.into_compiler());
++                }
++                ident
++            }
++            #[cfg(span_locations)]
++            TokenBackend::Fallback(ident) => {
++                let span = span.map_or_else(proc_macro::Span::call_site, Span::into_compiler);
++                ident.into_compiler(span)
++            }
++            #[cfg(not(span_locations))]
++            TokenBackend::Fallback(_) => mismatch(line!()),
+         }
+     }
+ }
+ 
+ impl From<fallback::Ident> for Ident {
+     fn from(inner: fallback::Ident) -> Self {
+-        Ident::Fallback(inner)
++        Ident::fallback(inner)
+     }
+ }
+ 
+ impl PartialEq for Ident {
+     fn eq(&self, other: &Ident) -> bool {
+-        match (self, other) {
+-            (Ident::Compiler(t), Ident::Compiler(o)) => t.to_string() == o.to_string(),
+-            (Ident::Fallback(t), Ident::Fallback(o)) => t == o,
+-            (Ident::Compiler(_), Ident::Fallback(_)) => mismatch(line!()),
+-            (Ident::Fallback(_), Ident::Compiler(_)) => mismatch(line!()),
++        match (self.parts().0, other.parts().0) {
++            (TokenBackend::Compiler(t), TokenBackend::Compiler(o)) => {
++                t.to_string() == o.to_string()
++            }
++            (TokenBackend::Fallback(t), TokenBackend::Fallback(o)) => t == o,
++            #[cfg(span_locations)]
++            (TokenBackend::Compiler(t), TokenBackend::Fallback(o))
++            | (TokenBackend::Fallback(o), TokenBackend::Compiler(t)) => *o == t.to_string(),
++            #[cfg(not(span_locations))]
++            _ => mismatch(line!()),
+         }
+     }
+ }
+@@ -733,44 +1233,47 @@ where
+ {
+     fn eq(&self, other: &T) -> bool {
+         let other = other.as_ref();
+-        match self {
+-            Ident::Compiler(t) => t.to_string() == other,
+-            Ident::Fallback(t) => t == other,
++        match self.parts().0 {
++            TokenBackend::Compiler(t) => t.to_string() == other,
++            TokenBackend::Fallback(t) => t == other,
+         }
+     }
+ }
+ 
+ impl Display for Ident {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+-        match self {
+-            Ident::Compiler(t) => Display::fmt(t, f),
+-            Ident::Fallback(t) => Display::fmt(t, f),
++        match self.parts().0 {
++            TokenBackend::Compiler(t) => Display::fmt(t, f),
++            TokenBackend::Fallback(t) => Display::fmt(t, f),
+         }
+     }
+ }
+ 
+ impl Debug for Ident {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+-        match self {
+-            Ident::Compiler(t) => Debug::fmt(t, f),
+-            Ident::Fallback(t) => Debug::fmt(t, f),
++        let (token, span) = self.parts();
++        if let Some(span) = span {
++            let mut debug = f.debug_struct("Ident");
++            debug.field("sym", &format_args!("{}", self));
++            debug_span_field_if_nontrivial(&mut debug, span);
++            return debug.finish();
++        }
++        match token {
++            TokenBackend::Compiler(t) => Debug::fmt(t, f),
++            TokenBackend::Fallback(t) => Debug::fmt(t, f),
+         }
+     }
+ }
+ 
+-#[derive(Clone)]
+-pub(crate) enum Literal {
+-    Compiler(proc_macro::Literal),
+-    Fallback(fallback::Literal),
+-}
++pub(crate) type Literal = Token<proc_macro::Literal, fallback::Literal>;
+ 
+ macro_rules! suffixed_numbers {
+     ($($name:ident => $kind:ident,)*) => ($(
+         pub(crate) fn $name(n: $kind) -> Literal {
+             if inside_proc_macro() {
+-                Literal::Compiler(proc_macro::Literal::$name(n))
++                Literal::compiler(proc_macro::Literal::$name(n))
+             } else {
+-                Literal::Fallback(fallback::Literal::$name(n))
++                Literal::fallback(fallback::Literal::$name(n))
+             }
+         }
+     )*)
+@@ -780,9 +1283,9 @@ macro_rules! unsuffixed_integers {
+     ($($name:ident => $kind:ident,)*) => ($(
+         pub(crate) fn $name(n: $kind) -> Literal {
+             if inside_proc_macro() {
+-                Literal::Compiler(proc_macro::Literal::$name(n))
++                Literal::compiler(proc_macro::Literal::$name(n))
+             } else {
+-                Literal::Fallback(fallback::Literal::$name(n))
++                Literal::fallback(fallback::Literal::$name(n))
+             }
+         }
+     )*)
+@@ -792,18 +1295,18 @@ impl Literal {
+     pub(crate) fn from_str_checked(repr: &str) -> Result<Self, LexError> {
+         if inside_proc_macro() {
+             let literal = proc_macro::Literal::from_str_checked(repr)?;
+-            Ok(Literal::Compiler(literal))
++            Ok(Literal::compiler(literal))
+         } else {
+             let literal = fallback::Literal::from_str_checked(repr)?;
+-            Ok(Literal::Fallback(literal))
++            Ok(Literal::fallback(literal))
+         }
+     }
+ 
+     pub(crate) unsafe fn from_str_unchecked(repr: &str) -> Self {
+         if inside_proc_macro() {
+-            Literal::Compiler(proc_macro::Literal::from_str_unchecked(repr))
++            Literal::compiler(proc_macro::Literal::from_str_unchecked(repr))
+         } else {
+-            Literal::Fallback(unsafe { fallback::Literal::from_str_unchecked(repr) })
++            Literal::fallback(unsafe { fallback::Literal::from_str_unchecked(repr) })
+         }
+     }
+ 
+@@ -842,39 +1345,39 @@ impl Literal {
+ 
+     pub(crate) fn f32_unsuffixed(f: f32) -> Literal {
+         if inside_proc_macro() {
+-            Literal::Compiler(proc_macro::Literal::f32_unsuffixed(f))
++            Literal::compiler(proc_macro::Literal::f32_unsuffixed(f))
+         } else {
+-            Literal::Fallback(fallback::Literal::f32_unsuffixed(f))
++            Literal::fallback(fallback::Literal::f32_unsuffixed(f))
+         }
+     }
+ 
+     pub(crate) fn f64_unsuffixed(f: f64) -> Literal {
+         if inside_proc_macro() {
+-            Literal::Compiler(proc_macro::Literal::f64_unsuffixed(f))
++            Literal::compiler(proc_macro::Literal::f64_unsuffixed(f))
+         } else {
+-            Literal::Fallback(fallback::Literal::f64_unsuffixed(f))
++            Literal::fallback(fallback::Literal::f64_unsuffixed(f))
+         }
+     }
+ 
+     pub(crate) fn string(string: &str) -> Literal {
+         if inside_proc_macro() {
+-            Literal::Compiler(proc_macro::Literal::string(string))
++            Literal::compiler(proc_macro::Literal::string(string))
+         } else {
+-            Literal::Fallback(fallback::Literal::string(string))
++            Literal::fallback(fallback::Literal::string(string))
+         }
+     }
+ 
+     pub(crate) fn character(ch: char) -> Literal {
+         if inside_proc_macro() {
+-            Literal::Compiler(proc_macro::Literal::character(ch))
++            Literal::compiler(proc_macro::Literal::character(ch))
+         } else {
+-            Literal::Fallback(fallback::Literal::character(ch))
++            Literal::fallback(fallback::Literal::character(ch))
+         }
+     }
+ 
+     pub(crate) fn byte_character(byte: u8) -> Literal {
+         if inside_proc_macro() {
+-            Literal::Compiler({
++            Literal::compiler({
+                 #[cfg(not(no_literal_byte_character))]
+                 {
+                     proc_macro::Literal::byte_character(byte)
+@@ -887,21 +1390,21 @@ impl Literal {
+                 }
+             })
+         } else {
+-            Literal::Fallback(fallback::Literal::byte_character(byte))
++            Literal::fallback(fallback::Literal::byte_character(byte))
+         }
+     }
+ 
+     pub(crate) fn byte_string(bytes: &[u8]) -> Literal {
+         if inside_proc_macro() {
+-            Literal::Compiler(proc_macro::Literal::byte_string(bytes))
++            Literal::compiler(proc_macro::Literal::byte_string(bytes))
+         } else {
+-            Literal::Fallback(fallback::Literal::byte_string(bytes))
++            Literal::fallback(fallback::Literal::byte_string(bytes))
+         }
+     }
+ 
+     pub(crate) fn c_string(string: &CStr) -> Literal {
+         if inside_proc_macro() {
+-            Literal::Compiler({
++            Literal::compiler({
+                 #[cfg(not(no_literal_c_string))]
+                 {
+                     proc_macro::Literal::c_string(string)
+@@ -914,64 +1417,121 @@ impl Literal {
+                 }
+             })
+         } else {
+-            Literal::Fallback(fallback::Literal::c_string(string))
++            Literal::fallback(fallback::Literal::c_string(string))
+         }
+     }
+ 
+     pub(crate) fn span(&self) -> Span {
+-        match self {
+-            Literal::Compiler(lit) => Span::Compiler(lit.span()),
+-            Literal::Fallback(lit) => Span::Fallback(lit.span()),
+-        }
++        self.span_with(proc_macro::Literal::span, fallback::Literal::span)
+     }
+ 
+     pub(crate) fn set_span(&mut self, span: Span) {
+-        match (self, span) {
+-            (Literal::Compiler(lit), Span::Compiler(s)) => lit.set_span(s),
+-            (Literal::Fallback(lit), Span::Fallback(s)) => lit.set_span(s),
+-            (Literal::Compiler(_), Span::Fallback(_)) => mismatch(line!()),
+-            (Literal::Fallback(_), Span::Compiler(_)) => mismatch(line!()),
+-        }
++        self.set_span_with(
++            span,
++            proc_macro::Literal::set_span,
++            fallback::Literal::set_span,
++        );
+     }
+ 
+     pub(crate) fn subspan<R: RangeBounds<usize>>(&self, range: R) -> Option<Span> {
+-        match self {
++        let (token, span) = self.parts();
++        #[cfg(span_locations)]
++        if let Some(span) = span {
++            return match span.location() {
++                SpanLocation::Fallback(location) => {
++                    Some(span.with_location(SpanLocation::Fallback(location.subspan(range)?)))
++                }
++                SpanLocation::Compiler(_) => {
++                    #[cfg(proc_macro_span)]
++                    {
++                        let proc_macro::TokenTree::Literal(lit) = self.clone().into_compiler()
++                        else {
++                            return None;
++                        };
++                        let location = proc_macro_span::subspan(&lit, range)?;
++                        Some(span.with_location(SpanLocation::Compiler(location)))
++                    }
++                    #[cfg(not(proc_macro_span))]
++                    None
++                }
++            };
++        }
++        #[cfg(not(span_locations))]
++        let _ = span;
++        match token {
+             #[cfg(proc_macro_span)]
+-            Literal::Compiler(lit) => proc_macro_span::subspan(lit, range).map(Span::Compiler),
++            TokenBackend::Compiler(lit) => proc_macro_span::subspan(lit, range).map(Span::from),
+             #[cfg(not(proc_macro_span))]
+-            Literal::Compiler(_lit) => None,
+-            Literal::Fallback(lit) => lit.subspan(range).map(Span::Fallback),
++            TokenBackend::Compiler(_) => None,
++            TokenBackend::Fallback(lit) => lit.subspan(range).map(Span::from),
+         }
+     }
+ 
+-    fn unwrap_nightly(self) -> proc_macro::Literal {
+-        match self {
+-            Literal::Compiler(s) => s,
+-            Literal::Fallback(_) => mismatch(line!()),
++    pub(crate) fn strip_minus(&mut self) -> bool {
++        #[cfg(span_locations)]
++        let token = match self {
++            Token::Inline(token) => token,
++            Token::Spanned(token) => &mut token.0,
++        };
++        #[cfg(not(span_locations))]
++        let Token::Inline(token) = self;
++        match token {
++            TokenBackend::Compiler(_) => false,
++            TokenBackend::Fallback(lit) => lit.strip_minus(),
++        }
++    }
++
++    fn into_compiler(self) -> proc_macro::TokenTree {
++        let (token, span) = self.into_parts();
++        let mut token = match token {
++            TokenBackend::Compiler(lit) => proc_macro::TokenTree::Literal(lit),
++            #[cfg(span_locations)]
++            TokenBackend::Fallback(lit) if lit.repr == crate::parse::ERROR => {
++                // Rustc's printed error marker parses as an empty group.
++                new_compiler_group(Delimiter::Parenthesis, proc_macro::TokenStream::new(), None)
++                    .into()
++            }
++            #[cfg(span_locations)]
++            TokenBackend::Fallback(lit) => {
++                proc_macro::Literal::from_str_unchecked(&lit.repr).into()
++            }
++            #[cfg(not(span_locations))]
++            TokenBackend::Fallback(_) => mismatch(line!()),
++        };
++        if let Some(span) = span {
++            token.set_span(span.into_compiler());
+         }
++        token
+     }
+ }
+ 
+ impl From<fallback::Literal> for Literal {
+     fn from(s: fallback::Literal) -> Self {
+-        Literal::Fallback(s)
++        Literal::fallback(s)
+     }
+ }
+ 
+ impl Display for Literal {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+-        match self {
+-            Literal::Compiler(t) => Display::fmt(t, f),
+-            Literal::Fallback(t) => Display::fmt(t, f),
++        match self.parts().0 {
++            TokenBackend::Compiler(t) => Display::fmt(t, f),
++            TokenBackend::Fallback(t) => Display::fmt(t, f),
+         }
+     }
+ }
+ 
+ impl Debug for Literal {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+-        match self {
+-            Literal::Compiler(t) => Debug::fmt(t, f),
+-            Literal::Fallback(t) => Debug::fmt(t, f),
++        let (token, span) = self.parts();
++        if let Some(span) = span {
++            let mut debug = f.debug_struct("Literal");
++            debug.field("lit", &format_args!("{}", self));
++            debug_span_field_if_nontrivial(&mut debug, span);
++            return debug.finish();
++        }
++        match token {
++            TokenBackend::Compiler(t) => Debug::fmt(t, f),
++            TokenBackend::Fallback(t) => Debug::fmt(t, f),
+         }
+     }
+ }

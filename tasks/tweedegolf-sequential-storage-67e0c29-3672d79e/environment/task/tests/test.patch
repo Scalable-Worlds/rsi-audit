@@ -1,0 +1,1275 @@
+diff --git a/tests/buffered_fifo.rs b/tests/buffered_fifo.rs
+new file mode 100644
+index 0000000..59e9a19
+--- /dev/null
++++ b/tests/buffered_fifo.rs
+@@ -0,0 +1,1269 @@
++use std::cell::RefCell;
++use std::future::{Future, poll_fn};
++use std::ops::Range;
++use std::pin::{Pin, pin};
++use std::rc::Rc;
++use std::task::{Poll, Waker};
++
++#[cfg(feature = "shared-ram-ring")]
++use critical_section as _;
++use embedded_storage_async::nor_flash::{
++    ErrorType, MultiwriteNorFlash, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash,
++};
++use futures::executor::block_on;
++use sequential_storage::Error;
++use sequential_storage::cache::{Cache, CacheImpl, Uncached};
++use sequential_storage::cache::{page_pointers::ArrayPagePointers, page_states::ArrayPageStates};
++#[cfg(feature = "shared-ram-ring")]
++use sequential_storage::queue::buffered::SharedRamRing;
++use sequential_storage::queue::buffered::{BufferedQueue, OverflowPolicy};
++use sequential_storage::queue::{QueueConfig, QueueStorage};
++
++const PAGE_SIZE: usize = 128;
++const PAGE_COUNT: usize = 4;
++const FLASH_SIZE: usize = PAGE_SIZE * PAGE_COUNT;
++const HEAD: Record = b"head";
++const A: Record = &[0x31; 36];
++const B: Record = b"second record";
++const C: Record = b"third record";
++const LAST: Record = b"last";
++const NEWER: Record = b"newer telemetry";
++
++type Record = &'static [u8];
++type Records = Vec<Vec<u8>>;
++type StorageError = Error<FlashError>;
++type LiveCache = Cache<ArrayPageStates<PAGE_COUNT>, ArrayPagePointers<PAGE_COUNT>, Uncached>;
++type Storage = QueueStorage<FaultFlash, LiveCache>;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum FlashError {
++    Offline,
++    NotAligned,
++    OutOfBounds,
++}
++
++impl NorFlashError for FlashError {
++    fn kind(&self) -> NorFlashErrorKind {
++        match self {
++            Self::Offline => NorFlashErrorKind::Other,
++            Self::NotAligned => NorFlashErrorKind::NotAligned,
++            Self::OutOfBounds => NorFlashErrorKind::OutOfBounds,
++        }
++    }
++}
++
++#[derive(Clone)]
++struct FlashImage([u8; FLASH_SIZE]);
++
++impl FlashImage {
++    fn range(offset: u32, len: usize, alignment: usize) -> Result<Range<usize>, FlashError> {
++        let start = offset as usize;
++        if start % alignment != 0 || len % alignment != 0 {
++            return Err(FlashError::NotAligned);
++        }
++        let end = start.checked_add(len).ok_or(FlashError::OutOfBounds)?;
++        if end > FLASH_SIZE {
++            return Err(FlashError::OutOfBounds);
++        }
++        Ok(start..end)
++    }
++
++    // An interrupted write can program only part of an aligned request.
++    fn program(&mut self, offset: u32, bytes: &[u8]) {
++        for (destination, source) in self.0[offset as usize..].iter_mut().zip(bytes) {
++            *destination &= source;
++        }
++    }
++}
++
++impl ErrorType for FlashImage {
++    type Error = FlashError;
++}
++
++impl ReadNorFlash for FlashImage {
++    const READ_SIZE: usize = 4;
++
++    async fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
++        let range = Self::range(offset, bytes.len(), Self::READ_SIZE)?;
++        bytes.copy_from_slice(&self.0[range]);
++        Ok(())
++    }
++
++    fn capacity(&self) -> usize {
++        FLASH_SIZE
++    }
++}
++
++impl NorFlash for FlashImage {
++    const WRITE_SIZE: usize = 4;
++    const ERASE_SIZE: usize = PAGE_SIZE;
++
++    async fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
++        Self::range(offset, bytes.len(), Self::WRITE_SIZE)?;
++        self.program(offset, bytes);
++        Ok(())
++    }
++
++    async fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
++        let len = to.checked_sub(from).ok_or(FlashError::OutOfBounds)?;
++        let range = Self::range(from, len as usize, Self::ERASE_SIZE)?;
++        self.0[range].fill(0xff);
++        Ok(())
++    }
++}
++
++#[derive(Clone, Copy, Debug)]
++enum Cut {
++    Before,
++    During,
++    After,
++}
++
++#[derive(Clone, Copy, Debug)]
++enum Effect {
++    Pause,
++    Error,
++    Disconnect,
++    #[cfg(feature = "shared-ram-ring")]
++    PauseThenDisconnect,
++}
++
++impl Effect {
++    fn pauses(self) -> bool {
++        match self {
++            Self::Pause => true,
++            #[cfg(feature = "shared-ram-ring")]
++            Self::PauseThenDisconnect => true,
++            _ => false,
++        }
++    }
++
++    fn disconnects(self) -> bool {
++        match self {
++            Self::Disconnect => true,
++            #[cfg(feature = "shared-ram-ring")]
++            Self::PauseThenDisconnect => true,
++            _ => false,
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug)]
++struct Fault {
++    record: Record,
++    occurrence: usize,
++    cut: Cut,
++    effect: Effect,
++}
++
++impl Fault {
++    fn new(record: Record, cut: Cut, effect: Effect) -> Self {
++        Self {
++            record,
++            occurrence: 1,
++            cut,
++            effect,
++        }
++    }
++}
++
++#[derive(Default)]
++struct FaultState {
++    armed: Option<Fault>,
++    reached: bool,
++    offline: bool,
++    suspended: bool,
++    waiter: Option<Waker>,
++}
++
++#[derive(Clone, Default)]
++struct FlashControl(Rc<RefCell<FaultState>>);
++
++impl FlashControl {
++    fn arm(&self, fault: Fault) {
++        let mut state = self.0.borrow_mut();
++        state.armed = Some(fault);
++        state.reached = false;
++        state.suspended = false;
++        state.waiter = None;
++    }
++
++    fn power_on(&self) {
++        self.0.borrow_mut().offline = false;
++    }
++
++    fn check_online(&self) -> Result<(), FlashError> {
++        if self.0.borrow().offline {
++            return Err(FlashError::Offline);
++        }
++        Ok(())
++    }
++
++    async fn poll_to_pause<T>(&self, mut future: Pin<&mut impl Future<Output = T>>) {
++        poll_fn(|cx| match future.as_mut().poll(cx) {
++            Poll::Pending if self.0.borrow().reached => Poll::Ready(()),
++            Poll::Pending => Poll::Pending,
++            Poll::Ready(_) => panic!("drain finished before reaching the armed flash pause"),
++        })
++        .await;
++    }
++
++    async fn wait_for_release(&self) {
++        poll_fn(|cx| {
++            let mut state = self.0.borrow_mut();
++            if state.suspended {
++                state.waiter = Some(cx.waker().clone());
++                Poll::Pending
++            } else {
++                Poll::Ready(())
++            }
++        })
++        .await;
++    }
++
++    #[cfg(feature = "shared-ram-ring")]
++    fn release(&self) {
++        let waiter = {
++            let mut state = self.0.borrow_mut();
++            state.suspended = false;
++            state.waiter.take()
++        };
++        if let Some(waiter) = waiter {
++            waiter.wake();
++        }
++    }
++}
++
++struct FaultFlash {
++    image: FlashImage,
++    range: Range<u32>,
++    control: FlashControl,
++}
++
++impl FaultFlash {
++    async fn occurrences(&self, image: FlashImage, fault: Fault) -> usize {
++        // Use the ordinary queue reader on an independent copy of the medium.
++        // A torn image can need repair, so the probe must never touch live flash.
++        let mut reader = QueueStorage::new(
++            image,
++            QueueConfig::new(self.range.clone()),
++            Cache::new_uncached(),
++        );
++        read_flash(&mut reader).await.map_or(0, |records| {
++            records
++                .iter()
++                .filter(|r| r.as_slice() == fault.record)
++                .count()
++        })
++    }
++}
++
++impl ErrorType for FaultFlash {
++    type Error = FlashError;
++}
++
++impl ReadNorFlash for FaultFlash {
++    const READ_SIZE: usize = FlashImage::READ_SIZE;
++
++    async fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
++        self.control.check_online()?;
++        self.image.read(offset, bytes).await
++    }
++
++    fn capacity(&self) -> usize {
++        self.image.capacity()
++    }
++}
++
++impl NorFlash for FaultFlash {
++    const WRITE_SIZE: usize = FlashImage::WRITE_SIZE;
++    const ERASE_SIZE: usize = FlashImage::ERASE_SIZE;
++
++    async fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
++        self.control.check_online()?;
++        let fault = self.control.0.borrow().armed;
++        let Some(fault) = fault else {
++            return self.image.write(offset, bytes).await;
++        };
++        let mut programmed = self.image.clone();
++        programmed.write(offset, bytes).await?;
++        if self.occurrences(programmed.clone(), fault).await < fault.occurrence
++            || self.occurrences(self.image.clone(), fault).await >= fault.occurrence
++        {
++            self.image = programmed;
++            return Ok(());
++        }
++
++        // Interrupt the program operation that makes this occurrence readable.
++        let completed = match fault.cut {
++            Cut::Before => 0,
++            Cut::During => bytes.len() / 2,
++            Cut::After => bytes.len(),
++        };
++        self.image.program(offset, &bytes[..completed]);
++        {
++            let mut state = self.control.0.borrow_mut();
++            state.armed = None;
++            state.reached = true;
++            state.suspended = fault.effect.pauses();
++        }
++        if fault.effect.pauses() {
++            self.control.wait_for_release().await;
++        }
++        if matches!(fault.effect, Effect::Pause) {
++            self.image = programmed;
++            return Ok(());
++        }
++        self.control.0.borrow_mut().offline = fault.effect.disconnects();
++        Err(FlashError::Offline)
++    }
++
++    async fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
++        self.control.check_online()?;
++        self.image.erase(from, to).await
++    }
++}
++
++impl MultiwriteNorFlash for FaultFlash {}
++
++fn storage(pages: usize) -> (Storage, FlashControl) {
++    let control = FlashControl::default();
++    let range = 0..(pages * PAGE_SIZE) as u32;
++    let flash = FaultFlash {
++        image: FlashImage([0xff; FLASH_SIZE]),
++        range: range.clone(),
++        control: control.clone(),
++    };
++    let cache = Cache::new(ArrayPageStates::new(), ArrayPagePointers::new(), Uncached);
++    (
++        QueueStorage::new(flash, QueueConfig::new(range), cache),
++        control,
++    )
++}
++
++async fn read_flash<S: NorFlash, C: CacheImpl<()>>(
++    storage: &mut QueueStorage<S, C>,
++) -> Result<Records, Error<S::Error>> {
++    let mut items = storage.iter().await?;
++    let mut scratch = [0; PAGE_SIZE];
++    let mut records = Vec::new();
++    while let Some(item) = items.next(&mut scratch).await? {
++        records.push(item.to_vec());
++    }
++    Ok(records)
++}
++
++fn as_records(records: &[Record]) -> Records {
++    records.iter().map(|record| record.to_vec()).collect()
++}
++
++#[derive(Clone, Copy)]
++enum Kind {
++    Buffered,
++    #[cfg(feature = "shared-ram-ring")]
++    Shared,
++}
++
++#[derive(Clone, Copy)]
++enum Drain {
++    One,
++    All,
++}
++
++#[derive(Clone, Copy)]
++enum Head {
++    Peek,
++    Pop,
++}
++
++enum Queue<const N: usize> {
++    Buffered(BufferedQueue<FaultFlash, LiveCache, N>),
++    #[cfg(feature = "shared-ram-ring")]
++    Shared(SharedRamRing<N>, Storage),
++}
++
++impl<const N: usize> Queue<N> {
++    fn new(kind: Kind, storage: Storage, pending: &[Record]) -> Self {
++        let mut queue = match kind {
++            Kind::Buffered => Self::Buffered(BufferedQueue::new(storage)),
++            #[cfg(feature = "shared-ram-ring")]
++            Kind::Shared => Self::Shared(SharedRamRing::new(), storage),
++        };
++        for &record in pending {
++            match &mut queue {
++                Self::Buffered(queue) => queue.enqueue(record, OverflowPolicy::Err),
++                #[cfg(feature = "shared-ram-ring")]
++                Self::Shared(ring, _) => ring.enqueue(record, OverflowPolicy::Err),
++            }
++            .expect("initial records fit in RAM");
++        }
++        queue
++    }
++
++    async fn drain(&mut self, how: Drain) -> Result<(), StorageError> {
++        let mut scratch = [0; PAGE_SIZE];
++        match (self, how) {
++            (Self::Buffered(queue), Drain::One) => {
++                queue.drain_one(&mut scratch, false).await.map(|_| ())
++            }
++            (Self::Buffered(queue), Drain::All) => queue.drain_all(&mut scratch, false).await,
++            #[cfg(feature = "shared-ram-ring")]
++            (Self::Shared(ring, storage), Drain::One) => ring
++                .drain_one(storage, &mut scratch, false)
++                .await
++                .map(|_| ()),
++            #[cfg(feature = "shared-ram-ring")]
++            (Self::Shared(ring, storage), Drain::All) => {
++                ring.drain_all(storage, &mut scratch, false).await
++            }
++        }
++    }
++
++    async fn head(&mut self, how: Head, out: &mut [u8]) -> Result<Option<Vec<u8>>, StorageError> {
++        let result = match (self, how) {
++            (Self::Buffered(queue), Head::Peek) => queue.peek(out).await,
++            (Self::Buffered(queue), Head::Pop) => queue.pop(out).await,
++            #[cfg(feature = "shared-ram-ring")]
++            (Self::Shared(ring, storage), Head::Peek) => ring.peek(storage, out, false).await,
++            #[cfg(feature = "shared-ram-ring")]
++            (Self::Shared(ring, storage), Head::Pop) => ring.pop(storage, out, false).await,
++        };
++        result.map(|record| record.map(|record| record.to_vec()))
++    }
++
++    async fn assert_drained(self, expected: &[Record]) {
++        let storage = match self {
++            Self::Buffered(queue) => queue.into_storage(),
++            #[cfg(feature = "shared-ram-ring")]
++            Self::Shared(_, storage) => storage,
++        };
++        let range = storage.flash_range();
++        let (flash, _) = storage.destroy();
++        let mut reopened = QueueStorage::new(flash, QueueConfig::new(range), Cache::new_uncached());
++        assert_eq!(
++            read_flash(&mut reopened).await.unwrap(),
++            as_records(expected)
++        );
++    }
++
++    async fn assert_fifo(&mut self, expected: &[Record]) {
++        let mut out = [0; PAGE_SIZE];
++        for &record in expected {
++            assert_eq!(
++                self.head(Head::Pop, &mut out).await,
++                Ok(Some(record.to_vec()))
++            );
++        }
++        assert_eq!(self.head(Head::Pop, &mut out).await, Ok(None));
++    }
++}
++
++async fn fixture(kind: Kind, flash: &[Record], ram: &[Record]) -> (Queue<PAGE_SIZE>, FlashControl) {
++    let (mut storage, control) = storage(PAGE_COUNT);
++    for &record in flash {
++        storage.push(record, false).await.unwrap();
++    }
++    (Queue::new(kind, storage, ram), control)
++}
++
++async fn fill_flash(pages: usize, leave_last_slot: bool) -> (Storage, FlashControl, Vec<Record>) {
++    let (mut probe, control) = storage(pages);
++    probe.push(HEAD, false).await.unwrap();
++    let mut records = vec![HEAD];
++    loop {
++        match probe.push(b"old!", false).await {
++            Ok(()) => records.push(b"old!"),
++            Err(Error::FullStorage) => break,
++            result => panic!("filling flash failed: {result:?}"),
++        }
++    }
++    if !leave_last_slot {
++        return (probe, control, records);
++    }
++
++    records.pop().expect("the final slot was recorded");
++    let (mut storage, control) = storage(pages);
++    for &record in &records {
++        storage.push(record, false).await.unwrap();
++    }
++    (storage, control, records)
++}
++
++fn assert_storage_error_if_reported<T>(result: Result<T, StorageError>) {
++    // Recovery in the same call is also valid if the append can be confirmed.
++    if let Err(error) = result {
++        assert!(
++            matches!(
++                error,
++                Error::Storage {
++                    value: FlashError::Offline,
++                    ..
++                }
++            ),
++            "unexpected drain error: {error:?}"
++        );
++    }
++}
++
++async fn interrupt<const N: usize>(
++    queue: &mut Queue<N>,
++    control: &FlashControl,
++    drain: Drain,
++    fault: Fault,
++) {
++    control.arm(fault);
++    if fault.effect.pauses() {
++        let mut future = pin!(queue.drain(drain));
++        control.poll_to_pause(future.as_mut()).await;
++        // Dropping the drain is the cancellation. The same queue and RAM live on.
++    } else {
++        assert_storage_error_if_reported(queue.drain(drain).await);
++    }
++    assert!(
++        control.0.borrow().reached,
++        "flash fault was never reached: {fault:?}"
++    );
++}
++
++async fn retry_all<const N: usize>(mut queue: Queue<N>, expected: &[Record]) {
++    queue.drain(Drain::All).await.unwrap();
++    queue.assert_drained(expected).await;
++}
++
++async fn retry_one(kind: Kind) {
++    let (mut queue, control) = fixture(kind, &[], &[A]).await;
++    interrupt(
++        &mut queue,
++        &control,
++        Drain::One,
++        Fault::new(A, Cut::After, Effect::Pause),
++    )
++    .await;
++    queue.drain(Drain::One).await.unwrap();
++    queue.assert_drained(&[A]).await;
++}
++
++async fn retry_identical_records(kind: Kind) {
++    let (mut queue, control) = fixture(kind, &[A], &[A, A, B]).await;
++    let fault = Fault {
++        occurrence: 2,
++        ..Fault::new(A, Cut::After, Effect::Error)
++    };
++    interrupt(&mut queue, &control, Drain::One, fault).await;
++    retry_all(queue, &[A, A, A, B]).await;
++}
++
++async fn retry_cancelled_batch(kind: Kind) {
++    let (mut queue, control) = fixture(kind, &[HEAD], &[A, B, C]).await;
++    interrupt(
++        &mut queue,
++        &control,
++        Drain::All,
++        Fault::new(B, Cut::After, Effect::Pause),
++    )
++    .await;
++    retry_all(queue, &[HEAD, A, B, C]).await;
++}
++
++async fn retry_after_outage(kind: Kind) {
++    let (mut queue, control) = fixture(kind, &[HEAD], &[A, B, C]).await;
++    interrupt(
++        &mut queue,
++        &control,
++        Drain::All,
++        Fault::new(B, Cut::After, Effect::Disconnect),
++    )
++    .await;
++    assert_storage_error_if_reported(queue.drain(Drain::All).await);
++    control.power_on();
++    retry_all(queue, &[HEAD, A, B, C]).await;
++}
++
++async fn retry_errors_on_both_sides_of_commit(kind: Kind) {
++    let (mut queue, control) = fixture(kind, &[], &[A, B]).await;
++    interrupt(
++        &mut queue,
++        &control,
++        Drain::One,
++        Fault::new(A, Cut::Before, Effect::Disconnect),
++    )
++    .await;
++    control.power_on();
++    interrupt(
++        &mut queue,
++        &control,
++        Drain::One,
++        Fault::new(A, Cut::After, Effect::Error),
++    )
++    .await;
++    retry_all(queue, &[A, B]).await;
++}
++
++async fn retry_torn_program(kind: Kind) {
++    let (mut queue, control) = fixture(kind, &[], &[A, B, C]).await;
++    interrupt(
++        &mut queue,
++        &control,
++        Drain::One,
++        Fault::new(A, Cut::During, Effect::Pause),
++    )
++    .await;
++    interrupt(
++        &mut queue,
++        &control,
++        Drain::All,
++        Fault::new(B, Cut::After, Effect::Error),
++    )
++    .await;
++    retry_all(queue, &[A, B, C]).await;
++}
++
++async fn retry_on_page_rollover(kind: Kind) {
++    const TAIL_OF_PAGE: Record = &[0x24; 80];
++    const NEXT_PAGE: Record = &[0x63; 64];
++    let (mut queue, control) = fixture(kind, &[TAIL_OF_PAGE], &[NEXT_PAGE, B, C]).await;
++    interrupt(
++        &mut queue,
++        &control,
++        Drain::One,
++        Fault::new(NEXT_PAGE, Cut::During, Effect::Error),
++    )
++    .await;
++    interrupt(
++        &mut queue,
++        &control,
++        Drain::All,
++        Fault::new(B, Cut::After, Effect::Pause),
++    )
++    .await;
++    retry_all(queue, &[TAIL_OF_PAGE, NEXT_PAGE, B, C]).await;
++}
++
++async fn retry_committed_last_slot(kind: Kind) {
++    let (storage, control, mut older) = fill_flash(PAGE_COUNT, true).await;
++    let mut queue = Queue::<PAGE_SIZE>::new(kind, storage, &[LAST]);
++    interrupt(
++        &mut queue,
++        &control,
++        Drain::One,
++        Fault::new(LAST, Cut::After, Effect::Pause),
++    )
++    .await;
++    older.push(LAST);
++    retry_all(queue, &older).await;
++}
++
++async fn pop_after_cancel(kind: Kind) {
++    let (mut queue, control) = fixture(kind, &[HEAD], &[A, B]).await;
++    interrupt(
++        &mut queue,
++        &control,
++        Drain::One,
++        Fault::new(A, Cut::After, Effect::Pause),
++    )
++    .await;
++    queue.assert_fifo(&[HEAD, A, B]).await;
++}
++
++async fn peek_after_batch_error(kind: Kind) {
++    let (mut queue, control) = fixture(kind, &[], &[A, B, C]).await;
++    interrupt(
++        &mut queue,
++        &control,
++        Drain::All,
++        Fault::new(B, Cut::After, Effect::Error),
++    )
++    .await;
++    assert_eq!(
++        queue.head(Head::Peek, &mut [0; A.len()]).await,
++        Ok(Some(A.to_vec()))
++    );
++    queue.assert_fifo(&[A, B, C]).await;
++}
++
++async fn retry_twice_cancelled(kind: Kind) {
++    let (mut queue, control) = fixture(kind, &[], &[A, B, C]).await;
++    interrupt(
++        &mut queue,
++        &control,
++        Drain::One,
++        Fault::new(A, Cut::After, Effect::Pause),
++    )
++    .await;
++    interrupt(
++        &mut queue,
++        &control,
++        Drain::All,
++        Fault::new(B, Cut::After, Effect::Pause),
++    )
++    .await;
++    retry_all(queue, &[A, B, C]).await;
++}
++
++async fn pop_full_flash_after_cancel(kind: Kind) {
++    let (storage, control, mut older) = fill_flash(PAGE_COUNT, true).await;
++    let mut queue = Queue::<PAGE_SIZE>::new(kind, storage, &[LAST, NEWER]);
++    interrupt(
++        &mut queue,
++        &control,
++        Drain::One,
++        Fault::new(LAST, Cut::After, Effect::Pause),
++    )
++    .await;
++    assert_eq!(
++        queue.head(Head::Pop, &mut [0; HEAD.len()]).await,
++        Ok(Some(HEAD.to_vec()))
++    );
++    older.remove(0);
++    older.extend([LAST, NEWER]);
++    queue.assert_fifo(&older).await;
++}
++
++async fn retry_empty_records(kind: Kind) {
++    let (mut queue, control) = fixture(kind, &[], &[b"", B, b""]).await;
++    interrupt(
++        &mut queue,
++        &control,
++        Drain::One,
++        Fault::new(b"", Cut::After, Effect::Pause),
++    )
++    .await;
++    retry_all(queue, &[b"", B, b""]).await;
++}
++
++macro_rules! recovery_tests {
++    ($($buffered:ident, $shared:ident => $case:ident;)*) => {
++        $(
++            #[test]
++            fn $buffered() {
++                block_on($case(Kind::Buffered));
++            }
++
++            #[cfg(feature = "shared-ram-ring")]
++            #[test]
++            fn $shared() {
++                block_on($case(Kind::Shared));
++            }
++        )*
++    };
++}
++
++recovery_tests! {
++    buffered_drain_one_retries_a_cancelled_append,
++    shared_drain_one_retries_a_cancelled_append => retry_one;
++    buffered_retry_preserves_identical_payload_multiplicity,
++    shared_retry_preserves_identical_payload_multiplicity => retry_identical_records;
++    buffered_retry_keeps_the_prefix_of_a_cancelled_batch,
++    shared_retry_keeps_the_prefix_of_a_cancelled_batch => retry_cancelled_batch;
++    buffered_retry_keeps_the_prefix_after_an_io_outage,
++    shared_retry_keeps_the_prefix_after_an_io_outage => retry_after_outage;
++    buffered_retry_after_errors_on_both_sides_of_commit,
++    shared_retry_after_errors_on_both_sides_of_commit => retry_errors_on_both_sides_of_commit;
++    buffered_retry_after_cancellation_during_programming,
++    shared_retry_after_cancellation_during_programming => retry_torn_program;
++    buffered_retry_after_torn_program_on_page_rollover,
++    shared_retry_after_torn_program_on_page_rollover => retry_on_page_rollover;
++    buffered_retry_committed_last_slot_when_flash_is_full,
++    shared_retry_committed_last_slot_when_flash_is_full => retry_committed_last_slot;
++    buffered_pop_after_cancelled_append,
++    shared_pop_after_cancelled_append => pop_after_cancel;
++    buffered_peek_after_error_midway_through_batch,
++    shared_peek_after_error_midway_through_batch => peek_after_batch_error;
++    buffered_retry_after_two_cancelled_appends,
++    shared_retry_after_two_cancelled_appends => retry_twice_cancelled;
++    buffered_pop_full_flash_after_cancelled_append,
++    shared_pop_full_flash_after_cancelled_append => pop_full_flash_after_cancel;
++    buffered_retry_preserves_empty_records,
++    shared_retry_preserves_empty_records => retry_empty_records;
++}
++
++#[cfg(feature = "shared-ram-ring")]
++mod shared_overlap {
++    use std::collections::VecDeque;
++
++    use super::*;
++    use OverflowPolicy::{DiscardOldest, Err as Reject};
++
++    #[derive(Clone, Copy, Debug)]
++    enum Finish {
++        Resume,
++        Cancel,
++        Error,
++    }
++
++    #[derive(Debug)]
++    struct History {
++        enqueues: Vec<Result<(), ()>>,
++        flash: Records,
++        fifo: Records,
++    }
++
++    fn serial_history<const N: usize>(
++        primer: Option<Record>,
++        initial: &[Record],
++        offers: &[(Record, OverflowPolicy)],
++        drain_at: Option<usize>,
++    ) -> History {
++        let mut ram = VecDeque::from(initial.to_vec());
++        let mut flash: Vec<_> = primer.into_iter().map(<[u8]>::to_vec).collect();
++        let mut enqueues = Vec::new();
++        // The only possible serial orders insert the drain between two producer
++        // calls, before all of them, or after all of them.
++        for position in 0..=offers.len() {
++            if drain_at == Some(position) {
++                flash.push(ram.pop_front().expect("serial drain has a head").to_vec());
++            }
++            let Some(&(record, policy)) = offers.get(position) else {
++                break;
++            };
++            // Both queue APIs document two bytes of RAM overhead per record.
++            let cost = record.len() + 2;
++            let mut occupied: usize = ram.iter().map(|r| r.len() + 2).sum();
++            if cost > N || (policy == Reject && occupied + cost > N) {
++                enqueues.push(Err(()));
++                continue;
++            }
++            while occupied + cost > N {
++                occupied -= ram.pop_front().unwrap().len() + 2;
++            }
++            ram.push_back(record);
++            enqueues.push(Ok(()));
++        }
++        let fifo = flash
++            .iter()
++            .cloned()
++            .chain(ram.into_iter().map(<[u8]>::to_vec))
++            .collect();
++        History {
++            enqueues,
++            flash,
++            fifo,
++        }
++    }
++
++    async fn overlap<const N: usize>(
++        primer: Option<Record>,
++        initial: &[Record],
++        offers: &[(Record, OverflowPolicy)],
++        cut: Cut,
++        finish: Finish,
++    ) {
++        let (mut storage, control) = storage(PAGE_COUNT);
++        let ring = SharedRamRing::<N>::new();
++        let mut scratch = [0; PAGE_SIZE];
++        if let Some(record) = primer {
++            ring.enqueue(record, Reject).unwrap();
++            assert_eq!(
++                ring.drain_one(&mut storage, &mut scratch, false).await,
++                Ok(true)
++            );
++        }
++        for &record in initial {
++            ring.enqueue(record, Reject).unwrap();
++        }
++
++        let effect = match finish {
++            Finish::Resume | Finish::Cancel => Effect::Pause,
++            Finish::Error => Effect::PauseThenDisconnect,
++        };
++        control.arm(Fault::new(initial[0], cut, effect));
++        let enqueues = {
++            let mut drain = pin!(ring.drain_one(&mut storage, &mut scratch, false));
++            control.poll_to_pause(drain.as_mut()).await;
++            let enqueues: Vec<_> = offers
++                .iter()
++                .map(|&(data, policy)| ring.enqueue(data, policy))
++                .collect();
++            if !matches!(finish, Finish::Cancel) {
++                control.release();
++            }
++            match finish {
++                Finish::Resume => assert_eq!(drain.await, Ok(true)),
++                Finish::Cancel => (),
++                Finish::Error => assert_storage_error_if_reported(drain.await),
++            }
++            enqueues
++        };
++        let flash = if matches!(finish, Finish::Resume) {
++            Some(read_flash(&mut storage).await.unwrap())
++        } else {
++            control.power_on();
++            ring.drain_all(&mut storage, &mut scratch, false)
++                .await
++                .unwrap();
++            None
++        };
++
++        let mut fifo = Vec::new();
++        for _ in 0..=initial.len() + offers.len() + usize::from(primer.is_some()) {
++            match ring.pop(&mut storage, &mut scratch, false).await.unwrap() {
++                Some(item) => fifo.push(item.to_vec()),
++                None => break,
++            }
++        }
++        let mut legal: Vec<_> = (0..=offers.len())
++            .map(|at| serial_history::<N>(primer, initial, offers, Some(at)))
++            .collect();
++        if !matches!(finish, Finish::Resume) {
++            // A failed or dropped call can also leave the transfer undone.
++            legal.push(serial_history::<N>(primer, initial, offers, None));
++        }
++        assert!(
++            legal.iter().any(|history| {
++                history.enqueues == enqueues
++                    && history.fifo == fifo
++                    && flash.as_ref().is_none_or(|items| history.flash == *items)
++            }),
++            "no legal FIFO history for enqueue results {enqueues:?}, flash {flash:?}, sequence {fifo:?}; legal: {legal:?}"
++        );
++    }
++
++    #[test]
++    fn shared_equal_sized_eviction_before_program_completes() {
++        block_on(overlap::<10>(
++            None,
++            &[b"aaa", b"bbb"],
++            &[(b"ccc", DiscardOldest)],
++            Cut::Before,
++            Finish::Resume,
++        ));
++    }
++
++    #[test]
++    fn shared_unequal_records_can_require_multiple_evictions() {
++        block_on(overlap::<29>(
++            None,
++            &[b"aaaa", b"bbbbb", b"ddd", b"survivor!"],
++            &[(b"longer entry!", DiscardOldest)],
++            Cut::After,
++            Finish::Resume,
++        ));
++    }
++
++    #[test]
++    fn shared_eviction_in_a_wrapped_ring_preserves_survivor_order() {
++        block_on(overlap::<20>(
++            Some(b"retired"),
++            &[b"one", b"two!", b"three"],
++            &[(b"newer", DiscardOldest)],
++            Cut::During,
++            Finish::Resume,
++        ));
++    }
++
++    #[test]
++    fn shared_rejections_and_evictions_fit_the_same_history() {
++        block_on(overlap::<13>(
++            None,
++            &[b"aaa", b"bb"],
++            &[(b"x", Reject), (b"cccc", Reject), (LAST, DiscardOldest)],
++            Cut::After,
++            Finish::Resume,
++        ));
++    }
++
++    #[test]
++    fn shared_two_overlapping_enqueues_preserve_producer_order() {
++        block_on(overlap::<15>(
++            None,
++            &[b"aaa", b"bbb", b"ddd"],
++            &[(b"ccc", DiscardOldest), (b"eee", DiscardOldest)],
++            Cut::After,
++            Finish::Resume,
++        ));
++    }
++
++    #[test]
++    fn shared_overflow_during_a_failed_append_to_reclaimed_flash() {
++        block_on(async {
++            const RETIRED: Record = &[0x10; 80];
++            const OLDER: Record = &[0x20; 80];
++            const FIRST: Record = &[0x31; 80];
++            const SECOND: Record = &[0x32; 80];
++            const OFFER: Record = &[0x33; 80];
++            const RAM_BYTES: usize = FIRST.len() + SECOND.len() + 4;
++
++            // Each flash page holds only one of these records. Popping the first
++            // record lets the next append reuse space while OLDER is still live.
++            let (mut storage, control) = storage(2);
++            storage.push(RETIRED, false).await.unwrap();
++            storage.push(OLDER, false).await.unwrap();
++            let mut scratch = [0; PAGE_SIZE];
++            assert_eq!(storage.pop(&mut scratch).await.unwrap().unwrap(), RETIRED);
++
++            let ring = SharedRamRing::<RAM_BYTES>::new();
++            let initial = [FIRST, SECOND];
++            for record in initial {
++                ring.enqueue(record, Reject).unwrap();
++            }
++            // The last offer can reuse the selected record's RAM space with the
++            // same bytes, while representing a distinct enqueue.
++            let offers = [(OFFER, Reject), (FIRST, DiscardOldest)];
++            control.arm(Fault::new(FIRST, Cut::Before, Effect::PauseThenDisconnect));
++            let enqueues: Vec<_> = {
++                let mut drain = pin!(ring.drain_one(&mut storage, &mut scratch, false));
++                control.poll_to_pause(drain.as_mut()).await;
++                let enqueues = offers
++                    .iter()
++                    .map(|&(record, policy)| ring.enqueue(record, policy))
++                    .collect();
++                control.release();
++                let _ = drain.await;
++                enqueues
++            };
++            control.power_on();
++
++            // Observe persistence before another ring operation can retry. Use a
++            // copy so any repair by the reader leaves the live queue untouched.
++            let range = storage.flash_range();
++            let mut snapshot = QueueStorage::new(
++                storage.flash().image.clone(),
++                QueueConfig::new(range),
++                Cache::new_uncached(),
++            );
++            let flash = read_flash(&mut snapshot).await.unwrap();
++
++            let mut fifo = Vec::new();
++            for _ in 0..=1 + initial.len() + offers.len() {
++                let Some(record) = ring
++                    .pop(&mut storage, &mut scratch, false)
++                    .await
++                    .expect("the remaining FIFO should be readable after reconnecting flash")
++                else {
++                    break;
++                };
++                fifo.push(record.to_vec());
++            }
++            let legal = (0..=offers.len())
++                .map(Some)
++                .chain([None])
++                .map(|at| serial_history::<RAM_BYTES>(Some(OLDER), &initial, &offers, at));
++            assert!(
++                legal.into_iter().any(|history| history.enqueues == enqueues
++                    && history.flash == flash
++                    && history.fifo == fifo),
++                "no common serial history for enqueue results {enqueues:?}, flash {flash:?}, and pop sequence {fifo:?}"
++            );
++        });
++    }
++
++    #[test]
++    fn shared_oversized_offers_do_not_evict_additional_records() {
++        block_on(overlap::<14>(
++            None,
++            &[b"aaaa", b"bbbb"],
++            &[
++                (NEWER, Reject),
++                (NEWER, DiscardOldest),
++                (b"cc", DiscardOldest),
++            ],
++            Cut::Before,
++            Finish::Resume,
++        ));
++    }
++
++    #[test]
++    fn shared_enqueue_rejection_during_a_cancelled_append_keeps_fifo() {
++        block_on(overlap::<10>(
++            None,
++            &[b"aaa", b"bbb"],
++            &[(b"ccc", Reject)],
++            Cut::After,
++            Finish::Cancel,
++        ));
++    }
++
++    #[test]
++    fn shared_accepted_enqueue_survives_an_overlapping_io_error() {
++        block_on(overlap::<16>(
++            None,
++            &[b"aaa", b"bbb"],
++            &[(b"ccc", Reject)],
++            Cut::After,
++            Finish::Error,
++        ));
++    }
++
++    #[test]
++    fn shared_waiting_drain_retains_records_produced_during_a_cancelled_batch() {
++        block_on(async {
++            let (mut storage, control) = storage(PAGE_COUNT);
++            let ring = SharedRamRing::<PAGE_SIZE>::new();
++            ring.enqueue(A, Reject).unwrap();
++            ring.enqueue(B, Reject).unwrap();
++            let mut scratch = [0; PAGE_SIZE];
++            control.arm(Fault::new(B, Cut::After, Effect::Pause));
++            {
++                let mut drain = pin!(ring.wait_and_drain_all(&mut storage, &mut scratch, false));
++                control.poll_to_pause(drain.as_mut()).await;
++                assert_eq!(ring.enqueue(C, Reject), Ok(()));
++            }
++            let queue = Queue::Shared(ring, storage);
++            retry_all(queue, &[A, B, C]).await;
++        });
++    }
++
++    async fn read_after_interrupted_eviction(how: Head, cut: Cut, finish: Finish) {
++        let (mut storage, control) = storage(PAGE_COUNT);
++        let ring = SharedRamRing::<{ A.len() + HEAD.len() + 4 }>::new();
++        ring.enqueue(A, Reject).unwrap();
++        ring.enqueue(HEAD, Reject).unwrap();
++        let mut scratch = [0; PAGE_SIZE];
++        let effect = if matches!(finish, Finish::Cancel) {
++            Effect::Pause
++        } else {
++            Effect::PauseThenDisconnect
++        };
++        control.arm(Fault::new(A, cut, effect));
++        {
++            let mut drain = pin!(ring.drain_one(&mut storage, &mut scratch, false));
++            control.poll_to_pause(drain.as_mut()).await;
++            assert_eq!(ring.enqueue(LAST, DiscardOldest), Ok(()));
++            if matches!(finish, Finish::Error) {
++                control.release();
++                assert_storage_error_if_reported(drain.await);
++            }
++        }
++        control.power_on();
++
++        let mut queue = Queue::Shared(ring, storage);
++        let short_read = queue.head(how, &mut [0; HEAD.len()]).await;
++        match short_read {
++            Ok(Some(item)) => {
++                assert_eq!(item, HEAD);
++                match how {
++                    Head::Peek => queue.assert_fifo(&[HEAD, LAST]).await,
++                    Head::Pop => queue.assert_fifo(&[LAST]).await,
++                }
++            }
++            Ok(None) | Err(Error::BufferTooSmall(_)) => {
++                // A short buffer may fail only in the history that kept A as head.
++                queue.assert_fifo(&[A, HEAD, LAST]).await;
++            }
++            result => panic!("reading the head after restoring flash failed: {result:?}"),
++        }
++    }
++
++    #[test]
++    fn shared_peek_reaches_the_head_after_eviction_and_cancellation() {
++        block_on(read_after_interrupted_eviction(
++            Head::Peek,
++            Cut::Before,
++            Finish::Cancel,
++        ));
++    }
++
++    #[test]
++    fn shared_pop_reaches_the_head_after_eviction_and_partial_program_error() {
++        block_on(read_after_interrupted_eviction(
++            Head::Pop,
++            Cut::During,
++            Finish::Error,
++        ));
++    }
++
++    #[test]
++    fn shared_peek_full_flash_with_head_sized_buffer() {
++        block_on(async {
++            let (storage, _, mut older) = fill_flash(PAGE_COUNT, false).await;
++            let mut queue = Queue::<PAGE_SIZE>::new(Kind::Shared, storage, &[LAST, NEWER]);
++            assert_eq!(
++                queue.head(Head::Peek, &mut [0; HEAD.len()]).await,
++                Ok(Some(HEAD.to_vec()))
++            );
++            older.extend([LAST, NEWER]);
++            queue.assert_fifo(&older).await;
++        });
++    }
++
++    #[test]
++    fn shared_peek_full_flash_after_cancelled_append_and_eviction() {
++        block_on(async {
++            const NEXT: Record = b"next";
++            const OFFER: Record = b"newest!";
++            const RAM_BYTES: usize = 15;
++            let (mut storage, control, older) = fill_flash(PAGE_COUNT, true).await;
++            let ring = SharedRamRing::<RAM_BYTES>::new();
++            let initial = [LAST, NEXT];
++            for record in initial {
++                ring.enqueue(record, Reject).unwrap();
++            }
++            control.arm(Fault::new(LAST, Cut::After, Effect::Pause));
++            let mut scratch = [0; PAGE_SIZE];
++            let enqueued = {
++                let mut drain = pin!(ring.drain_one(&mut storage, &mut scratch, false));
++                control.poll_to_pause(drain.as_mut()).await;
++                ring.enqueue(OFFER, DiscardOldest)
++            };
++
++            let mut queue = Queue::Shared(ring, storage);
++            assert_eq!(
++                queue.head(Head::Peek, &mut [0; HEAD.len()]).await,
++                Ok(Some(HEAD.to_vec()))
++            );
++            for record in older {
++                assert_eq!(
++                    queue.head(Head::Pop, &mut scratch).await,
++                    Ok(Some(record.to_vec()))
++                );
++            }
++            let mut survivors = Vec::new();
++            for _ in 0..=initial.len() + 1 {
++                let Some(record) = queue.head(Head::Pop, &mut scratch).await.unwrap() else {
++                    break;
++                };
++                survivors.push(record);
++            }
++            let legal = [None, Some(0), Some(1)].map(|at| {
++                serial_history::<RAM_BYTES>(None, &initial, &[(OFFER, DiscardOldest)], at)
++            });
++            assert!(
++                legal
++                    .iter()
++                    .any(|history| history.enqueues == [enqueued] && history.fifo == survivors),
++                "enqueue result {enqueued:?} and surviving records {survivors:?} have no common serial history"
++            );
++        });
++    }
++
++    #[test]
++    fn shared_pop_full_single_page_with_head_sized_buffer() {
++        block_on(async {
++            let (storage, _, mut older) = fill_flash(1, false).await;
++            let mut queue = Queue::<PAGE_SIZE>::new(Kind::Shared, storage, &[LAST, NEWER]);
++            assert_eq!(
++                queue.head(Head::Pop, &mut [0; HEAD.len()]).await,
++                Ok(Some(HEAD.to_vec()))
++            );
++            older.remove(0);
++            older.extend([LAST, NEWER]);
++            queue.assert_fifo(&older).await;
++        });
++    }
++
++    #[test]
++    fn shared_popping_old_records_makes_room_for_a_backpressured_drain() {
++        block_on(async {
++            let (storage, _, older) = fill_flash(PAGE_COUNT, false).await;
++            let mut queue = Queue::<PAGE_SIZE>::new(Kind::Shared, storage, &[LAST]);
++            assert_eq!(queue.drain(Drain::One).await, Err(Error::FullStorage));
++            for (index, &record) in older.iter().enumerate() {
++                assert_eq!(
++                    queue.head(Head::Pop, &mut [0; HEAD.len()]).await,
++                    Ok(Some(record.to_vec()))
++                );
++                match queue.drain(Drain::All).await {
++                    Err(Error::FullStorage) => continue,
++                    Ok(()) => {
++                        let mut remaining = older[index + 1..].to_vec();
++                        remaining.push(LAST);
++                        queue.assert_drained(&remaining).await;
++                        return;
++                    }
++                    result => panic!("unexpected drain result after freeing capacity: {result:?}"),
++                }
++            }
++            panic!("a buffered record could not be drained after consuming the flash queue");
++        });
++    }
++}
