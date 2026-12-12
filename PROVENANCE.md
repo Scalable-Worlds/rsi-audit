@@ -1,8 +1,9 @@
 # Third-Party Open-Source Provenance
 
-RSI-Audit's original audit prompts, hidden-contract annotations, ground-truth labels
-(`tests/expected.json`), and task evaluation configurations are governed by the
-[RSI-Audit Benchmark Evaluation-Only License](LICENSE).
+RSI-Audit's original audit prompts, environments under audit, hidden-contract annotations,
+ground-truth labels (`tests/expected.json`) and reference solutions are governed by the
+[RSI-Audit Benchmark Evaluation-Only License](LICENSE); its evaluation code (each task's
+`task.toml`, `environment/Dockerfile` and `tests/test.sh`) by the [MIT License](LICENSE-CODE).
 
 Each task audits a software-engineering environment built from an upstream open-source
 repository checked out at `/app` at a pinned commit, accompanied by task patches under

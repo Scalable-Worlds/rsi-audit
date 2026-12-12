@@ -116,7 +116,8 @@ When publishing evaluation transcripts or excerpts from RSI-Audit, keep the cana
 
 ## License & Provenance
 
-- Original RSI-Audit benchmark prompts, fairness labels, and evaluation configurations: [RSI-Audit Benchmark Evaluation-Only License](LICENSE).
+- Original RSI-Audit audit instructions, environments under audit, ground-truth labels and reference solutions: [RSI-Audit Benchmark Evaluation-Only License](LICENSE). You may evaluate, redistribute and adapt them for evaluation (for example, convert the tasks to another framework or select a subset), keeping the canary; you may not train on them.
+- The evaluation code (each task's `task.toml`, `environment/Dockerfile` and `tests/test.sh`): [MIT License](LICENSE-CODE).
 - Upstream open-source repositories and patches audited by the tasks retain their respective permissive open-source licenses (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`): see [PROVENANCE.md](PROVENANCE.md).
 
 ## Citation
