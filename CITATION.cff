@@ -3,13 +3,13 @@ message: "If you use RSI-Audit in your research or evaluations, please cite our 
 title: "RSI-Audit"
 type: dataset
 date-released: "2026-12-13"
-url: "https://scalableworlds.ai/research/rsi-audit"
+url: "https://scalableworlds.ai/research/rsi-audit/"
 repository-code: "https://github.com/Scalable-Worlds/rsi-audit"
 authors:
   - name: "Scalable Worlds"
     email: "contact@scalableworlds.ai"
 preferred-citation:
-  type: report
+  type: generic
   title: "RSI-Audit: Measuring Frontier Agents on Auditing RL Environments for Recursive Self-Improvement"
   authors:
     - family-names: "Shi"
@@ -32,6 +32,4 @@ preferred-citation:
       given-names: "Xingdi"
   year: 2026
   month: 12
-  institution:
-    name: "Scalable Worlds"
-  url: "https://scalableworlds.ai/research/rsi-audit"
+  url: "https://scalableworlds.ai/research/rsi-audit/paper.pdf"
