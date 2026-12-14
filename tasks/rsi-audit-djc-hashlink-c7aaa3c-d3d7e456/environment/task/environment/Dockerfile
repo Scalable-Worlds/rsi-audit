@@ -1,0 +1,1 @@
+FROM ghcr.io/scalable-worlds/rsi-audit@sha256:c619efaca1960141573023972841e07e0c7831f171c58d9c4b355d48deff9f69

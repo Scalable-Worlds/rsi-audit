@@ -1,0 +1,1369 @@
+diff --git a/src/linked_hash_map.rs b/src/linked_hash_map.rs
+index 03c94a4..a1f9079 100644
+--- a/src/linked_hash_map.rs
++++ b/src/linked_hash_map.rs
+@@ -11,7 +11,7 @@ use core::{
+     ptr::{self, NonNull},
+ };
+ 
+-use alloc::boxed::Box;
++use alloc::alloc::{alloc, dealloc, handle_alloc_error};
+ use hashbrown::hash_table::{self, HashTable};
+ 
+ use crate::DefaultHashBuilder;
+@@ -37,38 +37,23 @@ pub enum TryReserveError {
+ ///   that method might replace an entry, that method will *also move that existing entry to the
+ ///   back*.
+ pub struct LinkedHashMap<K, V, S = DefaultHashBuilder> {
+-    table: HashTable<NonNull<Node<K, V>>>,
++    table: NodeTable<K, V>,
+     // We always need to keep our custom hash builder outside of the HashTable, because it doesn't
+     // know how to do any hashing itself.
+     hash_builder: S,
+-    // Circular linked list of nodes.  If `values` is non-null, it will point to a "guard node"
+-    // which will never have an initialized key or value, `values.prev` will contain the last key /
+-    // value in the list, `values.next` will contain the first key / value in the list.
+-    values: Option<NonNull<Node<K, V>>>,
+-    // *Singly* linked list of free nodes.  The `prev` pointers in the free list should be assumed
+-    // invalid.
+-    free: Option<NonNull<Node<K, V>>>,
++    nodes: NodeStorage<K, V>,
+ }
+ 
+ impl<K, V> LinkedHashMap<K, V> {
+     #[inline]
+     pub fn new() -> Self {
+-        Self {
+-            hash_builder: DefaultHashBuilder::default(),
+-            table: HashTable::new(),
+-            values: None,
+-            free: None,
+-        }
++        Self::with_hasher(DefaultHashBuilder::default())
+     }
+ 
++    /// Creates a map with room for at least `capacity` entries without allocating on insertion.
+     #[inline]
+     pub fn with_capacity(capacity: usize) -> Self {
+-        Self {
+-            hash_builder: DefaultHashBuilder::default(),
+-            table: HashTable::with_capacity(capacity),
+-            values: None,
+-            free: None,
+-        }
++        Self::with_capacity_and_hasher(capacity, DefaultHashBuilder::default())
+     }
+ }
+ 
+@@ -78,19 +63,16 @@ impl<K, V, S> LinkedHashMap<K, V, S> {
+         Self {
+             hash_builder,
+             table: HashTable::new(),
+-            values: None,
+-            free: None,
++            nodes: NodeStorage::new(),
+         }
+     }
+ 
++    /// Creates a map with room for at least `capacity` entries without allocating on insertion.
+     #[inline]
+     pub fn with_capacity_and_hasher(capacity: usize, hash_builder: S) -> Self {
+-        Self {
+-            hash_builder,
+-            table: HashTable::with_capacity(capacity),
+-            values: None,
+-            free: None,
+-        }
++        let mut map = Self::with_hasher(hash_builder);
++        map.nodes.reserve(&mut map.table, capacity, stored_hash);
++        map
+     }
+ 
+     #[inline]
+@@ -103,19 +85,15 @@ impl<K, V, S> LinkedHashMap<K, V, S> {
+         self.len() == 0
+     }
+ 
++    /// Removes all entries and keeps the allocated storage for reuse.
+     #[inline]
+     pub fn clear(&mut self) {
+-        self.table.clear();
+-        if let Some(values) = self.values {
+-            unsafe {
+-                drop_value_nodes(values);
+-            }
+-        }
++        drop(self.drain());
+     }
+ 
+     #[inline]
+     pub fn iter(&self) -> Iter<'_, K, V> {
+-        let (head, tail) = if let Some(values) = self.values {
++        let (head, tail) = if let Some(values) = self.nodes.guard {
+             unsafe {
+                 let ValueLinks { next, prev } = values.as_ref().links.value;
+                 (next.as_ptr(), prev.as_ptr())
+@@ -134,7 +112,7 @@ impl<K, V, S> LinkedHashMap<K, V, S> {
+ 
+     #[inline]
+     pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
+-        let (head, tail) = if let Some(values) = self.values {
++        let (head, tail) = if let Some(values) = self.nodes.guard {
+             unsafe {
+                 let ValueLinks { next, prev } = values.as_ref().links.value;
+                 (Some(next), Some(prev))
+@@ -151,10 +129,11 @@ impl<K, V, S> LinkedHashMap<K, V, S> {
+         }
+     }
+ 
++    /// Removes all entries and yields them in order, keeping the storage for reuse.
+     #[inline]
+     pub fn drain(&mut self) -> Drain<'_, K, V> {
+         unsafe {
+-            let (head, tail) = if let Some(mut values) = self.values {
++            let (head, tail) = if let Some(mut values) = self.nodes.guard {
+                 let ValueLinks { next, prev } = values.as_ref().links.value;
+                 values.as_mut().links.value = ValueLinks {
+                     next: values,
+@@ -169,7 +148,7 @@ impl<K, V, S> LinkedHashMap<K, V, S> {
+             self.table.clear();
+ 
+             Drain {
+-                free: (&mut self.free).into(),
++                nodes: (&mut self.nodes).into(),
+                 head,
+                 tail,
+                 remaining: len,
+@@ -201,7 +180,7 @@ impl<K, V, S> LinkedHashMap<K, V, S> {
+             return None;
+         }
+         unsafe {
+-            let front = (*self.values.as_ptr()).links.value.next.as_ptr();
++            let front = (*self.nodes.guard.as_ptr()).links.value.next.as_ptr();
+             let (key, value) = (*front).entry_ref();
+             Some((key, value))
+         }
+@@ -213,7 +192,7 @@ impl<K, V, S> LinkedHashMap<K, V, S> {
+             return None;
+         }
+         unsafe {
+-            let back = &*(*self.values.as_ptr()).links.value.prev.as_ptr();
++            let back = &*(*self.nodes.guard.as_ptr()).links.value.prev.as_ptr();
+             let (key, value) = (*back).entry_ref();
+             Some((key, value))
+         }
+@@ -224,10 +203,9 @@ impl<K, V, S> LinkedHashMap<K, V, S> {
+     where
+         F: FnMut(&K, &mut V) -> bool,
+     {
+-        let free = self.free;
+         let mut drop_filtered_values = DropFilteredValues {
+-            free: &mut self.free,
+-            cur_free: free,
++            nodes: &mut self.nodes,
++            pending: None,
+         };
+ 
+         self.table.retain(|&mut node| unsafe {
+@@ -246,9 +224,19 @@ impl<K, V, S> LinkedHashMap<K, V, S> {
+         &self.hash_builder
+     }
+ 
++    /// The number of entries the map can hold without allocating on insertion.
+     #[inline]
+     pub fn capacity(&self) -> usize {
+-        self.table.capacity()
++        self.len() + self.nodes.available
++    }
++
++    pub(crate) fn set_eviction_limit(&mut self, limit: usize) {
++        // If the cache can already hold `limit` entries, prepare the extra slots now.
++        if limit <= self.capacity() {
++            let additional = limit.saturating_add(2).saturating_sub(self.len());
++            self.nodes.reserve(&mut self.table, additional, stored_hash);
++        }
++        self.nodes.eviction_limit = limit;
+     }
+ }
+ 
+@@ -276,14 +264,13 @@ where
+         if self.is_empty() {
+             return None;
+         }
+-        unsafe {
+-            let last_key = (&*(*self.values.as_ptr()).links.value.prev.as_ptr()).key_ref();
+-            let RawEntryMut::Occupied(occu) = self.raw_entry_mut().from_key(last_key) else {
+-                unreachable!("the back entry's key was not found in the hashtable")
+-            };
+-
+-            Some(occu)
+-        }
++        let node = unsafe { (*self.nodes.guard.as_ptr()).links.value.prev };
++        Some(RawOccupiedEntryMut::at(
++            &self.hash_builder,
++            &mut self.nodes,
++            &mut self.table,
++            node,
++        ))
+     }
+ 
+     #[inline]
+@@ -291,14 +278,13 @@ where
+         if self.is_empty() {
+             return None;
+         }
+-        unsafe {
+-            let first_key = (&*((*self.values.as_ptr()).links.value.next.as_ptr())).key_ref();
+-            let RawEntryMut::Occupied(occu) = self.raw_entry_mut().from_key(first_key) else {
+-                unreachable!("the front entry's key was not found in the hashtable")
+-            };
+-
+-            Some(occu)
+-        }
++        let node = unsafe { (*self.nodes.guard.as_ptr()).links.value.next };
++        Some(RawOccupiedEntryMut::at(
++            &self.hash_builder,
++            &mut self.nodes,
++            &mut self.table,
++            node,
++        ))
+     }
+ 
+     #[inline]
+@@ -417,38 +403,12 @@ where
+ 
+     #[inline]
+     pub fn pop_front(&mut self) -> Option<(K, V)> {
+-        if self.is_empty() {
+-            return None;
+-        }
+-        unsafe {
+-            let front = (*self.values.as_ptr()).links.value.next;
+-            let hash = hash_node(&self.hash_builder, front);
+-            match self
+-                .raw_entry_mut()
+-                .from_hash(hash, |k| k.eq(front.as_ref().key_ref()))
+-            {
+-                RawEntryMut::Occupied(occupied) => Some(occupied.remove_entry()),
+-                RawEntryMut::Vacant(_) => None,
+-            }
+-        }
++        self.front_entry().map(RawOccupiedEntryMut::remove_entry)
+     }
+ 
+     #[inline]
+     pub fn pop_back(&mut self) -> Option<(K, V)> {
+-        if self.is_empty() {
+-            return None;
+-        }
+-        unsafe {
+-            let back = (*self.values.as_ptr()).links.value.prev;
+-            let hash = hash_node(&self.hash_builder, back);
+-            match self
+-                .raw_entry_mut()
+-                .from_hash(hash, |k| k.eq(back.as_ref().key_ref()))
+-            {
+-                RawEntryMut::Occupied(occupied) => Some(occupied.remove_entry()),
+-                RawEntryMut::Vacant(_) => None,
+-            }
+-        }
++        self.back_entry().map(RawOccupiedEntryMut::remove_entry)
+     }
+ 
+     /// If an entry with this key exists, move it to the front of the list and return a reference to
+@@ -485,56 +445,67 @@ where
+         }
+     }
+ 
++    /// Reserves space for at least `additional` more entries, including their linked list nodes.
+     #[inline]
+     pub fn reserve(&mut self, additional: usize) {
+-        let hash_builder = &self.hash_builder;
+-        self.table
+-            .reserve(additional, move |&n| unsafe { hash_node(hash_builder, n) });
++        self.nodes.reserve(&mut self.table, additional, stored_hash);
+     }
+ 
++    /// Tries to reserve space for at least `additional` more entries.
+     #[inline]
+     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+-        let hash_builder = &self.hash_builder;
+-        self.table
+-            .try_reserve(additional, move |&n| unsafe { hash_node(hash_builder, n) })
+-            .map_err(|e| match e {
+-                hashbrown::TryReserveError::CapacityOverflow => TryReserveError::CapacityOverflow,
+-                hashbrown::TryReserveError::AllocError { layout } => {
+-                    TryReserveError::AllocError { layout }
+-                }
+-            })
++        self.nodes
++            .try_reserve(&mut self.table, additional, stored_hash)
+     }
+ 
+-    #[inline]
++    /// Shrinks the table and releases storage for unused entries.
+     pub fn shrink_to_fit(&mut self) {
+-        let hash_builder = &self.hash_builder;
+-        unsafe {
+-            self.table
+-                .shrink_to_fit(move |&n| hash_node(hash_builder, n));
+-            drop_free_nodes(self.free.take());
++        let len = self.len();
++        if len != 0 && self.nodes.allocated == len {
++            let buckets = self.table.num_buckets();
++            self.table.shrink_to(index_capacity(len), stored_hash);
++            if self.table.num_buckets() != buckets {
++                self.nodes.table_capacity = self.table.capacity();
++            }
++            return;
++        }
++
++        let mut table = HashTable::new();
++        let mut nodes = NodeStorage::new();
++        nodes.eviction_limit = self.nodes.eviction_limit;
++        nodes.reserve(&mut table, len, stored_hash);
++
++        // Both allocations are complete before moving any entries. The new table is empty
++        // and can index every live node using its stored hash.
++        if let Some(guard) = self.nodes.guard {
++            unsafe {
++                let mut cur = guard.as_ref().links.value.next;
++                while cur != guard {
++                    let node = cur.as_mut();
++                    cur = node.links.value.next;
++                    nodes.insert_reserved(&mut table, None, node.hash, node.take_entry());
++                }
++            }
+         }
++        self.table = table;
++        self.nodes = nodes;
+     }
+ 
+     pub fn retain_with_order<F>(&mut self, mut f: F)
+     where
+         F: FnMut(&K, &mut V) -> bool,
+     {
+-        let free = self.free;
+         let mut drop_filtered_values = DropFilteredValues {
+-            free: &mut self.free,
+-            cur_free: free,
++            nodes: &mut self.nodes,
++            pending: None,
+         };
+ 
+-        if let Some(values) = self.values {
++        if let Some(values) = drop_filtered_values.nodes.guard {
+             unsafe {
+                 let mut cur = values.as_ref().links.value.next;
+                 while cur != values {
+                     let next = cur.as_ref().links.value.next;
+-                    // Compute the hash before invoking the callback. The callback
+-                    // only receives `&K`, but interior mutability could change the
+-                    // key's hash or equality, and this node is stored in the table
+-                    // under its *original* hash.
+-                    let hash = hash_key(&self.hash_builder, (*cur.as_ptr()).key_ref());
++                    let hash = stored_hash(&cur);
+                     let filter = {
+                         let (k, v) = (*cur.as_ptr()).entry_mut();
+                         !f(k, v)
+@@ -556,12 +527,11 @@ where
+ 
+     // Returns the `CursorMut` over the _guard_ node.
+     fn cursor_mut(&mut self) -> CursorMut<'_, K, V, S> {
+-        unsafe { ensure_guard_node(&mut self.values) };
++        self.nodes.ensure_guard();
+         CursorMut {
+-            cur: self.values.as_ptr(),
++            cur: self.nodes.guard.as_ptr(),
+             hash_builder: &self.hash_builder,
+-            free: &mut self.free,
+-            values: &mut self.values,
++            nodes: &mut self.nodes,
+             table: &mut self.table,
+         }
+     }
+@@ -692,13 +662,7 @@ impl<K: Hash + Eq, V: Hash, S: BuildHasher> Hash for LinkedHashMap<K, V, S> {
+ impl<K, V, S> Drop for LinkedHashMap<K, V, S> {
+     #[inline]
+     fn drop(&mut self) {
+-        unsafe {
+-            if let Some(values) = self.values {
+-                drop_value_nodes(values);
+-                let _ = Box::from_raw(values.as_ptr());
+-            }
+-            drop_free_nodes(self.free);
+-        }
++        self.clear();
+     }
+ }
+ 
+@@ -735,6 +699,7 @@ impl<K: Hash + Eq + Clone, V: Clone, S: BuildHasher + Clone> Clone for LinkedHas
+     #[inline]
+     fn clone(&self) -> Self {
+         let mut map = Self::with_hasher(self.hash_builder.clone());
++        map.set_eviction_limit(self.nodes.eviction_limit);
+         map.extend(self.iter().map(|(k, v)| (k.clone(), v.clone())));
+         map
+     }
+@@ -1097,14 +1062,12 @@ where
+         match entry {
+             Ok(occupied) => RawEntryMut::Occupied(RawOccupiedEntryMut {
+                 hash_builder: &self.map.hash_builder,
+-                free: &mut self.map.free,
+-                values: &mut self.map.values,
++                nodes: &mut self.map.nodes,
+                 entry: occupied,
+             }),
+             Err(absent) => RawEntryMut::Vacant(RawVacantEntryMut {
+                 hash_builder: &self.map.hash_builder,
+-                values: &mut self.map.values,
+-                free: &mut self.map.free,
++                nodes: &mut self.map.nodes,
+                 entry: absent,
+             }),
+         }
+@@ -1175,12 +1138,28 @@ impl<'a, K, V, S> RawEntryMut<'a, K, V, S> {
+ 
+ pub struct RawOccupiedEntryMut<'a, K, V, S> {
+     hash_builder: &'a S,
+-    free: &'a mut Option<NonNull<Node<K, V>>>,
+-    values: &'a mut Option<NonNull<Node<K, V>>>,
++    nodes: &'a mut NodeStorage<K, V>,
+     entry: hash_table::OccupiedEntry<'a, NonNull<Node<K, V>>>,
+ }
+ 
+ impl<'a, K, V, S> RawOccupiedEntryMut<'a, K, V, S> {
++    #[inline]
++    fn at(
++        hash_builder: &'a S,
++        nodes: &'a mut NodeStorage<K, V>,
++        table: &'a mut NodeTable<K, V>,
++        node: NonNull<Node<K, V>>,
++    ) -> Self {
++        let entry = table
++            .find_entry(stored_hash(&node), |&candidate| candidate == node)
++            .unwrap_or_else(|_| unreachable!("linked node not found in hash table"));
++        Self {
++            hash_builder,
++            nodes,
++            entry,
++        }
++    }
++
+     #[inline]
+     pub fn key(&self) -> &K {
+         self.get_key_value().0
+@@ -1243,7 +1222,7 @@ impl<'a, K, V, S> RawOccupiedEntryMut<'a, K, V, S> {
+         unsafe {
+             let node = *self.entry.get_mut();
+             detach_node(node);
+-            attach_before(node, NonNull::new_unchecked(self.values.as_ptr()));
++            attach_before(node, self.nodes.guard.unwrap());
+         }
+     }
+ 
+@@ -1252,7 +1231,7 @@ impl<'a, K, V, S> RawOccupiedEntryMut<'a, K, V, S> {
+         unsafe {
+             let node = *self.entry.get_mut();
+             detach_node(node);
+-            attach_before(node, (*self.values.as_ptr()).links.value.next);
++            attach_before(node, (*self.nodes.guard.as_ptr()).links.value.next);
+         }
+     }
+ 
+@@ -1280,7 +1259,10 @@ impl<'a, K, V, S> RawOccupiedEntryMut<'a, K, V, S> {
+     #[inline]
+     pub fn remove_entry(self) -> (K, V) {
+         let node = self.entry.remove().0;
+-        unsafe { remove_node(self.free, node) }
++        unsafe {
++            detach_node(node);
++            self.nodes.recycle(node)
++        }
+     }
+ 
+     /// Returns a `CursorMut` over the current entry.
+@@ -1293,8 +1275,7 @@ impl<'a, K, V, S> RawOccupiedEntryMut<'a, K, V, S> {
+         CursorMut {
+             cur: self.entry.get().as_ptr(),
+             hash_builder: self.hash_builder,
+-            free: self.free,
+-            values: self.values,
++            nodes: self.nodes,
+             table: self.entry.into_table(),
+         }
+     }
+@@ -1302,8 +1283,7 @@ impl<'a, K, V, S> RawOccupiedEntryMut<'a, K, V, S> {
+ 
+ pub struct RawVacantEntryMut<'a, K, V, S> {
+     hash_builder: &'a S,
+-    values: &'a mut Option<NonNull<Node<K, V>>>,
+-    free: &'a mut Option<NonNull<Node<K, V>>>,
++    nodes: &'a mut NodeStorage<K, V>,
+     entry: hash_table::AbsentEntry<'a, NonNull<Node<K, V>>>,
+ }
+ 
+@@ -1324,8 +1304,8 @@ impl<'a, K, V, S> RawVacantEntryMut<'a, K, V, S> {
+         K: Hash,
+         S: BuildHasher,
+     {
+-        let hash_builder = self.hash_builder;
+-        self.insert_with_hasher(hash, key, value, |k| hash_key(hash_builder, k))
++        self.insert_entry_hashed_nocheck(hash, key, value)
++            .into_key_value()
+     }
+ 
+     #[inline]
+@@ -1343,6 +1323,8 @@ impl<'a, K, V, S> RawVacantEntryMut<'a, K, V, S> {
+             .into_key_value()
+     }
+ 
++    /// Inserts an entry with the given hash. If the table grows, `hasher` must return the
++    /// original hash of each existing entry.
+     #[inline]
+     pub fn insert_entry_with_hasher(
+         self,
+@@ -1354,24 +1336,9 @@ impl<'a, K, V, S> RawVacantEntryMut<'a, K, V, S> {
+     where
+         S: BuildHasher,
+     {
+-        unsafe {
+-            ensure_guard_node(self.values);
+-            let mut new_node = allocate_node(self.free);
+-            new_node.as_mut().put_entry((key, value));
+-            attach_before(new_node, NonNull::new_unchecked(self.values.as_ptr()));
+-
+-            let node = self
+-                .entry
+-                .into_table()
+-                .insert_unique(hash, new_node, move |k| hasher((*k).as_ref().key_ref()));
+-
+-            RawOccupiedEntryMut {
+-                hash_builder: self.hash_builder,
+-                free: self.free,
+-                values: self.values,
+-                entry: node,
+-            }
+-        }
++        self.insert_inner(hash, key, value, |node| {
++            hasher(unsafe { node.as_ref().key_ref() })
++        })
+     }
+ 
+     #[inline]
+@@ -1385,8 +1352,7 @@ impl<'a, K, V, S> RawVacantEntryMut<'a, K, V, S> {
+         K: Hash,
+         S: BuildHasher,
+     {
+-        let hash_builder = self.hash_builder;
+-        self.insert_entry_with_hasher(hash, key, value, |k| hash_key(hash_builder, k))
++        self.insert_inner(hash, key, value, stored_hash)
+     }
+ 
+     #[inline]
+@@ -1398,6 +1364,24 @@ impl<'a, K, V, S> RawVacantEntryMut<'a, K, V, S> {
+         let hash = hash_key(self.hash_builder, &key);
+         self.insert_entry_hashed_nocheck(hash, key, value)
+     }
++
++    #[inline]
++    fn insert_inner(
++        self,
++        hash: u64,
++        key: K,
++        value: V,
++        rehash: impl Fn(&NonNull<Node<K, V>>) -> u64,
++    ) -> RawOccupiedEntryMut<'a, K, V, S> {
++        let table = self.entry.into_table();
++        self.nodes.ensure_space(table, rehash);
++        let entry = self.nodes.insert_reserved(table, None, hash, (key, value));
++        RawOccupiedEntryMut {
++            hash_builder: self.hash_builder,
++            nodes: self.nodes,
++            entry,
++        }
++    }
+ }
+ 
+ impl<K, V, S> fmt::Debug for RawEntryBuilderMut<'_, K, V, S> {
+@@ -1488,6 +1472,7 @@ pub struct IterMut<'a, K, V> {
+ }
+ 
+ pub struct IntoIter<K, V> {
++    _nodes: NodeStorage<K, V>,
+     head: Option<NonNull<Node<K, V>>>,
+     tail: Option<NonNull<Node<K, V>>>,
+     remaining: usize,
+@@ -1495,7 +1480,7 @@ pub struct IntoIter<K, V> {
+ }
+ 
+ pub struct Drain<'a, K, V> {
+-    free: NonNull<Option<NonNull<Node<K, V>>>>,
++    nodes: NonNull<NodeStorage<K, V>>,
+     head: Option<NonNull<Node<K, V>>>,
+     tail: Option<NonNull<Node<K, V>>>,
+     remaining: usize,
+@@ -1699,10 +1684,9 @@ impl<K, V> Iterator for IntoIter<K, V> {
+         }
+         self.remaining -= 1;
+         unsafe {
+-            let head = self.head.as_ptr();
+-            self.head = Some((*head).links.value.next);
+-            let mut e = Box::from_raw(head);
+-            Some(e.take_entry())
++            let mut head = self.head.unwrap();
++            self.head = Some(head.as_ref().links.value.next);
++            Some(head.as_mut().take_entry())
+         }
+     }
+ 
+@@ -1722,11 +1706,9 @@ impl<K, V> Iterator for Drain<'_, K, V> {
+         }
+         self.remaining -= 1;
+         unsafe {
+-            let mut head = NonNull::new_unchecked(self.head.as_ptr());
++            let head = self.head.unwrap();
+             self.head = Some(head.as_ref().links.value.next);
+-            let entry = head.as_mut().take_entry();
+-            push_free(self.free.as_mut(), head);
+-            Some(entry)
++            Some(self.nodes.as_mut().recycle(head))
+         }
+     }
+ 
+@@ -1778,9 +1760,9 @@ impl<K, V> DoubleEndedIterator for IntoIter<K, V> {
+         }
+         self.remaining -= 1;
+         unsafe {
+-            let mut e = *Box::from_raw(self.tail.as_ptr());
+-            self.tail = Some(e.links.value.prev);
+-            Some(e.take_entry())
++            let mut tail = self.tail.unwrap();
++            self.tail = Some(tail.as_ref().links.value.prev);
++            Some(tail.as_mut().take_entry())
+         }
+     }
+ }
+@@ -1793,11 +1775,9 @@ impl<K, V> DoubleEndedIterator for Drain<'_, K, V> {
+         }
+         self.remaining -= 1;
+         unsafe {
+-            let mut tail = NonNull::new_unchecked(self.tail.as_ptr());
++            let tail = self.tail.unwrap();
+             self.tail = Some(tail.as_ref().links.value.prev);
+-            let entry = tail.as_mut().take_entry();
+-            push_free(&mut *self.free.as_ptr(), tail);
+-            Some(entry)
++            Some(self.nodes.as_mut().recycle(tail))
+         }
+     }
+ }
+@@ -1811,28 +1791,14 @@ impl<K, V> ExactSizeIterator for IntoIter<K, V> {}
+ impl<K, V> Drop for IntoIter<K, V> {
+     #[inline]
+     fn drop(&mut self) {
+-        for _ in 0..self.remaining {
+-            unsafe {
+-                let tail = self.tail.as_ptr();
+-                self.tail = Some((*tail).links.value.prev);
+-                (*tail).take_entry();
+-                let _ = Box::from_raw(tail);
+-            }
+-        }
++        drop_remaining(self.rev());
+     }
+ }
+ 
+ impl<K, V> Drop for Drain<'_, K, V> {
+     #[inline]
+     fn drop(&mut self) {
+-        for _ in 0..self.remaining {
+-            unsafe {
+-                let mut tail = NonNull::new_unchecked(self.tail.as_ptr());
+-                self.tail = Some(tail.as_ref().links.value.prev);
+-                tail.as_mut().take_entry();
+-                push_free(&mut *self.free.as_ptr(), tail);
+-            }
+-        }
++        drop_remaining(self.rev());
+     }
+ }
+ 
+@@ -1852,9 +1818,8 @@ impl<K, V> Drop for Drain<'_, K, V> {
+ pub struct CursorMut<'a, K, V, S> {
+     cur: *mut Node<K, V>,
+     hash_builder: &'a S,
+-    free: &'a mut Option<NonNull<Node<K, V>>>,
+-    values: &'a mut Option<NonNull<Node<K, V>>>,
+-    table: &'a mut hashbrown::HashTable<NonNull<Node<K, V>>>,
++    nodes: &'a mut NodeStorage<K, V>,
++    table: &'a mut NodeTable<K, V>,
+ }
+ 
+ impl<'a, K, V, S> CursorMut<'a, K, V, S> {
+@@ -1874,33 +1839,16 @@ impl<'a, K, V, S> CursorMut<'a, K, V, S> {
+         K: Eq + Hash,
+         S: BuildHasher,
+     {
+-        unsafe {
+-            let Some(values) = self.values else {
+-                return Err(self);
+-            };
+-
+-            if values.as_ptr() == self.cur {
+-                return Err(self);
+-            }
+-
+-            let key = (*self.cur).key_ref();
+-
+-            let hash = hash_key(self.hash_builder, &key);
+-
+-            let Ok(entry) = self
+-                .table
+-                .find_entry(hash, |o| (*o).as_ref().key_ref().eq(key))
+-            else {
+-                unreachable!("current entry not found in hash table");
+-            };
+-
+-            Ok(RawOccupiedEntryMut {
+-                hash_builder: self.hash_builder,
+-                free: self.free,
+-                values: self.values,
+-                entry,
+-            })
++        if self.nodes.guard.as_ptr() == self.cur {
++            return Err(self);
+         }
++        let node = NonNull::new(self.cur).unwrap();
++        Ok(RawOccupiedEntryMut::at(
++            self.hash_builder,
++            self.nodes,
++            self.table,
++            node,
++        ))
+     }
+ 
+     /// Retrieves the next element in the list (moving towards the end).
+@@ -1924,7 +1872,7 @@ impl<'a, K, V, S> CursorMut<'a, K, V, S> {
+     // Retrieves the element without advancing current position to it.
+     #[inline]
+     fn peek(&mut self, at: NonNull<Node<K, V>>) -> Option<(&K, &mut V)> {
+-        if let Some(values) = self.values {
++        if let Some(values) = self.nodes.guard {
+             unsafe {
+                 let node = at.as_ptr();
+                 if node == values.as_ptr() {
+@@ -2019,13 +1967,9 @@ impl<'a, K, V, S> CursorMut<'a, K, V, S> {
+                     Some(pv)
+                 }
+                 Err(_) => {
+-                    let mut new_node = allocate_node(self.free);
+-                    new_node.as_mut().put_entry((key, value));
+-                    attach_before(new_node, before);
+-                    let hash_builder = self.hash_builder;
+-                    self.table.insert_unique(hash, new_node, move |k| {
+-                        hash_key(hash_builder, (*k).as_ref().key_ref())
+-                    });
++                    self.nodes.ensure_space(self.table, stored_hash);
++                    self.nodes
++                        .insert_reserved(self.table, Some(before), hash, (key, value));
+                     None
+                 }
+             }
+@@ -2199,26 +2143,22 @@ impl<K, V, S> IntoIterator for LinkedHashMap<K, V, S> {
+     #[inline]
+     fn into_iter(mut self) -> IntoIter<K, V> {
+         unsafe {
+-            let (head, tail) = if let Some(values) = self.values {
++            let (head, tail) = if let Some(values) = self.nodes.guard {
+                 let ValueLinks {
+                     next: head,
+                     prev: tail,
+                 } = values.as_ref().links.value;
+ 
+-                let _ = Box::from_raw(self.values.as_ptr());
+-                self.values = None;
+-
+                 (Some(head), Some(tail))
+             } else {
+                 (None, None)
+             };
+             let len = self.len();
+ 
+-            drop_free_nodes(self.free.take());
+-
+             self.table.clear();
+ 
+             IntoIter {
++                _nodes: mem::replace(&mut self.nodes, NodeStorage::new()),
+                 head,
+                 tail,
+                 remaining: len,
+@@ -2262,15 +2202,11 @@ union Links<K, V> {
+ 
+ struct Node<K, V> {
+     entry: MaybeUninit<(K, V)>,
++    hash: u64,
+     links: Links<K, V>,
+ }
+ 
+ impl<K, V> Node<K, V> {
+-    #[inline]
+-    unsafe fn put_entry(&mut self, entry: (K, V)) {
+-        unsafe { self.entry.as_mut_ptr().write(entry) }
+-    }
+-
+     #[inline]
+     unsafe fn entry_ref(&self) -> &(K, V) {
+         unsafe { &*self.entry.as_ptr() }
+@@ -2307,26 +2243,6 @@ impl<T> OptNonNullExt<T> for Option<NonNull<T>> {
+     }
+ }
+ 
+-// Allocate a circular list guard node if not present.
+-#[inline]
+-unsafe fn ensure_guard_node<K, V>(head: &mut Option<NonNull<Node<K, V>>>) {
+-    if head.is_none() {
+-        let mut p = unsafe {
+-            NonNull::new_unchecked(Box::into_raw(Box::new(Node {
+-                entry: MaybeUninit::uninit(),
+-                links: Links {
+-                    value: ValueLinks {
+-                        next: NonNull::dangling(),
+-                        prev: NonNull::dangling(),
+-                    },
+-                },
+-            })))
+-        };
+-        unsafe { p.as_mut().links.value = ValueLinks { next: p, prev: p } };
+-        *head = Some(p);
+-    }
+-}
+-
+ // Attach the `to_attach` node to the existing circular list *before* `node`.
+ #[inline]
+ unsafe fn attach_before<K, V>(mut to_attach: NonNull<Node<K, V>>, mut node: NonNull<Node<K, V>>) {
+@@ -2372,110 +2288,276 @@ unsafe fn pop_free<K, V>(
+     }
+ }
+ 
+-#[inline]
+-unsafe fn allocate_node<K, V>(free_list: &mut Option<NonNull<Node<K, V>>>) -> NonNull<Node<K, V>> {
+-    if let Some(mut free) = unsafe { pop_free(free_list) } {
+-        unsafe {
+-            free.as_mut().links.value = ValueLinks {
+-                next: NonNull::dangling(),
+-                prev: NonNull::dangling(),
+-            };
++type NodeTable<K, V> = HashTable<NonNull<Node<K, V>>>;
++
++// Each allocation contains this header followed by an array of node slots. Slots are
++// initialized on first use, starting from the end of the array.
++struct NodeBlock<K, V> {
++    previous: Option<NonNull<Self>>,
++    previous_unused: Option<NonNull<Self>>,
++    layout: Layout,
++    slots: NonNull<Node<K, V>>,
++    unused: usize,
++}
++
++struct BlockAllocation<K, V>(NonNull<NodeBlock<K, V>>);
++
++impl<K, V> Drop for BlockAllocation<K, V> {
++    fn drop(&mut self) {
++        // The header records the original allocation layout.
++        unsafe { dealloc(self.0.cast().as_ptr(), self.0.as_ref().layout) };
++    }
++}
++
++struct NodeStorage<K, V> {
++    blocks: Option<NonNull<NodeBlock<K, V>>>,
++    unused: Option<NonNull<NodeBlock<K, V>>>,
++    // The circular list is anchored at a guard node with no entry.
++    guard: Option<NonNull<Node<K, V>>>,
++    // Recycled nodes have no entry and are linked by their next pointer only.
++    free: Option<NonNull<Node<K, V>>>,
++    // Never-used slots plus recycled nodes. A forgotten drain can leave slots unavailable.
++    available: usize,
++    allocated: usize,
++    // Capacity of the index with no tombstones. Every available node has room in the index.
++    table_capacity: usize,
++    eviction_limit: usize,
++}
++
++impl<K, V> NodeStorage<K, V> {
++    fn new() -> Self {
++        Self {
++            blocks: None,
++            unused: None,
++            guard: None,
++            free: None,
++            available: 0,
++            allocated: 0,
++            table_capacity: 0,
++            eviction_limit: usize::MAX,
++        }
++    }
++
++    fn reserve(
++        &mut self,
++        table: &mut NodeTable<K, V>,
++        additional: usize,
++        rehash: impl Fn(&NonNull<Node<K, V>>) -> u64,
++    ) {
++        unwrap_reservation(self.try_reserve(table, additional, rehash));
++    }
++
++    fn try_reserve(
++        &mut self,
++        table: &mut NodeTable<K, V>,
++        additional: usize,
++        rehash: impl Fn(&NonNull<Node<K, V>>) -> u64,
++    ) -> Result<(), TryReserveError> {
++        if additional <= self.available {
++            return Ok(());
++        }
++
++        let extra = additional - self.available;
++        let capacity = table
++            .len()
++            .checked_add(additional)
++            .ok_or(TryReserveError::CapacityOverflow)?;
++        let block = self.allocate_block(extra)?;
++
++        let target = index_capacity(capacity);
++        if target > self.table_capacity {
++            // A request above the physical capacity forces a resize. A panic in a raw
++            // entry's rehash function then leaves the old index intact.
++            table
++                .try_reserve(target - table.len(), rehash)
++                .map_err(|error| match error {
++                    hashbrown::TryReserveError::CapacityOverflow => {
++                        TryReserveError::CapacityOverflow
++                    }
++                    hashbrown::TryReserveError::AllocError { layout } => {
++                        TryReserveError::AllocError { layout }
++                    }
++                })?;
++            self.table_capacity = table.capacity();
+         }
+-        free
+-    } else {
++
++        self.add_block(block);
++        Ok(())
++    }
++
++    fn allocate_block(&self, extra: usize) -> Result<BlockAllocation<K, V>, TryReserveError> {
++        self.allocated
++            .checked_add(extra)
++            .ok_or(TryReserveError::CapacityOverflow)?;
++        let count = extra
++            .checked_add(usize::from(self.guard.is_none()))
++            .ok_or(TryReserveError::CapacityOverflow)?;
++        let (layout, offset) = Layout::array::<Node<K, V>>(count)
++            .and_then(|slots| Layout::new::<NodeBlock<K, V>>().extend(slots))
++            .map_err(|_| TryReserveError::CapacityOverflow)?;
++
++        // The layout covers the header, the extra slots and, if needed, the guard node.
++        let block =
++            NonNull::new(unsafe { alloc(layout) }).ok_or(TryReserveError::AllocError { layout })?;
+         unsafe {
+-            NonNull::new_unchecked(Box::into_raw(Box::new(Node {
+-                entry: MaybeUninit::uninit(),
+-                links: Links {
+-                    value: ValueLinks {
+-                        next: NonNull::dangling(),
+-                        prev: NonNull::dangling(),
++            let slots = block.add(offset).cast::<Node<K, V>>();
++            let block = block.cast::<NodeBlock<K, V>>();
++            block.as_ptr().write(NodeBlock {
++                previous: self.blocks,
++                previous_unused: self.unused,
++                layout,
++                slots,
++                unused: extra,
++            });
++            Ok(BlockAllocation(block))
++        }
++    }
++
++    fn add_block(&mut self, allocation: BlockAllocation<K, V>) {
++        let block = allocation.0;
++        let extra = unsafe { block.as_ref().unused };
++        if self.guard.is_none() {
++            unsafe {
++                let guard = block.as_ref().slots.add(extra);
++                guard.as_ptr().write(Node {
++                    entry: MaybeUninit::uninit(),
++                    hash: 0,
++                    links: Links {
++                        value: ValueLinks {
++                            next: guard,
++                            prev: guard,
++                        },
+                     },
+-                },
+-            })))
++                });
++                self.guard = Some(guard);
++            }
+         }
++        self.blocks = Some(block);
++        if extra != 0 {
++            self.unused = Some(block);
++        }
++        self.available += extra;
++        self.allocated += extra;
++        mem::forget(allocation);
+     }
+-}
+ 
+-// Given node is assumed to be the guard node and is *not* dropped.
+-#[inline]
+-unsafe fn drop_value_nodes<K, V>(mut guard: NonNull<Node<K, V>>) {
+-    // Detach the value list from the guard before dropping any nodes, so the
+-    // guard is always left as an empty, consistent list.  This matters when an
+-    // entry's `Drop` panics: without it, a caught panic (e.g. via `clear`)
+-    // could observe a node whose entry was already moved out and drop it again.
+-    let cur = unsafe { guard.as_ref().links.value.prev };
+-    unsafe {
+-        guard.as_mut().links.value = ValueLinks {
+-            prev: guard,
+-            next: guard,
+-        };
++    fn ensure_guard(&mut self) {
++        if self.guard.is_none() {
++            let block = unwrap_reservation(self.allocate_block(0));
++            self.add_block(block);
++        }
+     }
+ 
+-    // `Remainder` owns the not-yet-freed tail of the detached chain.  If
+-    // dropping an entry panics, its `Drop` frees the remaining nodes during
+-    // unwinding (rather than leaking them), matching how the standard library
+-    // drops the rest of a collection when one element's destructor panics.
+-    struct Remainder<K, V> {
+-        cur: NonNull<Node<K, V>>,
+-        guard: NonNull<Node<K, V>>,
++    #[inline]
++    fn ensure_space(
++        &mut self,
++        table: &mut NodeTable<K, V>,
++        rehash: impl Fn(&NonNull<Node<K, V>>) -> u64,
++    ) {
++        let len = table.len();
++        if self.available == 0 {
++            let mut target = len.saturating_mul(2).max(4);
++            if target >= self.eviction_limit && len <= self.eviction_limit.saturating_add(1) {
++                // An entry can exceed the cache limit by one, and ordinary insertion
++                // can temporarily add another entry before it evicts the oldest.
++                target = self.eviction_limit.saturating_add(2);
++            }
++            self.reserve(table, target - len, rehash);
++        }
++        if table.capacity() == len {
++            self.rebuild_index(table);
++        }
+     }
+ 
+-    impl<K, V> Drop for Remainder<K, V> {
+-        fn drop(&mut self) {
+-            while self.cur != self.guard {
+-                unsafe {
+-                    let prev = self.cur.as_ref().links.value.prev;
+-                    let _ = self.cur.as_mut().take_entry();
+-                    let _ = Box::from_raw(self.cur.as_ptr());
+-                    self.cur = prev;
+-                }
++    #[cold]
++    fn rebuild_index(&self, table: &mut NodeTable<K, V>) {
++        // Tombstones can consume the table's insertion capacity during churn. Draining the
++        // index also resets tombstones in an empty table. The list still owns every entry.
++        drop(table.drain());
++        let guard = self.guard.unwrap();
++        unsafe {
++            let mut cur = guard.as_ref().links.value.next;
++            while cur != guard {
++                table.insert_unique(stored_hash(&cur), cur, stored_hash);
++                cur = cur.as_ref().links.value.next;
+             }
+         }
+     }
+ 
+-    let mut rem = Remainder { cur, guard };
+-    while rem.cur != guard {
+-        let prev = unsafe { rem.cur.as_ref().links.value.prev };
+-        let entry = unsafe { rem.cur.as_mut().take_entry() };
+-        // Free the node and advance past it before dropping the entry, so that
+-        // if the entry's `Drop` panics, `Remainder` resumes from the next node.
+-        let _ = unsafe { Box::from_raw(rem.cur.as_ptr()) };
+-        rem.cur = prev;
+-        drop(entry);
++    #[inline]
++    fn insert_reserved<'a>(
++        &mut self,
++        table: &'a mut NodeTable<K, V>,
++        before: Option<NonNull<Node<K, V>>>,
++        hash: u64,
++        entry: (K, V),
++    ) -> hash_table::OccupiedEntry<'a, NonNull<Node<K, V>>> {
++        let before = before.unwrap_or_else(|| self.guard.unwrap());
++        unsafe {
++            let node = if let Some(free) = pop_free(&mut self.free) {
++                free
++            } else {
++                let mut block = self.unused.unwrap();
++                let block = block.as_mut();
++                block.unused -= 1;
++                if block.unused == 0 {
++                    self.unused = block.previous_unused;
++                }
++                block.slots.add(block.unused)
++            };
++            self.available -= 1;
++            node.as_ptr().write(Node {
++                entry: MaybeUninit::new(entry),
++                hash,
++                links: Links {
++                    value: ValueLinks {
++                        next: before,
++                        prev: before,
++                    },
++                },
++            });
++            attach_before(node, before);
++            table.insert_unique(hash, node, stored_hash)
++        }
++    }
++
++    #[inline]
++    unsafe fn recycle(&mut self, mut node: NonNull<Node<K, V>>) -> (K, V) {
++        // The node belongs to this storage and is detached from the table and value list.
++        let entry = unsafe { node.as_mut().take_entry() };
++        unsafe { push_free(&mut self.free, node) };
++        self.available += 1;
++        entry
+     }
+ }
+ 
+-// Drops all linked free nodes starting with the given node.  Free nodes are only non-circular
+-// singly linked, and should have uninitialized keys / values.
+-#[inline]
+-unsafe fn drop_free_nodes<K, V>(mut free: Option<NonNull<Node<K, V>>>) {
+-    while let Some(some_free) = free {
+-        let next_free = unsafe { some_free.as_ref().links.free.next };
+-        let _ = unsafe { Box::from_raw(some_free.as_ptr()) };
+-        free = next_free;
++impl<K, V> Drop for NodeStorage<K, V> {
++    fn drop(&mut self) {
++        // The map, drain or owning iterator drops initialized entries before releasing storage.
++        let mut block = self.blocks;
++        while let Some(ptr) = block {
++            block = unsafe { ptr.as_ref().previous };
++            drop(BlockAllocation(ptr));
++        }
+     }
+ }
+ 
+-#[inline]
+-unsafe fn remove_node<K, V>(
+-    free_list: &mut Option<NonNull<Node<K, V>>>,
+-    mut node: NonNull<Node<K, V>>,
+-) -> (K, V) {
+-    unsafe {
+-        detach_node(node);
+-        push_free(free_list, node);
+-        node.as_mut().take_entry()
++fn index_capacity(capacity: usize) -> usize {
++    // Leave room for tombstones so a rebuild has an amortized cost during churn.
++    capacity.saturating_add(capacity / 4)
++}
++
++fn unwrap_reservation<T>(result: Result<T, TryReserveError>) -> T {
++    match result {
++        Ok(value) => value,
++        Err(TryReserveError::CapacityOverflow) => panic!("capacity overflow"),
++        Err(TryReserveError::AllocError { layout }) => handle_alloc_error(layout),
+     }
+ }
+ 
+ #[inline]
+-unsafe fn hash_node<S, K, V>(s: &S, node: NonNull<Node<K, V>>) -> u64
+-where
+-    S: BuildHasher,
+-    K: Hash,
+-{
+-    hash_key(s, unsafe { node.as_ref().key_ref() })
++fn stored_hash<K, V>(node: &NonNull<Node<K, V>>) -> u64 {
++    unsafe { node.as_ref().hash }
+ }
+ 
+ #[inline]
+@@ -2487,16 +2569,11 @@ where
+     s.hash_one(k)
+ }
+ 
+-// We do not drop the key and value when a value is filtered from the map during the call to
+-// `retain`.  We need to be very careful not to have a live `HashMap` entry pointing to
+-// either a dangling `Node` or a `Node` with dropped keys / values.  Since the key and value
+-// types may panic on drop, they may short-circuit the entry in the map actually being
+-// removed.  Instead, we push the removed nodes onto the free list eagerly, then try and
+-// drop the keys and values for any newly freed nodes *after* `HashMap::retain` has
+-// completely finished.
++// Delay destructors during `retain` until the table has removed the pointers, so a
++// panicking destructor leaves the table and value list in sync.
+ struct DropFilteredValues<'a, K, V> {
+-    free: &'a mut Option<NonNull<Node<K, V>>>,
+-    cur_free: Option<NonNull<Node<K, V>>>,
++    nodes: &'a mut NodeStorage<K, V>,
++    pending: Option<NonNull<Node<K, V>>>,
+ }
+ 
+ impl<K, V> DropFilteredValues<'_, K, V> {
+@@ -2504,21 +2581,31 @@ impl<K, V> DropFilteredValues<'_, K, V> {
+     fn drop_later(&mut self, node: NonNull<Node<K, V>>) {
+         unsafe {
+             detach_node(node);
+-            push_free(&mut self.cur_free, node);
++            push_free(&mut self.pending, node);
+         }
+     }
+ }
+ 
+ impl<K, V> Drop for DropFilteredValues<'_, K, V> {
+     fn drop(&mut self) {
+-        unsafe {
+-            let end_free = self.cur_free;
+-            while self.cur_free != *self.free {
+-                let cur_free = self.cur_free.as_ptr();
+-                (*cur_free).take_entry();
+-                self.cur_free = (*cur_free).links.free.next;
+-            }
+-            *self.free = end_free;
++        drop_remaining(core::iter::from_fn(|| unsafe {
++            let node = pop_free(&mut self.pending)?;
++            Some(self.nodes.recycle(node))
++        }));
++    }
++}
++
++fn drop_remaining<T>(mut entries: impl Iterator<Item = T>) {
++    struct Finish<I: Iterator>(I);
++
++    impl<I: Iterator> Drop for Finish<I> {
++        fn drop(&mut self) {
++            self.0.by_ref().for_each(drop);
+         }
+     }
++
++    // Recycle or release the remaining entries even if dropping one panics.
++    let guard = Finish(&mut entries);
++    guard.0.by_ref().for_each(drop);
++    mem::forget(guard);
+ }
+diff --git a/src/linked_hash_set.rs b/src/linked_hash_set.rs
+index 7ac54f9..f394d9e 100644
+--- a/src/linked_hash_set.rs
++++ b/src/linked_hash_set.rs
+@@ -21,6 +21,7 @@ impl<T: Hash + Eq> LinkedHashSet<T, DefaultHashBuilder> {
+         }
+     }
+ 
++    /// Creates a set with room for at least `capacity` entries without allocating on insertion.
+     #[inline]
+     pub fn with_capacity(capacity: usize) -> LinkedHashSet<T, DefaultHashBuilder> {
+         LinkedHashSet {
+@@ -30,6 +31,7 @@ impl<T: Hash + Eq> LinkedHashSet<T, DefaultHashBuilder> {
+ }
+ 
+ impl<T, S> LinkedHashSet<T, S> {
++    /// The number of entries the set can hold without allocating on insertion.
+     #[inline]
+     pub fn capacity(&self) -> usize {
+         self.map.capacity()
+@@ -52,6 +54,7 @@ impl<T, S> LinkedHashSet<T, S> {
+         self.map.is_empty()
+     }
+ 
++    /// Removes all elements and yields them in order, keeping the storage for reuse.
+     #[inline]
+     pub fn drain(&mut self) -> Drain<'_, T> {
+         Drain {
+@@ -59,6 +62,7 @@ impl<T, S> LinkedHashSet<T, S> {
+         }
+     }
+ 
++    /// Removes all elements and keeps the allocated storage for reuse.
+     #[inline]
+     pub fn clear(&mut self) {
+         self.map.clear()
+@@ -85,6 +89,7 @@ where
+         }
+     }
+ 
++    /// Creates a set with room for at least `capacity` entries without allocating on insertion.
+     #[inline]
+     pub fn with_capacity_and_hasher(capacity: usize, hasher: S) -> LinkedHashSet<T, S> {
+         LinkedHashSet {
+@@ -97,11 +102,13 @@ where
+         self.map.hasher()
+     }
+ 
++    /// Reserves space for at least `additional` more entries, including their linked list nodes.
+     #[inline]
+     pub fn reserve(&mut self, additional: usize) {
+         self.map.reserve(additional)
+     }
+ 
++    /// Tries to reserve space for at least `additional` more entries.
+     #[inline]
+     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+         self.map.try_reserve(additional)
+diff --git a/src/lru_cache.rs b/src/lru_cache.rs
+index 2ed2d08..a2b735a 100644
+--- a/src/lru_cache.rs
++++ b/src/lru_cache.rs
+@@ -12,6 +12,10 @@ pub use crate::linked_hash_map::{
+     RawOccupiedEntryMut, RawVacantEntryMut, VacantEntry,
+ };
+ 
++/// A cache that evicts its least recently used entries.
++///
++/// Storage grows as the cache fills. Once a bounded cache reaches its eviction limit, it
++/// retains room for insertions, including the extra entry allowed by the entry APIs.
+ pub struct LruCache<K, V, S = DefaultHashBuilder> {
+     map: LinkedHashMap<K, V, S>,
+     max_size: usize,
+@@ -20,10 +24,7 @@ pub struct LruCache<K, V, S = DefaultHashBuilder> {
+ impl<K: Eq + Hash, V> LruCache<K, V> {
+     #[inline]
+     pub fn new(capacity: usize) -> Self {
+-        LruCache {
+-            map: LinkedHashMap::new(),
+-            max_size: capacity,
+-        }
++        Self::with_hasher(capacity, DefaultHashBuilder::default())
+     }
+ 
+     /// Create a new unbounded `LruCache` that does not automatically evict entries.
+@@ -38,8 +39,10 @@ impl<K: Eq + Hash, V> LruCache<K, V> {
+ impl<K, V, S> LruCache<K, V, S> {
+     #[inline]
+     pub fn with_hasher(capacity: usize, hash_builder: S) -> Self {
++        let mut map = LinkedHashMap::with_hasher(hash_builder);
++        map.set_eviction_limit(capacity);
+         LruCache {
+-            map: LinkedHashMap::with_hasher(hash_builder),
++            map,
+             max_size: capacity,
+         }
+     }
+@@ -226,6 +229,7 @@ where
+         for _ in capacity..self.len() {
+             self.remove_lru();
+         }
++        self.map.set_eviction_limit(capacity);
+         self.max_size = capacity;
+     }
+ 

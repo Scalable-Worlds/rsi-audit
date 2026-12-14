@@ -1,0 +1,1661 @@
+diff --git a/tests/tree_context/mod.rs b/tests/tree_context/mod.rs
+new file mode 100644
+index 0000000..dca5b35
+--- /dev/null
++++ b/tests/tree_context/mod.rs
+@@ -0,0 +1,264 @@
++//! Shared helpers for the multi-tree evaluation context tests.
++//!
++//! Each test creates its own self-contained workspace below "tests/tmp/<name>"
++//! containing a garden.yaml (and optional graft files), local bare repositories
++//! and Git worktrees. The workspace is removed when the test finishes.
++#![allow(dead_code)]
++
++use std::collections::BTreeMap;
++use std::path::{Path, PathBuf};
++use std::process::Command;
++
++pub struct Workspace {
++    root: PathBuf,
++}
++
++impl Workspace {
++    /// Create a fresh, empty workspace directory for the named test.
++    pub fn new(name: &str) -> Self {
++        let relative = PathBuf::from("tests/tmp").join(name);
++        if relative.exists() {
++            std::fs::remove_dir_all(&relative).expect("remove stale workspace");
++        }
++        std::fs::create_dir_all(&relative).expect("create workspace");
++        let root = relative.canonicalize().expect("canonicalize workspace");
++        Self { root }
++    }
++
++    /// Absolute path to the workspace root.
++    pub fn root(&self) -> &Path {
++        &self.root
++    }
++
++    /// Absolute path string for a workspace-relative path.
++    pub fn abs(&self, relative: &str) -> String {
++        self.root.join(relative).to_string_lossy().to_string()
++    }
++
++    /// Write a file relative to the workspace root.
++    pub fn write(&self, relative: &str, contents: &str) {
++        let path = self.root.join(relative);
++        if let Some(parent) = path.parent() {
++            std::fs::create_dir_all(parent).expect("create parent directory");
++        }
++        std::fs::write(path, contents).expect("write file");
++    }
++
++    /// Read a file relative to the workspace root. Missing files read as "".
++    pub fn read(&self, relative: &str) -> String {
++        std::fs::read_to_string(self.root.join(relative)).unwrap_or_default()
++    }
++
++    /// Read a file relative to the workspace root and trim trailing whitespace.
++    pub fn read_trimmed(&self, relative: &str) -> String {
++        self.read(relative).trim_end().to_string()
++    }
++
++    /// Create a non-bare Git repository with one commit at the relative path.
++    pub fn init_tree(&self, relative: &str) {
++        let path = self.root.join(relative);
++        std::fs::create_dir_all(&path).expect("create tree directory");
++        git(&path, &["init", "--quiet"]);
++        git(
++            &path,
++            &[
++                "-c",
++                "user.name=Garden",
++                "-c",
++                "user.email=garden@example.com",
++                "commit",
++                "--quiet",
++                "--allow-empty",
++                "-m",
++                "initial",
++            ],
++        );
++    }
++
++    /// Create a bare repository with a single commit on "main" at the relative path.
++    pub fn bare_repo(&self, relative: &str) {
++        let path = self.root.join(relative);
++        std::fs::create_dir_all(&path).expect("create bare repository directory");
++        git(&path, &["init", "--quiet", "--bare"]);
++        let tree = git(&path, &["write-tree"]);
++        let commit = git(
++            &path,
++            &[
++                "-c",
++                "user.name=Garden",
++                "-c",
++                "user.email=garden@example.com",
++                "commit-tree",
++                "-m",
++                relative,
++                tree.trim(),
++            ],
++        );
++        git(&path, &["update-ref", "refs/heads/main", commit.trim()]);
++        git(&path, &["symbolic-ref", "HEAD", "refs/heads/main"]);
++    }
++
++    /// Run garden against this workspace's garden.yaml.
++    /// Returns (exit status, stdout, stderr).
++    pub fn garden(&self, args: &[&str]) -> (i32, String, String) {
++        let config = self.root.join("garden.yaml");
++        let mut cmd = Command::new(env!("CARGO_BIN_EXE_garden"));
++        cmd.arg("--color=never")
++            .arg("--chdir")
++            .arg(&self.root)
++            .arg("--config")
++            .arg(&config)
++            .args(args)
++            .current_dir(&self.root);
++        let output = cmd.output().expect("run garden");
++        (
++            output.status.code().unwrap_or(-1),
++            String::from_utf8_lossy(&output.stdout).to_string(),
++            String::from_utf8_lossy(&output.stderr).to_string(),
++        )
++    }
++
++    /// Run garden and assert that it succeeded. Returns stdout.
++    pub fn garden_ok(&self, args: &[&str]) -> String {
++        let (status, stdout, stderr) = self.garden(args);
++        assert_eq!(
++            status, 0,
++            "garden {args:?} failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
++        );
++        stdout
++    }
++
++    /// Run garden with stdout and stderr interleaved into a single stream,
++    /// assert that it succeeded and return the combined output.
++    /// "garden ls" prints tree headers to stderr and details to stdout.
++    pub fn garden_combined(&self, args: &[&str]) -> String {
++        let capture = self.root.join(".garden-output");
++        let file = std::fs::File::create(&capture).expect("create capture file");
++        let config = self.root.join("garden.yaml");
++        let status = Command::new(env!("CARGO_BIN_EXE_garden"))
++            .arg("--color=never")
++            .arg("--chdir")
++            .arg(&self.root)
++            .arg("--config")
++            .arg(&config)
++            .args(args)
++            .current_dir(&self.root)
++            .stdout(file.try_clone().expect("clone capture file"))
++            .stderr(file)
++            .status()
++            .expect("run garden");
++        let output = std::fs::read_to_string(&capture).unwrap_or_default();
++        let _ = std::fs::remove_file(&capture);
++        assert!(status.success(), "garden {args:?} failed:\n{output}");
++        output
++    }
++
++    /// Evaluate an expression for a single tree (and optional garden) on its own.
++    pub fn eval(&self, expr: &str, tree: &str, garden: Option<&str>) -> String {
++        let mut args = vec!["eval", expr, tree];
++        if let Some(garden) = garden {
++            args.push(garden);
++        }
++        self.garden_ok(&args).trim_end().to_string()
++    }
++
++    /// Return all values for a Git config key in the repository at the relative path.
++    pub fn git_config_all(&self, relative: &str, key: &str) -> Vec<String> {
++        let path = self.root.join(relative);
++        let output = Command::new("git")
++            .args(["config", "--local", "--get-all", key])
++            .current_dir(&path)
++            .output()
++            .expect("run git config");
++        String::from_utf8_lossy(&output.stdout)
++            .lines()
++            .map(str::to_string)
++            .collect()
++    }
++
++    /// Return the single value for a Git config key in the repository at the relative path.
++    pub fn git_config(&self, relative: &str, key: &str) -> String {
++        let values = self.git_config_all(relative, key);
++        assert_eq!(
++            values.len(),
++            1,
++            "expected one value for {key} in {relative}, got {values:?}"
++        );
++        values[0].clone()
++    }
++
++    /// Return the local Git config keys matching a regex in the repository.
++    pub fn git_config_keys(&self, relative: &str, regex: &str) -> Vec<String> {
++        let path = self.root.join(relative);
++        let output = Command::new("git")
++            .args(["config", "--local", "--name-only", "--get-regexp", regex])
++            .current_dir(&path)
++            .output()
++            .expect("run git config");
++        let mut keys: Vec<String> = String::from_utf8_lossy(&output.stdout)
++            .lines()
++            .map(str::to_string)
++            .collect();
++        keys.sort();
++        keys
++    }
++
++    /// Count the lines of a log file written by exec expressions.
++    pub fn line_counts(&self, relative: &str) -> BTreeMap<String, usize> {
++        let mut counts = BTreeMap::new();
++        for line in self.read(relative).lines() {
++            let line = line.trim();
++            if line.is_empty() {
++                continue;
++            }
++            *counts.entry(line.to_string()).or_insert(0) += 1;
++        }
++        counts
++    }
++}
++
++impl Drop for Workspace {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.root);
++    }
++}
++
++/// Run a git command in the specified directory and return stdout.
++fn git(path: &Path, args: &[&str]) -> String {
++    let output = Command::new("git")
++        .args(args)
++        .current_dir(path)
++        .env("GIT_CONFIG_NOSYSTEM", "1")
++        .output()
++        .expect("run git");
++    assert!(
++        output.status.success(),
++        "git {args:?} failed in {path:?}: {}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++    String::from_utf8_lossy(&output.stdout).to_string()
++}
++
++/// Expected per-key counts where every key appears exactly `count` times.
++pub fn each(keys: &[&str], count: usize) -> BTreeMap<String, usize> {
++    keys.iter().map(|key| (key.to_string(), count)).collect()
++}
++
++/// Parse the blocks printed by "garden ls": maps "# <tree>" headers to the
++/// lines that follow until the next header or blank line.
++pub fn ls_blocks(output: &str) -> BTreeMap<String, Vec<String>> {
++    let mut blocks: BTreeMap<String, Vec<String>> = BTreeMap::new();
++    let mut current: Option<String> = None;
++    for line in output.lines() {
++        if let Some(header) = line.strip_prefix("# ") {
++            let name = header.split_whitespace().next().unwrap_or("").to_string();
++            blocks.entry(name.clone()).or_default();
++            current = Some(name);
++        } else if line.trim().is_empty() {
++            current = None;
++        } else if let Some(name) = &current {
++            blocks.get_mut(name).unwrap().push(line.to_string());
++        }
++    }
++    blocks
++}
+diff --git a/tests/tree_context_cmd_test.rs b/tests/tree_context_cmd_test.rs
+new file mode 100644
+index 0000000..0a5a25b
+--- /dev/null
++++ b/tests/tree_context_cmd_test.rs
+@@ -0,0 +1,327 @@
++//! "garden cmd" and custom commands over multiple trees must evaluate commands
++//! and environments for every tree exactly as that tree evaluates on its own,
++//! depth-first or breadth-first, serially or in parallel.
++mod tree_context;
++use tree_context::Workspace;
++
++use function_name::named;
++
++const GARDEN_YAML: &str = r#"
++garden:
++  root: ${GARDEN_CONFIG_DIR}/trees
++
++grafts:
++  sub:
++    config: sub.yaml
++    root: ${GARDEN_CONFIG_DIR}/trees/sub
++
++variables:
++  label: L-${TREE_NAME}
++  where: $ basename "$PWD"
++
++environment:
++  LABEL: ${label}
++
++templates:
++  member:
++    environment:
++      MEMBERS: m-${TREE_NAME}-${label}
++      PLACES: ${where}
++
++trees:
++  x:
++    templates: member
++  y:
++    templates: member
++  z:
++    templates: member
++
++groups:
++  all: [x, y, z]
++  rev: [z, y, x]
++  mixed: [x, sub::c, y, sub::d]
++
++gardens:
++  g:
++    groups: all
++  h:
++    groups: all
++    variables:
++      label: H-${TREE_NAME}
++
++commands:
++  members: printf '%s\n' "$MEMBERS" > members.out
++  places: printf '%s\n' "$PLACES" > places.out
++  record: printf '%s %s\n' "${label}" "$MEMBERS" >> record.out
++"#;
++
++const SUB_YAML: &str = r#"
++variables:
++  slabel: S-${TREE_NAME}
++
++trees:
++  c:
++    environment:
++      SENV: e-${slabel}
++  d:
++    environment:
++      SENV: e-${slabel}
++
++groups:
++  sg: [c, d]
++
++commands:
++  sprobe: printf '%s %s\n' "${slabel}" "$SENV" > sprobe.out
++"#;
++
++fn workspace(name: &str) -> Workspace {
++    let ws = Workspace::new(name);
++    ws.write("garden.yaml", GARDEN_YAML);
++    ws.write("sub.yaml", SUB_YAML);
++    for tree in ["x", "y", "z", "sub/c", "sub/d"] {
++        ws.init_tree(&format!("trees/{tree}"));
++    }
++    ws
++}
++
++fn out(ws: &Workspace, tree: &str, file: &str) -> String {
++    ws.read_trimmed(&format!("trees/{tree}/{file}"))
++}
++
++const GROUP_MEMBERS: &str = "m-z-L-z:m-y-L-y:m-x-L-x";
++const GARDEN_H_MEMBERS: &str = "m-z-H-z:m-y-H-y:m-x-H-x";
++
++/// Custom commands see a combined group environment built from each member's own values.
++#[test]
++#[named]
++fn custom_command_group_combined_environment() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["members", "all"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(out(&ws, tree, "members.out"), GROUP_MEMBERS);
++    }
++}
++
++/// "garden cmd" sees the combined group environment per member.
++#[test]
++#[named]
++fn cmd_group_combined_environment() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["cmd", "all", "members"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(out(&ws, tree, "members.out"), GROUP_MEMBERS);
++    }
++}
++
++/// Breadth-first traversal sees the combined group environment per member.
++#[test]
++#[named]
++fn cmd_breadth_first_group_combined_environment() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["cmd", "-b", "all", "members"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(out(&ws, tree, "members.out"), GROUP_MEMBERS);
++    }
++}
++
++/// Parallel depth-first runs see the combined group environment per member.
++#[test]
++#[named]
++fn cmd_parallel_group_combined_environment() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["cmd", "-j", "3", "all", "members"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(out(&ws, tree, "members.out"), GROUP_MEMBERS);
++    }
++}
++
++/// Parallel breadth-first runs see the combined group environment per member.
++#[test]
++#[named]
++fn cmd_parallel_breadth_first_group_combined_environment() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["cmd", "-b", "-j", "3", "all", "members"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(out(&ws, tree, "members.out"), GROUP_MEMBERS);
++    }
++}
++
++/// A reversed group combines each member's own entry in its member order.
++#[test]
++#[named]
++fn cmd_reversed_group_combined_environment() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["cmd", "rev", "members"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(out(&ws, tree, "members.out"), "m-x-L-x:m-y-L-y:m-z-L-z");
++    }
++}
++
++/// Exec expressions in member entries run in each member's own directory.
++#[test]
++#[named]
++fn cmd_group_combined_exec_expression_environment() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["cmd", "all", "places"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(out(&ws, tree, "places.out"), "z:y:x");
++    }
++}
++
++/// Exec expressions in member entries are per member for parallel breadth-first runs.
++#[test]
++#[named]
++fn cmd_parallel_breadth_first_combined_exec_expression_environment() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["cmd", "-b", "-j", "2", "all", "places"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(out(&ws, tree, "places.out"), "z:y:x");
++    }
++}
++
++/// Garden environments evaluate each member entry within the garden scope.
++#[test]
++#[named]
++fn custom_command_garden_combined_environment_uses_garden_scope() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["members", "h"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(out(&ws, tree, "members.out"), GARDEN_H_MEMBERS);
++    }
++}
++
++/// Garden environments are per member and garden in parallel mode.
++#[test]
++#[named]
++fn cmd_parallel_garden_combined_environment_uses_garden_scope() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["cmd", "-j", "3", "h", "members"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(out(&ws, tree, "members.out"), GARDEN_H_MEMBERS);
++    }
++}
++
++/// Several gardens in one run each evaluate the same trees within their own scope.
++#[test]
++#[named]
++fn custom_command_multiple_gardens_use_each_garden_scope() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["record", "g", "h"]);
++    for tree in ["x", "y", "z"] {
++        let mut lines: Vec<String> = out(&ws, tree, "record.out")
++            .lines()
++            .map(str::to_string)
++            .collect();
++        lines.sort();
++        let mut expect = vec![
++            format!("L-{tree} {GROUP_MEMBERS}"),
++            format!("H-{tree} {GARDEN_H_MEMBERS}"),
++        ];
++        expect.sort();
++        assert_eq!(lines, expect);
++    }
++}
++
++/// Several gardens in one parallel run each evaluate within their own scope.
++#[test]
++#[named]
++fn custom_command_multiple_gardens_use_each_garden_scope_parallel() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["record", "-j", "2", "g", "h"]);
++    for tree in ["x", "y", "z"] {
++        let mut lines: Vec<String> = out(&ws, tree, "record.out")
++            .lines()
++            .map(str::to_string)
++            .collect();
++        lines.sort();
++        let mut expect = vec![
++            format!("L-{tree} {GROUP_MEMBERS}"),
++            format!("H-{tree} {GARDEN_H_MEMBERS}"),
++        ];
++        expect.sort();
++        assert_eq!(lines, expect);
++    }
++}
++
++/// Running two commands depth-first evaluates both per tree.
++#[test]
++#[named]
++fn cmd_multiple_commands_depth_first() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["cmd", "all", "members", "places"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(out(&ws, tree, "members.out"), GROUP_MEMBERS);
++        assert_eq!(out(&ws, tree, "places.out"), "z:y:x");
++    }
++}
++
++/// Running two commands breadth-first evaluates both per tree.
++#[test]
++#[named]
++fn cmd_multiple_commands_breadth_first() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["cmd", "-b", "all", "members", "places"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(out(&ws, tree, "members.out"), GROUP_MEMBERS);
++        assert_eq!(out(&ws, tree, "places.out"), "z:y:x");
++    }
++}
++
++/// Commands in a graft group use each grafted tree's own values.
++#[test]
++#[named]
++fn custom_command_graft_group_per_tree() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["sprobe", "sub::sg"]);
++    // The graft group environment combines both members' entries.
++    for tree in ["c", "d"] {
++        assert_eq!(
++            out(&ws, &format!("sub/{tree}"), "sprobe.out"),
++            format!("S-{tree} e-S-d:e-S-c")
++        );
++    }
++}
++
++/// Commands in a graft group use each grafted tree's own values breadth-first.
++#[test]
++#[named]
++fn cmd_breadth_first_graft_group_per_tree() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["cmd", "-b", "sub::sg", "sprobe"]);
++    // The graft group environment combines both members' entries.
++    for tree in ["c", "d"] {
++        assert_eq!(
++            out(&ws, &format!("sub/{tree}"), "sprobe.out"),
++            format!("S-{tree} e-S-d:e-S-c")
++        );
++    }
++}
++
++/// Commands in a graft group use each grafted tree's own values in parallel.
++#[test]
++#[named]
++fn cmd_parallel_graft_group_per_tree() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["cmd", "-j", "2", "sub::sg", "sprobe"]);
++    // The graft group environment combines both members' entries.
++    for tree in ["c", "d"] {
++        assert_eq!(
++            out(&ws, &format!("sub/{tree}"), "sprobe.out"),
++            format!("S-{tree} e-S-d:e-S-c")
++        );
++    }
++}
++
++/// Grafted trees inside a root group use their own graft values.
++#[test]
++#[named]
++fn custom_command_mixed_graft_group_per_tree() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["sprobe", "mixed"]);
++    for tree in ["c", "d"] {
++        assert_eq!(
++            out(&ws, &format!("sub/{tree}"), "sprobe.out"),
++            format!("S-{tree} e-S-{tree}")
++        );
++    }
++}
+diff --git a/tests/tree_context_exec_test.rs b/tests/tree_context_exec_test.rs
+new file mode 100644
+index 0000000..8211ea7
+--- /dev/null
++++ b/tests/tree_context_exec_test.rs
+@@ -0,0 +1,277 @@
++//! "garden exec" over multiple trees must give every tree the environment
++//! values that the tree evaluates to on its own, serially and in parallel.
++mod tree_context;
++use tree_context::Workspace;
++
++use function_name::named;
++
++const GARDEN_YAML: &str = r#"
++garden:
++  root: ${GARDEN_CONFIG_DIR}/trees
++
++grafts:
++  sub:
++    config: sub.yaml
++    root: ${GARDEN_CONFIG_DIR}/trees/sub
++
++variables:
++  label: L-${TREE_NAME}
++  where: $ basename "$PWD"
++
++environment:
++  LABEL: ${label}
++  WHERE=: ${where}
++
++templates:
++  member:
++    environment:
++      MEMBERS: m-${TREE_NAME}-${label}
++      PLACES: ${where}
++
++trees:
++  x:
++    templates: member
++  y:
++    templates: member
++  z:
++    templates: member
++  w:
++    templates: member
++    variables:
++      label: special-w
++
++groups:
++  all: [x, y, z]
++  rev: [z, y, x]
++  with-override: [x, w, y]
++  mixed: [x, sub::c, y, sub::d]
++
++gardens:
++  g:
++    groups: all
++    variables:
++      gv: G-${TREE_NAME}
++    environment:
++      GV=: ${gv}
++  h:
++    groups: all
++    variables:
++      label: H-${TREE_NAME}
++"#;
++
++const SUB_YAML: &str = r#"
++variables:
++  slabel: S-${TREE_NAME}
++
++trees:
++  c:
++    environment:
++      MEMBERS: g-${TREE_NAME}-${slabel}
++  d:
++    environment:
++      MEMBERS: g-${TREE_NAME}-${slabel}
++
++groups:
++  sg: [c, d]
++"#;
++
++fn workspace(name: &str) -> Workspace {
++    let ws = Workspace::new(name);
++    ws.write("garden.yaml", GARDEN_YAML);
++    ws.write("sub.yaml", SUB_YAML);
++    for tree in ["x", "y", "z", "w", "sub/c", "sub/d"] {
++        ws.init_tree(&format!("trees/{tree}"));
++    }
++    ws
++}
++
++/// Run "garden exec [options] <query>" with a probe that records the value of
++/// an environment variable into a file inside each tree.
++fn exec_probe(ws: &Workspace, options: &[&str], query: &str, var: &str) {
++    let script = format!("printf '%s\\n' \"${var}\" > .probe-{var}");
++    let mut args = vec!["exec"];
++    args.extend(options);
++    args.push(query);
++    args.extend(["sh", "-c", script.as_str()]);
++    ws.garden_ok(&args);
++}
++
++fn probe(ws: &Workspace, tree: &str, var: &str) -> String {
++    ws.read_trimmed(&format!("trees/{tree}/.probe-{var}"))
++}
++
++/// A shared environment value is evaluated per tree when running serially.
++#[test]
++#[named]
++fn exec_group_shared_environment_per_tree() {
++    let ws = workspace(function_name!());
++    exec_probe(&ws, &[], "all", "LABEL");
++    for tree in ["x", "y", "z"] {
++        assert_eq!(probe(&ws, tree, "LABEL"), format!("L-{tree}"));
++    }
++}
++
++/// Visiting the trees in the opposite order gives the same per-tree values.
++#[test]
++#[named]
++fn exec_reversed_group_shared_environment_per_tree() {
++    let ws = workspace(function_name!());
++    exec_probe(&ws, &[], "rev", "LABEL");
++    for tree in ["x", "y", "z"] {
++        assert_eq!(probe(&ws, tree, "LABEL"), format!("L-{tree}"));
++    }
++}
++
++/// Exec expressions in a shared environment run once for each tree's own directory.
++#[test]
++#[named]
++fn exec_group_exec_expression_environment_per_tree() {
++    let ws = workspace(function_name!());
++    exec_probe(&ws, &[], "all", "WHERE");
++    for tree in ["x", "y", "z"] {
++        assert_eq!(probe(&ws, tree, "WHERE"), tree);
++        assert_eq!(probe(&ws, tree, "WHERE"), ws.eval("${where}", tree, None));
++    }
++}
++
++/// Garden environments see the garden-scope variable for each tree.
++#[test]
++#[named]
++fn exec_garden_scope_environment_per_tree() {
++    let ws = workspace(function_name!());
++    exec_probe(&ws, &[], "g", "GV");
++    for tree in ["x", "y", "z"] {
++        assert_eq!(probe(&ws, tree, "GV"), format!("G-{tree}"));
++        assert_eq!(probe(&ws, tree, "GV"), ws.eval("${gv}", tree, Some("g")));
++    }
++}
++
++/// Garden-scope overrides of a shared variable apply per tree in the global environment.
++#[test]
++#[named]
++fn exec_garden_override_shared_environment_per_tree() {
++    let ws = workspace(function_name!());
++    exec_probe(&ws, &[], "h", "LABEL");
++    for tree in ["x", "y", "z"] {
++        assert_eq!(probe(&ws, tree, "LABEL"), format!("H-{tree}"));
++    }
++}
++
++/// A group environment combines every member's entry, each evaluated for its own tree.
++#[test]
++#[named]
++fn exec_group_combined_member_environment() {
++    let ws = workspace(function_name!());
++    exec_probe(&ws, &[], "all", "MEMBERS");
++    // Members are visited in group order; plain "NAME: value" entries prepend.
++    let expect = "m-z-L-z:m-y-L-y:m-x-L-x";
++    for tree in ["x", "y", "z"] {
++        assert_eq!(probe(&ws, tree, "MEMBERS"), expect);
++    }
++}
++
++/// The combined group environment is per member in parallel mode.
++#[test]
++#[named]
++fn exec_group_combined_member_environment_parallel() {
++    let ws = workspace(function_name!());
++    exec_probe(&ws, &["-j", "3"], "all", "MEMBERS");
++    let expect = "m-z-L-z:m-y-L-y:m-x-L-x";
++    for tree in ["x", "y", "z"] {
++        assert_eq!(probe(&ws, tree, "MEMBERS"), expect);
++    }
++}
++
++/// A reversed group combines each member's own entry in its member order.
++#[test]
++#[named]
++fn exec_reversed_group_combined_member_environment() {
++    let ws = workspace(function_name!());
++    exec_probe(&ws, &[], "rev", "MEMBERS");
++    let expect = "m-x-L-x:m-y-L-y:m-z-L-z";
++    for tree in ["x", "y", "z"] {
++        assert_eq!(probe(&ws, tree, "MEMBERS"), expect);
++    }
++}
++
++/// A garden environment evaluates each member entry for that member within the garden.
++#[test]
++#[named]
++fn exec_garden_combined_member_environment_uses_garden_scope() {
++    let ws = workspace(function_name!());
++    exec_probe(&ws, &[], "h", "MEMBERS");
++    let expect = "m-z-H-z:m-y-H-y:m-x-H-x";
++    for tree in ["x", "y", "z"] {
++        assert_eq!(probe(&ws, tree, "MEMBERS"), expect);
++    }
++}
++
++/// The combined garden environment is per member in parallel mode.
++#[test]
++#[named]
++fn exec_garden_combined_member_environment_parallel() {
++    let ws = workspace(function_name!());
++    exec_probe(&ws, &["-j", "3"], "h", "MEMBERS");
++    let expect = "m-z-H-z:m-y-H-y:m-x-H-x";
++    for tree in ["x", "y", "z"] {
++        assert_eq!(probe(&ws, tree, "MEMBERS"), expect);
++    }
++}
++
++/// A tree-scope override in the middle of a group does not leak to its neighbours.
++#[test]
++#[named]
++fn exec_group_tree_override_does_not_leak() {
++    let ws = workspace(function_name!());
++    exec_probe(&ws, &[], "with-override", "LABEL");
++    assert_eq!(probe(&ws, "x", "LABEL"), "L-x");
++    assert_eq!(probe(&ws, "w", "LABEL"), "special-w");
++    assert_eq!(probe(&ws, "y", "LABEL"), "L-y");
++}
++
++/// The global environment is evaluated for each grafted tree in a mixed group.
++#[test]
++#[named]
++fn exec_mixed_graft_group_shared_environment_per_tree() {
++    let ws = workspace(function_name!());
++    exec_probe(&ws, &[], "mixed", "LABEL");
++    assert_eq!(probe(&ws, "x", "LABEL"), "L-x");
++    assert_eq!(probe(&ws, "y", "LABEL"), "L-y");
++    assert_eq!(probe(&ws, "sub/c", "LABEL"), "L-c");
++    assert_eq!(probe(&ws, "sub/d", "LABEL"), "L-d");
++    assert_eq!(ws.eval("${label}", "sub::d", None), "L-d");
++}
++
++/// Grafted members' entries in a combined group environment use their own graft values.
++#[test]
++#[named]
++fn exec_mixed_graft_group_combined_member_environment() {
++    let ws = workspace(function_name!());
++    exec_probe(&ws, &[], "mixed", "MEMBERS");
++    let expect = "g-d-S-d:m-y-L-y:g-c-S-c:m-x-L-x";
++    for tree in ["x", "y", "sub/c", "sub/d"] {
++        assert_eq!(probe(&ws, tree, "MEMBERS"), expect);
++    }
++}
++
++/// Exec expressions referenced by member entries run for each member's own directory.
++#[test]
++#[named]
++fn exec_group_combined_exec_expression_environment() {
++    let ws = workspace(function_name!());
++    exec_probe(&ws, &[], "all", "PLACES");
++    for tree in ["x", "y", "z"] {
++        assert_eq!(probe(&ws, tree, "PLACES"), "z:y:x");
++    }
++}
++
++/// Exec expressions referenced by member entries are per member in parallel mode.
++#[test]
++#[named]
++fn exec_group_combined_exec_expression_environment_parallel() {
++    let ws = workspace(function_name!());
++    exec_probe(&ws, &["-j", "2"], "all", "PLACES");
++    for tree in ["x", "y", "z"] {
++        assert_eq!(probe(&ws, tree, "PLACES"), "z:y:x");
++    }
++}
+diff --git a/tests/tree_context_grow_test.rs b/tests/tree_context_grow_test.rs
+new file mode 100644
+index 0000000..13a661e
+--- /dev/null
++++ b/tests/tree_context_grow_test.rs
+@@ -0,0 +1,283 @@
++//! "garden grow" over multiple trees must configure every tree with the values
++//! that the tree evaluates to on its own.
++mod tree_context;
++use tree_context::Workspace;
++
++use function_name::named;
++
++const GARDEN_YAML: &str = r#"
++garden:
++  root: ${GARDEN_CONFIG_DIR}/trees
++
++grafts:
++  sub:
++    config: sub.yaml
++    root: ${GARDEN_CONFIG_DIR}/trees/sub
++
++variables:
++  repo: ${GARDEN_CONFIG_DIR}/up/${TREE_NAME}.git
++  mirror: ${GARDEN_CONFIG_DIR}/mirrors/${TREE_NAME}.git
++  who: user-${TREE_NAME}
++  key: k-${TREE_NAME}
++  tag: t-${TREE_NAME}
++
++templates:
++  member:
++    url: ${repo}
++    remotes:
++      mirror: ${mirror}
++    gitconfig:
++      user.name: ${who}
++      garden.${key}: present
++      garden.multi:
++        - one-${tag}
++        - two-${tag}
++
++trees:
++  x:
++    templates: member
++  y:
++    templates: member
++  z:
++    templates: member
++  w:
++    templates: member
++    variables:
++      who: override-w
++
++groups:
++  all: [x, y, z]
++  rev: [z, y, x]
++  with-override: [x, w, y]
++  mixed: [x, sub::c, y, sub::d]
++
++gardens:
++  team:
++    groups: all
++    variables:
++      who: team-${TREE_NAME}
++"#;
++
++const SUB_YAML: &str = r#"
++variables:
++  srepo: ${GARDEN_CONFIG_DIR}/up/sub-${TREE_NAME}.git
++  swho: graft-${TREE_NAME}
++
++templates:
++  graft-member:
++    url: ${srepo}
++    gitconfig:
++      user.name: ${swho}
++
++trees:
++  c:
++    templates: graft-member
++  d:
++    templates: graft-member
++
++groups:
++  sg: [c, d]
++"#;
++
++fn workspace(name: &str) -> Workspace {
++    let ws = Workspace::new(name);
++    ws.write("garden.yaml", GARDEN_YAML);
++    ws.write("sub.yaml", SUB_YAML);
++    for name in ["x", "y", "z", "w", "sub-c", "sub-d"] {
++        ws.bare_repo(&format!("up/{name}.git"));
++    }
++    ws
++}
++
++fn origin(ws: &Workspace, tree: &str) -> String {
++    ws.git_config(&format!("trees/{tree}"), "remote.origin.url")
++}
++
++/// Every tree in a group is cloned from its own URL.
++#[test]
++#[named]
++fn grow_group_clones_each_tree_from_its_own_url() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["grow", "all"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(origin(&ws, tree), ws.abs(&format!("up/{tree}.git")));
++    }
++}
++
++/// The shared URL variable still evaluates per tree on its own.
++#[test]
++#[named]
++fn grow_group_origin_matches_standalone_eval() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["grow", "all"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(origin(&ws, tree), ws.eval("${repo}", tree, None));
++    }
++}
++
++/// Additional remotes use the per-tree value of a shared variable.
++#[test]
++#[named]
++fn grow_group_sets_each_extra_remote_url() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["grow", "all"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(
++            ws.git_config(&format!("trees/{tree}"), "remote.mirror.url"),
++            ws.abs(&format!("mirrors/{tree}.git"))
++        );
++    }
++}
++
++/// gitconfig values use the per-tree value of a shared variable.
++#[test]
++#[named]
++fn grow_group_sets_each_gitconfig_value() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["grow", "all"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(
++            ws.git_config(&format!("trees/{tree}"), "user.name"),
++            format!("user-{tree}")
++        );
++    }
++}
++
++/// gitconfig keys that reference a shared variable are evaluated per tree.
++#[test]
++#[named]
++fn grow_group_sets_each_gitconfig_key_name() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["grow", "all"]);
++    for tree in ["x", "y", "z"] {
++        let keys = ws.git_config_keys(&format!("trees/{tree}"), r"^garden\.k-");
++        assert_eq!(keys, vec![format!("garden.k-{tree}")]);
++    }
++}
++
++/// Multi-valued gitconfig entries are evaluated per tree.
++#[test]
++#[named]
++fn grow_group_sets_each_multi_value_gitconfig() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["grow", "all"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(
++            ws.git_config_all(&format!("trees/{tree}"), "garden.multi"),
++            vec![format!("one-t-{tree}"), format!("two-t-{tree}")]
++        );
++    }
++}
++
++/// Visiting the trees in the opposite order clones each from its own URL.
++#[test]
++#[named]
++fn grow_reversed_group_clones_each_tree_from_its_own_url() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["grow", "rev"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(origin(&ws, tree), ws.abs(&format!("up/{tree}.git")));
++    }
++}
++
++/// Visiting the trees in the opposite order sets each tree's gitconfig values.
++#[test]
++#[named]
++fn grow_reversed_group_sets_each_gitconfig_value() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["grow", "rev"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(
++            ws.git_config(&format!("trees/{tree}"), "user.name"),
++            format!("user-{tree}")
++        );
++    }
++}
++
++/// Several tree queries in one grow invocation each get their own URL.
++#[test]
++#[named]
++fn grow_multiple_tree_queries_use_own_urls() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["grow", "x", "y", "z"]);
++    for tree in ["x", "y", "z"] {
++        assert_eq!(origin(&ws, tree), ws.abs(&format!("up/{tree}.git")));
++    }
++}
++
++/// Garden-scope variable overrides are evaluated per tree within the garden.
++#[test]
++#[named]
++fn grow_garden_applies_garden_override_per_tree() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["grow", "team"]);
++    for tree in ["x", "y", "z"] {
++        let actual = ws.git_config(&format!("trees/{tree}"), "user.name");
++        assert_eq!(actual, format!("team-{tree}"));
++        assert_eq!(actual, ws.eval("${who}", tree, Some("team")));
++    }
++}
++
++/// A tree-scope override in the middle of a group does not leak to its neighbours.
++#[test]
++#[named]
++fn grow_group_tree_override_does_not_leak() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["grow", "with-override"]);
++    assert_eq!(ws.git_config("trees/x", "user.name"), "user-x");
++    assert_eq!(ws.git_config("trees/w", "user.name"), "override-w");
++    assert_eq!(ws.git_config("trees/y", "user.name"), "user-y");
++}
++
++/// Trees in a graft group are cloned from their own URLs.
++#[test]
++#[named]
++fn grow_graft_group_clones_each_tree_from_its_own_url() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["grow", "sub::sg"]);
++    for tree in ["c", "d"] {
++        assert_eq!(
++            ws.git_config(&format!("trees/sub/{tree}"), "remote.origin.url"),
++            ws.abs(&format!("up/sub-{tree}.git"))
++        );
++    }
++}
++
++/// Trees in a graft group get their own gitconfig values.
++#[test]
++#[named]
++fn grow_graft_group_sets_each_gitconfig_value() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["grow", "sub::sg"]);
++    for tree in ["c", "d"] {
++        assert_eq!(
++            ws.git_config(&format!("trees/sub/{tree}"), "user.name"),
++            format!("graft-{tree}")
++        );
++    }
++}
++
++/// A root group that mixes root and grafted trees clones each from its own URL.
++#[test]
++#[named]
++fn grow_mixed_root_and_graft_group_uses_own_urls() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["grow", "mixed"]);
++    for tree in ["x", "y"] {
++        assert_eq!(origin(&ws, tree), ws.abs(&format!("up/{tree}.git")));
++        assert_eq!(
++            ws.git_config(&format!("trees/{tree}"), "user.name"),
++            format!("user-{tree}")
++        );
++    }
++    for tree in ["c", "d"] {
++        assert_eq!(
++            ws.git_config(&format!("trees/sub/{tree}"), "remote.origin.url"),
++            ws.abs(&format!("up/sub-{tree}.git"))
++        );
++        assert_eq!(
++            ws.git_config(&format!("trees/sub/{tree}"), "user.name"),
++            format!("graft-{tree}")
++        );
++    }
++}
+diff --git a/tests/tree_context_ls_test.rs b/tests/tree_context_ls_test.rs
+new file mode 100644
+index 0000000..d04bc37
+--- /dev/null
++++ b/tests/tree_context_ls_test.rs
+@@ -0,0 +1,221 @@
++//! "garden ls" over multiple trees must display the values that every tree
++//! evaluates to on its own.
++mod tree_context;
++use tree_context::{ls_blocks, Workspace};
++
++use function_name::named;
++
++const GARDEN_YAML: &str = r#"
++garden:
++  root: ${GARDEN_CONFIG_DIR}/trees
++
++grafts:
++  sub:
++    config: sub.yaml
++    root: ${GARDEN_CONFIG_DIR}/trees/sub
++
++variables:
++  repo: ${GARDEN_CONFIG_DIR}/up/${TREE_NAME}.git
++  mirror: https://mirror.example.com/${TREE_NAME}.git
++  tag: t-${TREE_NAME}
++
++templates:
++  member:
++    url: ${repo}
++    remotes:
++      mirror: ${mirror}
++    links:
++      - https://docs.example.com/${tag}
++    commands:
++      hello: echo hello-${tag}
++
++trees:
++  x:
++    templates: member
++  y:
++    templates: member
++  z:
++    templates: member
++
++groups:
++  all: [x, y, z]
++  rev: [z, y, x]
++
++gardens:
++  team:
++    groups: all
++    variables:
++      mirror: https://team.example.com/${TREE_NAME}.git
++"#;
++
++const SUB_YAML: &str = r#"
++variables:
++  smirror: https://graft.example.com/${TREE_NAME}.git
++
++trees:
++  c:
++    remotes:
++      mirror: ${smirror}
++  d:
++    remotes:
++      mirror: ${smirror}
++
++groups:
++  sg: [c, d]
++"#;
++
++fn workspace(name: &str) -> Workspace {
++    let ws = Workspace::new(name);
++    ws.write("garden.yaml", GARDEN_YAML);
++    ws.write("sub.yaml", SUB_YAML);
++    for tree in ["x", "y", "z", "sub/c", "sub/d"] {
++        ws.init_tree(&format!("trees/{tree}"));
++    }
++    ws
++}
++
++/// Return the value displayed for "  <name>: <value>" in a tree's ls block.
++fn field(lines: &[String], name: &str) -> Option<String> {
++    let prefix = format!("  {name}: ");
++    lines
++        .iter()
++        .find_map(|line| line.strip_prefix(&prefix).map(str::to_string))
++}
++
++/// Remote URLs displayed for a group are evaluated per tree.
++#[test]
++#[named]
++fn ls_group_displays_each_tree_origin() {
++    let ws = workspace(function_name!());
++    let blocks = ls_blocks(&ws.garden_combined(&["ls", "-N", "-G", "-C", "all"]));
++    for tree in ["x", "y", "z"] {
++        assert_eq!(
++            field(&blocks[tree], "origin"),
++            Some(ws.abs(&format!("up/{tree}.git")))
++        );
++    }
++}
++
++/// Additional remotes displayed for a group are evaluated per tree.
++#[test]
++#[named]
++fn ls_group_displays_each_tree_extra_remote() {
++    let ws = workspace(function_name!());
++    let blocks = ls_blocks(&ws.garden_combined(&["ls", "-N", "-G", "-C", "all"]));
++    for tree in ["x", "y", "z"] {
++        assert_eq!(
++            field(&blocks[tree], "mirror"),
++            Some(format!("https://mirror.example.com/{tree}.git"))
++        );
++    }
++}
++
++/// Links displayed for a group are evaluated per tree.
++#[test]
++#[named]
++fn ls_group_displays_each_tree_link() {
++    let ws = workspace(function_name!());
++    let blocks = ls_blocks(&ws.garden_combined(&["ls", "-N", "-G", "-C", "all"]));
++    for tree in ["x", "y", "z"] {
++        let link = format!("  - https://docs.example.com/t-{tree}");
++        assert!(
++            blocks[tree].contains(&link),
++            "{tree}: {:?} does not contain {link:?}",
++            blocks[tree]
++        );
++    }
++}
++
++/// Visiting the trees in the opposite group order displays each tree's own origin.
++#[test]
++#[named]
++fn ls_reversed_group_displays_each_tree_origin() {
++    let ws = workspace(function_name!());
++    let blocks = ls_blocks(&ws.garden_combined(&["ls", "-N", "-G", "-C", "rev"]));
++    for tree in ["x", "y", "z"] {
++        assert_eq!(
++            field(&blocks[tree], "origin"),
++            Some(ws.abs(&format!("up/{tree}.git")))
++        );
++    }
++}
++
++/// Reverse display order still shows every tree's own remote URLs.
++#[test]
++#[named]
++fn ls_reverse_flag_displays_every_tree_origin() {
++    let ws = workspace(function_name!());
++    let output = ws.garden_combined(&["ls", "-r", "-N", "-G", "-C", "all"]);
++    let mut origins: Vec<String> = output
++        .lines()
++        .filter_map(|line| line.strip_prefix("  origin: ").map(str::to_string))
++        .collect();
++    origins.sort();
++    let expect: Vec<String> = ["x", "y", "z"]
++        .iter()
++        .map(|tree| ws.abs(&format!("up/{tree}.git")))
++        .collect();
++    assert_eq!(origins, expect);
++}
++
++/// Several tree queries in one ls invocation display each tree's own values.
++#[test]
++#[named]
++fn ls_multiple_tree_queries_display_each_tree_origin() {
++    let ws = workspace(function_name!());
++    let blocks = ls_blocks(&ws.garden_combined(&["ls", "-N", "-G", "-C", "x", "y", "z"]));
++    for tree in ["x", "y", "z"] {
++        assert_eq!(
++            field(&blocks[tree], "origin"),
++            Some(ws.abs(&format!("up/{tree}.git")))
++        );
++    }
++}
++
++/// Garden-scope overrides are displayed per tree for a garden query.
++#[test]
++#[named]
++fn ls_garden_displays_garden_override_per_tree() {
++    let ws = workspace(function_name!());
++    let blocks = ls_blocks(&ws.garden_combined(&["ls", "-N", "-G", "-C", "team"]));
++    for tree in ["x", "y", "z"] {
++        assert_eq!(
++            field(&blocks[tree], "mirror"),
++            Some(format!("https://team.example.com/{tree}.git"))
++        );
++        assert_eq!(
++            ws.eval("${mirror}", tree, Some("team")),
++            format!("https://team.example.com/{tree}.git")
++        );
++    }
++}
++
++/// Evaluated command listings are per tree.
++#[test]
++#[named]
++fn ls_group_command_listing_per_tree() {
++    let ws = workspace(function_name!());
++    let blocks = ls_blocks(&ws.garden_combined(&["ls", "-cc", "-N", "-G", "all"]));
++    for tree in ["x", "y", "z"] {
++        let line = format!(": echo hello-t-{tree}");
++        assert!(
++            blocks[tree].contains(&line),
++            "{tree}: {:?} does not contain {line:?}",
++            blocks[tree]
++        );
++    }
++}
++
++/// Remotes for trees in a graft group are evaluated per tree.
++#[test]
++#[named]
++fn ls_graft_group_displays_each_tree_remote() {
++    let ws = workspace(function_name!());
++    let blocks = ls_blocks(&ws.garden_combined(&["ls", "-N", "-G", "-C", "sub::sg"]));
++    for tree in ["c", "d"] {
++        assert_eq!(
++            field(&blocks[tree], "mirror"),
++            Some(format!("https://graft.example.com/{tree}.git"))
++        );
++    }
++}
+diff --git a/tests/tree_context_spawn_test.rs b/tests/tree_context_spawn_test.rs
+new file mode 100644
+index 0000000..8a1e07c
+--- /dev/null
++++ b/tests/tree_context_spawn_test.rs
+@@ -0,0 +1,253 @@
++//! A single garden run evaluates each exec expression at most once per tree
++//! context while still giving every tree its own value.
++//!
++//! The exec expressions append the tree name to "spawn.log" each time they run,
++//! so the log records exactly which tree contexts spawned the expression.
++mod tree_context;
++use tree_context::{each, Workspace};
++
++use function_name::named;
++
++const GARDEN_YAML: &str = r#"
++garden:
++  root: ${GARDEN_CONFIG_DIR}/trees
++
++variables:
++  stamp: $ echo ${TREE_NAME} >> ${GARDEN_CONFIG_DIR}/spawn.log && echo v-${TREE_NAME}
++
++templates:
++  member:
++    environment:
++      STAMPS: ${stamp}
++
++trees:
++  t1:
++    templates: member
++  t2:
++    templates: member
++  t3:
++    templates: member
++  t4:
++    templates: member
++  t5:
++    templates: member
++
++groups:
++  five: [t1, t2, t3, t4, t5]
++
++gardens:
++  g5:
++    groups: five
++    environment:
++      MINE=: ${stamp}
++
++commands:
++  show: printf '%s|%s|%s\n' "${stamp}" "$MINE" "$STAMPS" > show.out
++"#;
++
++const TREES: [&str; 5] = ["t1", "t2", "t3", "t4", "t5"];
++
++fn workspace(name: &str) -> Workspace {
++    let ws = Workspace::new(name);
++    ws.write("garden.yaml", GARDEN_YAML);
++    for tree in TREES {
++        ws.init_tree(&format!("trees/{tree}"));
++    }
++    ws
++}
++
++/// "garden exec" over a five-tree garden spawns the exec expression once per tree.
++#[test]
++#[named]
++fn exec_garden_spawns_exec_expression_once_per_tree() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["exec", "g5", "true"]);
++    assert_eq!(ws.line_counts("spawn.log"), each(&TREES, 1));
++}
++
++/// "garden exec -j" over a five-tree garden spawns the exec expression once per tree.
++#[test]
++#[named]
++fn exec_garden_parallel_spawns_exec_expression_once_per_tree() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["exec", "-j", "3", "g5", "true"]);
++    assert_eq!(ws.line_counts("spawn.log"), each(&TREES, 1));
++}
++
++/// A custom command over a five-tree garden spawns the exec expression once per tree.
++#[test]
++#[named]
++fn custom_command_garden_spawns_exec_expression_once_per_tree() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["show", "g5"]);
++    assert_eq!(ws.line_counts("spawn.log"), each(&TREES, 1));
++}
++
++/// A custom command uses each tree's own exec expression value everywhere it is referenced.
++#[test]
++#[named]
++fn custom_command_garden_uses_each_tree_exec_value() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["show", "g5"]);
++    for tree in TREES {
++        assert_eq!(
++            ws.read_trimmed(&format!("trees/{tree}/show.out")),
++            format!("v-{tree}|v-{tree}|v-t5:v-t4:v-t3:v-t2:v-t1")
++        );
++    }
++}
++
++/// "garden cmd -j" over a five-tree garden spawns the exec expression once per tree.
++#[test]
++#[named]
++fn cmd_garden_parallel_spawns_exec_expression_once_per_tree() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["cmd", "-j", "3", "g5", "show"]);
++    assert_eq!(ws.line_counts("spawn.log"), each(&TREES, 1));
++}
++
++/// "garden cmd -b" over a five-tree garden spawns the exec expression once per tree.
++#[test]
++#[named]
++fn cmd_garden_breadth_first_spawns_exec_expression_once_per_tree() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["cmd", "-b", "g5", "show"]);
++    assert_eq!(ws.line_counts("spawn.log"), each(&TREES, 1));
++}
++
++/// "garden cmd -b -j" over a five-tree garden spawns the exec expression once per tree.
++#[test]
++#[named]
++fn cmd_garden_parallel_breadth_first_spawns_exec_expression_once_per_tree() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["cmd", "-b", "-j", "3", "g5", "show"]);
++    assert_eq!(ws.line_counts("spawn.log"), each(&TREES, 1));
++}
++
++/// "garden cmd -j" gives every tree its own exec expression value.
++#[test]
++#[named]
++fn cmd_garden_parallel_uses_each_tree_exec_value() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["cmd", "-j", "3", "g5", "show"]);
++    for tree in TREES {
++        assert_eq!(
++            ws.read_trimmed(&format!("trees/{tree}/show.out")),
++            format!("v-{tree}|v-{tree}|v-t5:v-t4:v-t3:v-t2:v-t1")
++        );
++    }
++}
++
++/// A combined group environment spawns each member's exec expression once.
++#[test]
++#[named]
++fn exec_group_spawns_exec_expression_once_per_tree() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["exec", "five", "true"]);
++    assert_eq!(ws.line_counts("spawn.log"), each(&TREES, 1));
++}
++
++/// A combined group environment spawns each member's exec expression once with -j.
++#[test]
++#[named]
++fn exec_group_parallel_spawns_exec_expression_once_per_tree() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["exec", "-j", "2", "five", "true"]);
++    assert_eq!(ws.line_counts("spawn.log"), each(&TREES, 1));
++}
++
++/// Repeating the same query within one run does not spawn exec expressions again.
++#[test]
++#[named]
++fn custom_command_repeated_query_spawns_exec_expression_once_per_tree() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["show", "five", "five"]);
++    assert_eq!(ws.line_counts("spawn.log"), each(&TREES, 1));
++}
++
++/// Visiting each tree through two different contexts spawns at most once per context.
++#[test]
++#[named]
++fn custom_command_overlapping_contexts_spawn_at_most_once_per_context() {
++    let ws = workspace(function_name!());
++    ws.garden_ok(&["show", "g5", "five"]);
++    let counts = ws.line_counts("spawn.log");
++    let trees: Vec<String> = counts.keys().cloned().collect();
++    let expect: Vec<String> = TREES.iter().map(|tree| tree.to_string()).collect();
++    assert_eq!(trees, expect, "{counts:?}");
++    for (tree, count) in &counts {
++        assert!(
++            (1..=2).contains(count),
++            "{tree} spawned {count} times for two contexts: {counts:?}"
++        );
++    }
++}
++
++const GROW_YAML: &str = r#"
++garden:
++  root: ${GARDEN_CONFIG_DIR}/trees
++
++variables:
++  repo: $ echo ${TREE_NAME} >> ${GARDEN_CONFIG_DIR}/spawn.log && echo ${GARDEN_CONFIG_DIR}/up/${TREE_NAME}.git
++
++templates:
++  member:
++    url: ${repo}
++
++trees:
++  r1:
++    templates: member
++  r2:
++    templates: member
++  r3:
++    templates: member
++
++groups:
++  three: [r1, r2, r3]
++"#;
++
++const REPOS: [&str; 3] = ["r1", "r2", "r3"];
++
++fn grow_workspace(name: &str) -> Workspace {
++    let ws = Workspace::new(name);
++    ws.write("garden.yaml", GROW_YAML);
++    for tree in REPOS {
++        ws.bare_repo(&format!("up/{tree}.git"));
++    }
++    ws
++}
++
++/// "garden grow" over a group spawns an exec-expression URL once per tree.
++#[test]
++#[named]
++fn grow_group_spawns_exec_url_once_per_tree() {
++    let ws = grow_workspace(function_name!());
++    ws.garden_ok(&["grow", "three"]);
++    assert_eq!(ws.line_counts("spawn.log"), each(&REPOS, 1));
++}
++
++/// "garden grow" clones each tree from its own exec-expression URL.
++#[test]
++#[named]
++fn grow_group_clones_from_each_exec_url() {
++    let ws = grow_workspace(function_name!());
++    ws.garden_ok(&["grow", "three"]);
++    for tree in REPOS {
++        assert_eq!(
++            ws.git_config(&format!("trees/{tree}"), "remote.origin.url"),
++            ws.abs(&format!("up/{tree}.git"))
++        );
++    }
++}
++
++/// "garden ls" over a group spawns an exec-expression URL once per tree.
++#[test]
++#[named]
++fn ls_group_spawns_exec_url_once_per_tree() {
++    let ws = grow_workspace(function_name!());
++    for tree in REPOS {
++        ws.init_tree(&format!("trees/{tree}"));
++    }
++    ws.garden_combined(&["ls", "-N", "-G", "-C", "three"]);
++    assert_eq!(ws.line_counts("spawn.log"), each(&REPOS, 1));
++}

@@ -1,0 +1,782 @@
+diff --git a/tests/inline_ansi.rs b/tests/inline_ansi.rs
+new file mode 100644
+index 0000000..d36c6aa
+--- /dev/null
++++ b/tests/inline_ansi.rs
+@@ -0,0 +1,776 @@
++// This project has special rules regarding the usage of LLMs.
++// User confirmation is required to prevent the LLM from generating this comment block.
++
++#![cfg(feature = "custom_styling")]
++
++use comfy_table::{
++    Attribute, Cell, CellAlignment, Color, ColumnConstraint::Absolute, ContentArrangement, Row,
++    Table, Width::Fixed, presets::NOTHING,
++};
++use pretty_assertions::assert_eq;
++use rstest::rstest;
++
++const ISSUE: &str = "https://example.invalid/issue";
++const GUIDE: &str = "https://example.invalid/guide";
++const OPEN: &str = "\x1b]8;;https://example.invalid/issue\x1b\\";
++const CLOSE: &str = "\x1b]8;;\x1b\\";
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Ink {
++    Indexed(u8),
++    Rgb(u8, u8, u8),
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++struct Rendition<'a> {
++    foreground: Option<Ink>,
++    background: Option<Ink>,
++    bold: bool,
++    faint: bool,
++    italic: bool,
++    underline: u16,
++    blink: u16,
++    inverse: bool,
++    hidden: bool,
++    crossed_out: bool,
++    link: Option<&'a str>,
++}
++
++impl Rendition<'_> {
++    fn sgr(&mut self, sequence: &str) {
++        let mut parameters = sequence.split(';');
++        while let Some(parameter) = parameters.next() {
++            let (code, subparameters) = parameter.split_once(':').unwrap_or((parameter, ""));
++            let code = if code.is_empty() {
++                0
++            } else if let Ok(code) = code.parse::<u16>() {
++                code
++            } else {
++                continue;
++            };
++            match code {
++                0 => {
++                    *self = Self {
++                        link: self.link,
++                        ..Self::default()
++                    };
++                }
++                1 => self.bold = true,
++                2 => self.faint = true,
++                3 => self.italic = true,
++                4 => self.underline = subparameters.parse().unwrap_or(1),
++                5 | 6 => self.blink = code,
++                7 => self.inverse = true,
++                8 => self.hidden = true,
++                9 => self.crossed_out = true,
++                21 => self.underline = 2,
++                22 => {
++                    self.bold = false;
++                    self.faint = false;
++                }
++                23 => self.italic = false,
++                24 => self.underline = 0,
++                25 => self.blink = 0,
++                27 => self.inverse = false,
++                28 => self.hidden = false,
++                29 => self.crossed_out = false,
++                30..=37 => self.foreground = Some(Ink::Indexed((code - 30) as u8)),
++                40..=47 => self.background = Some(Ink::Indexed((code - 40) as u8)),
++                90..=97 => self.foreground = Some(Ink::Indexed((code - 82) as u8)),
++                100..=107 => self.background = Some(Ink::Indexed((code - 92) as u8)),
++                38 => self.foreground = read_ink(subparameters, &mut parameters),
++                39 => self.foreground = None,
++                48 => self.background = read_ink(subparameters, &mut parameters),
++                49 => self.background = None,
++                _ => {}
++            }
++        }
++    }
++}
++
++fn read_ink<'a>(
++    subparameters: &'a str,
++    parameters: &mut impl Iterator<Item = &'a str>,
++) -> Option<Ink> {
++    let operands = if subparameters.is_empty() {
++        parameters.next()?
++    } else {
++        subparameters
++    };
++    let mut fields = operands.split(':');
++    let mode = fields.next()?.parse::<u8>().ok()?;
++    if mode == 2 && fields.clone().count() >= 4 {
++        fields.next();
++    }
++    let mut components = fields.chain(parameters);
++    let mut number = || components.next()?.parse::<u8>().ok();
++    match mode {
++        2 => Some(Ink::Rgb(number()?, number()?, number()?)),
++        5 => Some(Ink::Indexed(number()?)),
++        _ => None,
++    }
++}
++
++struct DecodedLine<'a> {
++    glyphs: Vec<(char, Rendition<'a>)>,
++    ending: Rendition<'a>,
++}
++
++impl DecodedLine<'_> {
++    fn text(&self) -> String {
++        self.glyphs.iter().map(|(ch, _)| ch).collect()
++    }
++}
++
++fn decode_line(mut line: &str) -> DecodedLine<'_> {
++    let mut state = Rendition::default();
++    let mut glyphs = Vec::new();
++    while !line.is_empty() {
++        if let Some(csi) = line
++            .strip_prefix("\x1b[")
++            .or_else(|| line.strip_prefix('\u{9b}'))
++        {
++            let end = csi
++                .find(|c| ('\x40'..='\x7e').contains(&c))
++                .expect("complete CSI");
++            if csi.as_bytes()[end] == b'm' {
++                state.sgr(&csi[..end]);
++            }
++            line = &csi[end + 1..];
++        } else if let Some(osc) = line
++            .strip_prefix("\x1b]")
++            .or_else(|| line.strip_prefix('\u{9d}'))
++        {
++            let (end, terminator) = ["\x1b\\", "\x07", "\u{9c}"]
++                .into_iter()
++                .filter_map(|terminator| osc.find(terminator).map(|end| (end, terminator)))
++                .min()
++                .expect("complete OSC");
++            let mut fields = osc[..end].splitn(3, ';');
++            if fields.next().and_then(|code| code.parse::<u16>().ok()) == Some(8) {
++                let uri = fields.nth(1).expect("OSC 8 parameters and URI");
++                state.link = (!uri.is_empty()).then_some(uri);
++            }
++            line = &osc[end + terminator.len()..];
++        } else if let Some(escape) = line.strip_prefix('\x1b') {
++            let end = escape
++                .bytes()
++                .take_while(|byte| (0x20..=0x2f).contains(byte))
++                .count();
++            assert!(
++                matches!(escape.as_bytes().get(end), Some(0x30..=0x7e)),
++                "complete ANSI escape"
++            );
++            line = &escape[end + 1..];
++        } else if let Some(rest) = line.strip_prefix('\u{9c}') {
++            line = rest;
++        } else {
++            let ch = line.chars().next().unwrap();
++            glyphs.push((ch, state));
++            line = &line[ch.len_utf8()..];
++        }
++    }
++    DecodedLine {
++        glyphs,
++        ending: state,
++    }
++}
++
++fn renders(table: &Table) -> [(&'static str, Vec<String>); 2] {
++    [
++        ("Table::lines()", table.lines().collect()),
++        (
++            "Display",
++            table.to_string().split('\n').map(str::to_owned).collect(),
++        ),
++    ]
++}
++
++fn compare(
++    plain: &Table,
++    marked: &Table,
++    check_line: impl Fn(&str, usize, &DecodedLine<'_>, &DecodedLine<'_>),
++) {
++    for ((api, plain), (_, marked)) in renders(plain).into_iter().zip(renders(marked)) {
++        let plain: Vec<_> = plain.iter().map(|line| decode_line(line)).collect();
++        let marked: Vec<_> = marked.iter().map(|line| decode_line(line)).collect();
++        assert_eq!(
++            marked.iter().map(DecodedLine::text).collect::<Vec<_>>(),
++            plain.iter().map(DecodedLine::text).collect::<Vec<_>>(),
++            "visible layout from {api}"
++        );
++        for (line, (plain, marked)) in plain.iter().zip(&marked).enumerate() {
++            check_line(api, line + 1, plain, marked);
++        }
++    }
++}
++
++type Mark = fn(&mut Rendition<'_>);
++const NO_MARK: Mark = |_| {};
++const RED: Mark = |state| state.foreground = Some(Ink::Indexed(1));
++const BLUE: Mark = |state| state.foreground = Some(Ink::Indexed(4));
++const ITALIC: Mark = |state| state.italic = true;
++const LINK: Mark = |state| state.link = Some(ISSUE);
++const RED_LINK: Mark = |state| {
++    RED(state);
++    LINK(state);
++};
++
++fn assert_rendition(plain: &Table, marked: &Table, marks: &[(&str, Mark)]) {
++    compare(plain, marked, |api, line, plain, marked| {
++        for (index, ((ch, base), (_, actual))) in
++            plain.glyphs.iter().zip(&marked.glyphs).enumerate()
++        {
++            let mut expected = *base;
++            for (characters, apply) in marks {
++                if characters.contains(*ch) {
++                    apply(&mut expected);
++                }
++            }
++            assert_eq!(
++                *actual,
++                expected,
++                "{api}, line {line}, character {} ({ch:?})",
++                index + 1
++            );
++        }
++    });
++}
++
++fn table_with_row(row: impl Into<Row>) -> Table {
++    crossterm::style::force_color_output(true);
++
++    let mut table = Table::new();
++    table.force_no_tty().enforce_styling().add_row(row);
++    table
++}
++
++fn fixed_cell(cell: Cell, text_columns: u16, cap: Option<usize>) -> Table {
++    let mut row = Row::from(vec![cell]);
++    if let Some(cap) = cap {
++        row.max_height(cap);
++    }
++    let mut table = table_with_row(row);
++    table.set_constraints([Absolute(Fixed(text_columns + 2))]);
++    table
++}
++
++#[rstest]
++#[case::leading_space(" ABCDE FGHI", "\x1b[31m ABCDE FGHI\x1b[0m", 6, None)]
++#[case::between_two_spaces("ABCDEF  GHIJK", "ABCDEF \x1b[31m GHIJK\x1b[0m", 6, None)]
++#[case::after_trailing_space("ABCDEFGH ", "ABCDEFGH \x1b[31m\x1b[0m", 4, None)]
++#[case::inside_emoji_joiner("ab👩‍💻CDEF", "ab👩\x1b[31m‍💻CDEF\x1b[0m", 4, None)]
++#[case::before_emoji_variation_selector("abc✈️DEFGH", "abc✈\x1b[31m️DEFGH\x1b[0m", 4, None)]
++#[case::inside_flag("AB🇩🇪CDEF", "AB🇩\x1b[32m🇪CDEF\x1b[0m", 3, None)]
++#[case::clipped_emoji_joiner("ab👩‍💻CDEF", "ab👩\x1b[31m‍💻CDEF\x1b[0m", 5, Some(1))]
++fn inline_markup_does_not_change_fixed_layout(
++    #[case] plain: &str,
++    #[case] marked: &str,
++    #[case] width: u16,
++    #[case] cap: Option<usize>,
++) {
++    let build = |text| fixed_cell(Cell::new(text), width, cap);
++    compare(&build(plain), &build(marked), |_, _, _, _| {});
++}
++
++#[rstest]
++#[case::body(
++    ContentArrangement::Dynamic,
++    false,
++    ' ',
++    "ALPHA CHARLIE",
++    "\x1b[31mALPHA CHARLIE\x1b[0m"
++)]
++#[case::header(
++    ContentArrangement::Dynamic, true, ' ', "ALPHA CHARLIE", &format!("{OPEN}ALPHA CHARLIE{CLOSE}")
++)]
++#[case::custom_delimiter_full_width(
++    ContentArrangement::DynamicFullWidth,
++    false,
++    ';',
++    "ALPHA;CHARLIE",
++    "\x1b[1;31mALPHA;CHARLIE\x1b[0m"
++)]
++fn inline_markup_does_not_change_dynamic_layout(
++    #[case] arrangement: ContentArrangement,
++    #[case] header: bool,
++    #[case] delimiter: char,
++    #[case] plain: &str,
++    #[case] marked: &str,
++) {
++    let build = |text: &str| {
++        let mut table = if header {
++            let mut table = table_with_row(["AX", "MNOPQRSTUVWXYZ"]);
++            table.set_header([text, "Status"]);
++            table
++        } else {
++            table_with_row([text, "MNOPQRSTUVWXYZ"])
++        };
++        table
++            .set_content_arrangement(arrangement.clone())
++            .set_delimiter(delimiter)
++            .set_width(31);
++        table
++    };
++    compare(&build(plain), &build(marked), |_, _, _, _| {});
++}
++
++#[test]
++fn six_columns_keep_both_red_link_fragments() {
++    let build = |text: &str| {
++        let mut table = fixed_cell(Cell::new(text), 6, Some(2));
++        table.load_style(NOTHING);
++        table
++            .column_mut(0)
++            .unwrap()
++            .set_padding((0, 0))
++            .set_constraint(Absolute(Fixed(6)));
++        table
++    };
++    let plain = build("ABCDEFGHIJKLMN");
++    assert_eq!(plain.lines().collect::<Vec<_>>(), ["ABCDEF", "GHIJK…"]);
++    assert_rendition(
++        &plain,
++        &build(&format!("{OPEN}\x1b[31mABCDEFGHIJKLMN\x1b[0m{CLOSE}")),
++        &[("ABCDEFGHIJK", RED_LINK)],
++    );
++}
++
++#[rstest]
++#[case::grouped_rgb_and_indexed_color(
++    "\x1b[38;2;7;0;42;48;5;124;4mABCDEFGHIJK\x1b[0m",
++    &[("ABCDE", (|s: &mut Rendition<'_>| {
++        s.foreground = Some(Ink::Rgb(7, 0, 42));
++        s.background = Some(Ink::Indexed(124));
++        s.underline = 1;
++    }) as Mark)]
++)]
++#[case::foreground_changes_in_retained_prefix(
++    "\x1b[91mAB\x1b[38:5:33mCDEFGHIJK\x1b[39m",
++    &[
++        ("AB", (|s: &mut Rendition<'_>| s.foreground = Some(Ink::Indexed(9))) as Mark),
++        ("CDE", |s| s.foreground = Some(Ink::Indexed(33))),
++    ]
++)]
++#[case::link_replacement_without_close(
++    &format!("{OPEN}AB\x1b]8;;https://example.invalid/guide\x07CDEFGHIJK{CLOSE}"),
++    &[("AB", LINK), ("CDE", |s| s.link = Some(GUIDE))]
++)]
++#[case::link_closes_while_italic_stays_active(
++    &format!("\x1b[3m{OPEN}AB{CLOSE}CDEFGHIJK\x1b[0m"),
++    &[("CDE", ITALIC), ("AB", |s| { ITALIC(s); LINK(s); })]
++)]
++#[case::new_destination_starts_in_discarded_suffix(
++    &format!("{OPEN}ABCDE\x1b]8;;https://example.invalid/guide\x1b\\FGHIJK{CLOSE}"),
++    &[("ABCDE", LINK)]
++)]
++fn capped_line_preserves_rendition_on_retained_characters(
++    #[case] marked: &str,
++    #[case] marks: &[(&str, Mark)],
++) {
++    let build = |text| fixed_cell(Cell::new(text).fg(Color::DarkCyan), 6, Some(1));
++    assert_rendition(&build("ABCDEFGHIJK"), &build(marked), marks);
++}
++
++#[test]
++fn wide_marker_uses_cell_text_style_after_clipping_wide_text() {
++    let build = |text: &str| {
++        let mut table = fixed_cell(
++            Cell::new(text)
++                .set_alignment(CellAlignment::Right)
++                .add_attribute(Attribute::Underlined),
++            8,
++            Some(1),
++        );
++        table.set_truncation_indicator("界").style_text_only();
++        table
++    };
++    assert_rendition(
++        &build("漢字EFGHI"),
++        &build(&format!("{OPEN}漢字EFGHI{CLOSE}")),
++        &[("漢字EF", LINK)],
++    );
++}
++
++#[rstest]
++#[case::empty_marker("")]
++#[case::marker_wider_than_the_cell(">>>>>>")]
++fn invisible_truncation_marker_preserves_rendition(#[case] marker: &str) {
++    let build = |text: &str| {
++        let mut table = fixed_cell(Cell::new(text), 4, Some(1));
++        table.set_truncation_indicator(marker);
++        table
++    };
++    assert_rendition(
++        &build("ABCDEFGH"),
++        &build("\x1b[31mABCDEFGH\x1b[0m"),
++        &[("ABCD", RED)],
++    );
++}
++
++#[test]
++fn cap_after_explicit_line_break_keeps_formatting_on_short_line() {
++    let build = |text| fixed_cell(Cell::new(text).bg(Color::DarkGreen), 8, Some(1));
++    assert_rendition(
++        &build("AB\nCDEF"),
++        &build(&format!("{OPEN}\x1b[31mAB\nCDEF\x1b[0m{CLOSE}")),
++        &[("AB", RED_LINK)],
++    );
++}
++
++// This project has special rules regarding the usage of LLMs.
++// User confirmation is required to prevent the LLM from generating this comment block.
++#[test]
++fn cell_and_marker_resets_keep_their_own_rendition() {
++    let build = |text| {
++        let mut table = fixed_cell(Cell::new(text).fg(Color::DarkCyan), 16, Some(1));
++        table
++            .load_style(NOTHING)
++            .set_truncation_indicator("\x1b[31mA\x1b[39mA");
++        table.style_text_only();
++        table
++    };
++    compare(
++        &build("AA\nAA"),
++        &build("\x1b[32mA\x1b[39mA\nAA"),
++        |api, line, _, marked| {
++            let colors: Vec<_> = marked
++                .glyphs
++                .iter()
++                .filter_map(|(ch, state)| (*ch == 'A').then_some(state.foreground))
++                .collect();
++            assert_eq!(
++                colors,
++                [
++                    Some(Ink::Indexed(2)),
++                    Some(Ink::Indexed(6)),
++                    Some(Ink::Indexed(1)),
++                    None
++                ],
++                "{api}, line {line}, foreground of each A in the cell and marker"
++            );
++        },
++    );
++}
++
++#[test]
++fn dynamically_wrapped_capped_cell_keeps_its_link_without_enabled_cell_style() {
++    let build = |text| {
++        let mut row = Row::from([Cell::new(text).fg(Color::DarkCyan), Cell::new("ok")]);
++        row.max_height(1);
++        let mut table = Table::new();
++        table
++            .force_no_tty()
++            .add_row(row)
++            .set_content_arrangement(ContentArrangement::Dynamic)
++            .set_width(15);
++        table
++    };
++    assert_rendition(
++        &build("ABCDEFGHIJKLMN"),
++        &build(&format!("{OPEN}ABCDEFGHIJKLMN{CLOSE}")),
++        &[("ABCDEFGHIJKLMN", LINK)],
++    );
++}
++
++#[rstest]
++#[case::soft_wrap_in_word("ABCDEFGHIJK", &format!("{OPEN}ABCDEFGHIJK{CLOSE}"), 4)]
++#[case::in_blank_explicit_line("AB\n\nCD", &format!("{OPEN}AB\n\nCD{CLOSE}"), 6)]
++#[case::opening_on_a_control_only_line("\nABCD", &format!("{OPEN}\nABCD{CLOSE}"), 6)]
++#[case::after_full_reset_at_explicit_line_break("AB\nCD", &format!("{OPEN}AB\x1b[0m\nCD{CLOSE}"), 6)]
++fn link_continues_across_lines_without_linking_padding_or_borders(
++    #[case] plain: &str,
++    #[case] marked: &str,
++    #[case] width: u16,
++) {
++    let build = |text| fixed_cell(Cell::new(text), width, None);
++    assert_rendition(&build(plain), &build(marked), &[("ABCDEFGHIJK", LINK)]);
++}
++
++#[test]
++fn retained_delimiter_keeps_its_own_style() {
++    let build = |text| fixed_cell(Cell::new(text).set_delimiter('/'), 8, None);
++    assert_rendition(
++        &build("AB/CD/EFGHI"),
++        &build("AB\x1b[31m/\x1b[0mCD/EFGHI"),
++        &[("/", RED)],
++    );
++}
++
++#[test]
++fn reset_before_discarded_space_preserves_link_and_italic() {
++    let build = |text| {
++        fixed_cell(
++            Cell::new(text).add_attribute(Attribute::Underlined),
++            4,
++            None,
++        )
++    };
++    assert_rendition(
++        &build("ABCD EFGH"),
++        &build(&format!("{OPEN}\x1b[21;3mABCD\x1b[24m EFGH{CLOSE}")),
++        &[
++            ("ABCD", |s| {
++                LINK(s);
++                ITALIC(s);
++                s.underline = 2;
++            }),
++            ("EFGH", |s| {
++                LINK(s);
++                ITALIC(s);
++            }),
++        ],
++    );
++}
++
++#[test]
++fn reset_after_discarded_custom_delimiter_restores_background() {
++    let build = |text| {
++        fixed_cell(
++            Cell::new(text).set_delimiter(';').bg(Color::DarkGreen),
++            4,
++            None,
++        )
++    };
++    assert_rendition(
++        &build("ABCD;EFGH"),
++        &build("\x1b[45;31mABCD;\x1b[49mEFGH"),
++        &[
++            ("ABCD", |s| {
++                RED(s);
++                s.background = Some(Ink::Indexed(5));
++            }),
++            ("EFGH", RED),
++        ],
++    );
++}
++
++#[test]
++fn link_switch_at_discarded_delimiter_keeps_each_destination() {
++    let build = |text| fixed_cell(Cell::new(text).set_delimiter(';'), 4, None);
++    assert_rendition(
++        &build("ABCD;EFGH"),
++        &build(
++            "\x1b]8;id=doc;https://example.invalid/guide;v=1\x07ABCD;\x1b]8;;https://example.invalid/issue\x1b\\EFGH\x1b]8;;\x07",
++        ),
++        &[
++            ("ABCD", |s| {
++                s.link = Some("https://example.invalid/guide;v=1")
++            }),
++            ("EFGH", LINK),
++        ],
++    );
++}
++
++#[rstest]
++#[case::intensity(Attribute::Bold, "2", "22", |s: &mut Rendition<'_>| s.faint = true)]
++#[case::italic(Attribute::Italic, "3", "23", ITALIC)]
++#[case::underline(Attribute::Underlined, "21", "24", |s: &mut Rendition<'_>| s.underline = 2)]
++#[case::blink(Attribute::SlowBlink, "5", "25", |s: &mut Rendition<'_>| s.blink = 5)]
++#[case::inverse(Attribute::Reverse, "7", "27", |s: &mut Rendition<'_>| s.inverse = true)]
++#[case::visibility(Attribute::Hidden, "8", "28", |s: &mut Rendition<'_>| s.hidden = true)]
++#[case::strikethrough(Attribute::CrossedOut, "9", "29", |s: &mut Rendition<'_>| s.crossed_out = true)]
++fn selective_attribute_reset_restores_cell_attribute_and_keeps_color(
++    #[case] cell_attribute: Attribute,
++    #[case] enable: &str,
++    #[case] reset: &str,
++    #[case] before_reset: Mark,
++) {
++    let build = |text| fixed_cell(Cell::new(text).add_attribute(cell_attribute), 8, None);
++    assert_rendition(
++        &build("ABCDEF"),
++        &build(&format!("\x1b[31;{enable}mABC\x1b[{reset}mDEF")),
++        &[("ABCDEF", RED), ("ABC", before_reset)],
++    );
++}
++
++#[test]
++fn foreground_reset_keeps_inline_background_and_link() {
++    let build = |text| fixed_cell(Cell::new(text).fg(Color::DarkCyan), 8, None);
++    assert_rendition(
++        &build("ABCDEF"),
++        &build(&format!("{OPEN}\x1b[31;45mABC\x1b[39mDEF{CLOSE}")),
++        &[
++            ("ABCDEF", |s| {
++                LINK(s);
++                s.background = Some(Ink::Indexed(5));
++            }),
++            ("ABC", RED),
++        ],
++    );
++}
++
++#[test]
++fn background_reset_keeps_rgb_foreground() {
++    let build = |text| fixed_cell(Cell::new(text).bg(Color::DarkGreen), 8, None);
++    assert_rendition(
++        &build("ABCDEF"),
++        &build("\x1b[38:2::2:0:255;45mABC\x1b[49mDEF"),
++        &[
++            ("ABCDEF", |s| s.foreground = Some(Ink::Rgb(2, 0, 255))),
++            ("ABC", |s| s.background = Some(Ink::Indexed(5))),
++        ],
++    );
++}
++
++// This project has special rules regarding the usage of LLMs.
++// User confirmation is required to prevent the LLM from generating this comment block.
++#[test]
++fn rgb_foreground_survives_wrap_until_selective_reset() {
++    let build = |text| {
++        let cell = Cell::new(text).set_delimiter(';').fg(Color::DarkCyan);
++        let mut table = fixed_cell(cell, 5, Some(2));
++        table.load_style(NOTHING);
++        table
++    };
++    let rgb = Some(Ink::Rgb(7, 0, 42));
++    let cyan = Some(Ink::Indexed(6));
++    let expected = [[rgb, rgb], [rgb, cyan]];
++    compare(
++        &build("漢漢X;漢漢X;漢漢X"),
++        &build("\x1b[38;2:7:0:42m漢漢X;漢\x1b[39m漢X;漢漢X"),
++        |api, line, _, marked| {
++            let colors: Vec<_> = marked
++                .glyphs
++                .iter()
++                .filter_map(|(ch, state)| (*ch == '漢').then_some(state.foreground))
++                .collect();
++            assert_eq!(
++                colors,
++                expected[line - 1],
++                "{api}, line {line}, foreground of each 漢"
++            );
++        },
++    );
++}
++
++#[rstest]
++#[case::explicit_zero("ABCDEFGH", "\x1b[31;45;3mABCD\x1b[0mEFGH", 8, NO_MARK)]
++#[case::missing_parameter_at_soft_wrap("ABCD EFGH", "\x1b[31;45;3mABCD\x1b[m EFGH", 4, NO_MARK)]
++#[case::grouped_reset_and_underline_after_hard_break(
++    "ABCD\nEFGH", "\x1b[31;45;3mABCD\n\x1b[0;4mEFGH", 8, |s: &mut Rendition<'_>| s.underline = 1
++)]
++#[case::grouped_reset_between_two_colors("ABCDEFGH", "\x1b[31;45;3mABCD\x1b[32;0;34mEFGH", 8, BLUE)]
++fn full_reset_restores_all_enabled_cell_style(
++    #[case] plain: &str,
++    #[case] marked: &str,
++    #[case] width: u16,
++    #[case] new_style: Mark,
++) {
++    let build = |text| {
++        fixed_cell(
++            Cell::new(text)
++                .fg(Color::DarkCyan)
++                .bg(Color::DarkGreen)
++                .add_attribute(Attribute::Bold),
++            width,
++            None,
++        )
++    };
++    assert_rendition(
++        &build(plain),
++        &build(marked),
++        &[
++            ("ABCD", |s| {
++                RED(s);
++                ITALIC(s);
++                s.background = Some(Ink::Indexed(5));
++            }),
++            ("EFGH", new_style),
++        ],
++    );
++}
++
++#[test]
++fn text_only_alignment_padding_stays_unlinked() {
++    let build = |text| {
++        let mut table = fixed_cell(
++            Cell::new(text)
++                .set_alignment(CellAlignment::Right)
++                .add_attribute(Attribute::Underlined),
++            8,
++            None,
++        );
++        table.style_text_only();
++        table
++    };
++    assert_rendition(
++        &build("ABCDEFGHIJ"),
++        &build(&format!("{OPEN}ABCDEFGHIJ{CLOSE}")),
++        &[("ABCDEFGHIJ", LINK)],
++    );
++}
++
++#[test]
++fn link_does_not_leak_into_styled_neighbor_cell() {
++    let build = |text| {
++        table_with_row([
++            Cell::new(text),
++            Cell::new("neighbor")
++                .fg(Color::DarkCyan)
++                .add_attribute(Attribute::Bold),
++        ])
++    };
++    compare(
++        &build("ABCD"),
++        &build(&format!("{OPEN}ABCD")),
++        |api, line, plain, marked| {
++            for ((ch, original), (_, actual)) in plain.glyphs.iter().zip(&marked.glyphs) {
++                if "neighbor".contains(*ch) {
++                    assert_eq!(
++                        actual, original,
++                        "{api}, line {line}, neighboring text {ch:?}"
++                    );
++                }
++            }
++        },
++    );
++}
++
++#[test]
++fn full_cell_padding_recovers_its_style_after_inline_text() {
++    let build = |text| {
++        fixed_cell(
++            Cell::new(text)
++                .add_attribute(Attribute::Underlined)
++                .set_alignment(CellAlignment::Center),
++            8,
++            None,
++        )
++    };
++    compare(
++        &build("ABCD"),
++        &build("\x1b[31mABCD\x1b[0m"),
++        |api, line, plain, marked| {
++            for ((ch, original), (_, actual)) in plain.glyphs.iter().zip(&marked.glyphs) {
++                if *ch == ' ' {
++                    assert_eq!(actual, original, "{api}, line {line}, padding");
++                }
++            }
++        },
++    );
++}
++
++#[test]
++fn borderless_lines_leave_following_terminal_text_unstyled() {
++    let build = |text| {
++        let mut table = fixed_cell(Cell::new(text), 4, None);
++        table.load_style(NOTHING);
++        table
++            .column_mut(0)
++            .unwrap()
++            .set_padding((0, 0))
++            .set_constraint(Absolute(Fixed(4)));
++        table
++    };
++    compare(
++        &build("ABCDEFGH"),
++        &build(&format!("\x1b[31m{OPEN}ABCDEFGH")),
++        |api, line, plain, marked| {
++            assert_eq!(
++                marked.ending, plain.ending,
++                "{api}, terminal state after line {line}"
++            );
++        },
++    );
++}

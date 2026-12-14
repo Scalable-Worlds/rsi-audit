@@ -1,0 +1,1692 @@
+diff --git a/celltext.go b/celltext.go
+new file mode 100644
+index 0000000..0d8a054
+--- /dev/null
++++ b/celltext.go
+@@ -0,0 +1,136 @@
++package tablewriter
++
++import (
++	"strings"
++
++	"github.com/clipperhouse/uax29/v2/graphemes"
++	"github.com/olekukonko/tablewriter/internal/terminal"
++	"github.com/olekukonko/tablewriter/pkg/twwarp"
++	"github.com/olekukonko/tablewriter/pkg/twwidth"
++	"github.com/olekukonko/tablewriter/tw"
++)
++
++func (t *Table) trimmedCellValue(content string) string {
++	return t.Trimmer(terminal.Strip(content))
++}
++
++func (t *Table) prepareCellLines(content string, format tw.CellFormatting, width int) []string {
++	text := terminal.Parse(content).Trim(t.Trimmer)
++	text = expandCellTabs(text)
++
++	var lines []string
++	offset := 0
++	for {
++		line, _, more := strings.Cut(text.Plain[offset:], "\n")
++		end := offset + len(line)
++		lineEnd := end
++		if more && strings.HasSuffix(line, "\r") {
++			lineEnd--
++		}
++		cellLine := text.Slice(offset, lineEnd)
++		if format.AutoFormat.Enabled() {
++			cellLine = formatCellLabel(cellLine)
++		}
++		lines = t.appendCellLine(lines, cellLine, format.AutoWrap, width)
++		if !more {
++			return lines
++		}
++		offset = end + 1
++	}
++}
++
++func expandCellTabs(text terminal.Text) terminal.Text {
++	if !strings.ContainsRune(text.Plain, '\t') {
++		return text
++	}
++	spaces := strings.Repeat(tw.Space, twwidth.TabWidth())
++	if !text.HasStyle() {
++		return terminal.Text{Plain: strings.ReplaceAll(text.Plain, "\t", spaces)}
++	}
++
++	var b terminal.Builder
++	start := 0
++	for i := 0; i < len(text.Plain); i++ {
++		if text.Plain[i] == '\t' {
++			b.Append(text.Slice(start, i))
++			b.Replace(text.Slice(i, i+1), spaces)
++			start = i + 1
++		}
++	}
++	b.Append(text.Slice(start, len(text.Plain)))
++	return b.Text()
++}
++
++func formatCellLabel(text terminal.Text) terminal.Text {
++	words := tw.SplitCamelCase(text.Plain)
++	if !text.HasStyle() {
++		return (terminal.Text{Plain: strings.Join(words, tw.Space)}).Title()
++	}
++
++	var b terminal.Builder
++	offset := 0
++	for i, word := range words {
++		start := offset + strings.Index(text.Plain[offset:], word)
++		if i > 0 {
++			// Use the original separator if present, or the preceding
++			// character's style for a space inserted at a case change.
++			separator := offset
++			if separator == start {
++				separator--
++			}
++			b.Replace(text.Slice(separator, start), tw.Space)
++		}
++		offset = start + len(word)
++		b.Append(text.Slice(start, offset))
++	}
++	return b.Text().Title()
++}
++
++func (t *Table) appendCellLine(lines []string, line terminal.Text, wrap, width int) []string {
++	if width <= 0 {
++		return append(lines, line.String())
++	}
++	switch wrap {
++	case tw.WrapNormal:
++		var wrapped []string
++		if t.config.Behavior.TrimSpace.Enabled() && t.config.Behavior.TrimTab.Enabled() {
++			wrapped, _ = twwarp.WrapString(line.String(), width)
++		} else {
++			wrapped, _ = twwarp.WrapStringWithSpaces(line.String(), width)
++		}
++		return append(lines, wrapped...)
++	case tw.WrapTruncate:
++		if twwidth.Width(line.Plain) > width {
++			if ellipsisWidth := twwidth.Width(tw.CharEllipsis); width >= ellipsisWidth {
++				return append(lines, twwidth.Truncate(line.String(), width-ellipsisWidth, tw.CharEllipsis))
++			}
++			return append(lines, twwidth.Truncate(line.String(), width))
++		}
++	case tw.WrapBreak:
++		return appendBrokenCellLine(lines, line, width)
++	}
++	return append(lines, line.String())
++}
++
++func appendBrokenCellLine(lines []string, line terminal.Text, width int) []string {
++	remaining := twwidth.Width(line.Plain)
++	target := width - twwidth.Width(tw.CharBreak)
++	start := 0
++	for remaining > width && start < len(line.Plain) {
++		part := line.Plain[start:]
++		end, used := terminal.Prefix(part, target, twwidth.Width)
++		if end == 0 {
++			// A wide grapheme may fill the line on its own.
++			g := graphemes.FromString(part)
++			g.Next()
++			end, used = g.End(), twwidth.Width(g.Value())
++		}
++		lines = append(lines, line.Slice(start, start+end).String()+tw.CharBreak)
++		start += end
++		remaining -= used
++	}
++	if start < len(line.Plain) || start == 0 {
++		lines = append(lines, line.Slice(start, len(line.Plain)).String())
++	}
++	return lines
++}
+diff --git a/internal/terminal/sgr.go b/internal/terminal/sgr.go
+new file mode 100644
+index 0000000..156b17b
+--- /dev/null
++++ b/internal/terminal/sgr.go
+@@ -0,0 +1,164 @@
++package terminal
++
++import (
++	"strconv"
++	"strings"
++)
++
++type sgrAttribute struct {
++	key   int
++	value string
++}
++
++type sgrAttributes []sgrAttribute
++
++func sgrParams(seq string) (string, bool) {
++	if !strings.HasPrefix(seq, "\x1b[") || !strings.HasSuffix(seq, "m") {
++		return "", false
++	}
++	params := seq[2 : len(seq)-1]
++	for _, c := range params {
++		if (c < '0' || c > '9') && c != ';' && c != ':' {
++			return "", false
++		}
++	}
++	return params, true
++}
++
++func (s *sgrAttributes) apply(params string) {
++	parts := strings.Split(params, ";")
++	for i := 0; i < len(parts); i++ {
++		value := parts[i]
++		number, subparams, colon := strings.Cut(value, ":")
++		code, err := strconv.Atoi(number)
++		if number == "" && !colon { // An empty parameter is SGR 0.
++			code = 0
++		} else if err != nil {
++			continue
++		}
++
++		if !colon && (code == 38 || code == 48 || code == 58) {
++			// Semicolon color specifications consume the mode and its parameters.
++			// RGB components and palette indices can look like SGR attributes.
++			if i+1 >= len(parts) {
++				break
++			}
++			mode, _ := strconv.Atoi(parts[i+1])
++			n := 0
++			switch mode {
++			case 2:
++				n = 4
++			case 5:
++				n = 2
++			}
++			if n == 0 || i+n >= len(parts) {
++				break
++			}
++			value = strings.Join(parts[i:i+n+1], ";")
++			i += n
++		}
++
++		switch code {
++		case 0:
++			*s = (*s)[:0]
++			continue
++		case 22:
++			s.remove(1) // Bold and faint can both be active.
++			s.remove(2)
++			continue
++		case 23:
++			s.remove(3) // Italic and Fraktur share a reset.
++			s.remove(20)
++			continue
++		case 4:
++			if mode, err := strconv.Atoi(subparams); err == nil && mode == 0 {
++				s.remove(4)
++				continue
++			}
++		case 65:
++			s.remove(60)
++			s.remove(62)
++			s.remove(64)
++			continue
++		}
++		key, reset := sgrKey(code)
++		s.remove(key)
++		if !reset {
++			*s = append(*s, sgrAttribute{key: key, value: value})
++		}
++	}
++}
++
++// sgrKey groups alternatives for each attribute and identifies selective resets.
++func sgrKey(code int) (key int, reset bool) {
++	switch {
++	case code == 10:
++		return 10, true
++	case code >= 11 && code <= 19:
++		return 10, false
++	case code == 21:
++		return 4, false // Double underline.
++	case code == 24:
++		return 4, true
++	case code == 6:
++		return 5, false
++	case code == 25:
++		return 5, true
++	case code == 50:
++		return 26, true
++	case code >= 27 && code <= 29:
++		return code - 20, true
++	case code >= 30 && code <= 38 || code >= 90 && code <= 97:
++		return 38, false
++	case code == 39:
++		return 38, true
++	case code >= 40 && code <= 48 || code >= 100 && code <= 107:
++		return 48, false
++	case code == 49:
++		return 48, true
++	case code == 52:
++		return 51, false
++	case code == 54:
++		return 51, true
++	case code == 55:
++		return 53, true
++	case code == 59:
++		return 58, true
++	case code == 61:
++		return 60, false
++	case code == 63:
++		return 62, false
++	case code == 74:
++		return 73, false
++	case code == 75:
++		return 73, true
++	default:
++		return code, false
++	}
++}
++
++func (s *sgrAttributes) remove(key int) {
++	for i, attr := range *s {
++		if attr.key == key {
++			*s = append((*s)[:i], (*s)[i+1:]...)
++			return
++		}
++	}
++}
++
++func (s sgrAttributes) params() string {
++	switch len(s) {
++	case 0:
++		return ""
++	case 1:
++		return s[0].value
++	}
++	var params strings.Builder
++	for i, attr := range s {
++		if i > 0 {
++			params.WriteByte(';')
++		}
++		params.WriteString(attr.value)
++	}
++	return params.String()
++}
+diff --git a/internal/terminal/text.go b/internal/terminal/text.go
+new file mode 100644
+index 0000000..cf05e48
+--- /dev/null
++++ b/internal/terminal/text.go
+@@ -0,0 +1,281 @@
++// Package terminal tracks inline terminal decoration separately from its text.
++package terminal
++
++import (
++	"regexp"
++	"sort"
++	"strings"
++
++	"github.com/clipperhouse/uax29/v2/graphemes"
++)
++
++const (
++	escapePattern = `(\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\x1b\].*?(\x1b\\|\x07))`
++	resetSGR      = "\x1b[0m"
++)
++
++var escapes = Filter()
++
++// Filter returns a regular expression matching CSI and OSC sequences.
++func Filter() *regexp.Regexp {
++	return regexp.MustCompile(escapePattern)
++}
++
++// Strip removes CSI and OSC sequences.
++func Strip(s string) string {
++	if strings.IndexByte(s, '\x1b') < 0 {
++		return s
++	}
++	return escapes.ReplaceAllLiteralString(s, "")
++}
++
++type decoration struct {
++	sgr  string
++	link string
++}
++
++type span struct {
++	start, end int
++	style      decoration
++}
++
++// Text holds visible text and the SGR and OSC 8 state of its byte ranges.
++// SGR state is relative to the cell's base style.
++type Text struct {
++	Plain  string
++	spans  []span
++	offset int
++}
++
++// Parse interprets inline SGR and OSC 8 controls. Other bytes pass through.
++func Parse(s string) Text {
++	if strings.IndexByte(s, '\x1b') < 0 {
++		return Text{Plain: s}
++	}
++
++	var out Builder
++	var attrs sgrAttributes
++	var active decoration
++	last := 0
++	for _, match := range escapes.FindAllStringIndex(s, -1) {
++		seq := s[match[0]:match[1]]
++		params, isSGR := sgrParams(seq)
++		link, isLink := hyperlink(seq)
++		if !isSGR && !isLink {
++			continue
++		}
++
++		out.write(s[last:match[0]], active)
++		last = match[1]
++		if isSGR {
++			attrs.apply(params)
++			active.sgr = attrs.params()
++		} else {
++			active.link = link
++		}
++	}
++	if last == 0 {
++		return Text{Plain: s}
++	}
++	out.write(s[last:], active)
++	return out.Text()
++}
++
++func hyperlink(seq string) (string, bool) {
++	body, ok := strings.CutPrefix(seq, "\x1b]8;")
++	if !ok {
++		return "", false
++	}
++	body = strings.TrimSuffix(strings.TrimSuffix(body, "\x1b\\"), "\a")
++	_, uri, ok := strings.Cut(body, ";")
++	if uri == "" {
++		return "", ok
++	}
++	return seq, true
++}
++
++// Slice returns a view of a byte range in Plain.
++func (t Text) Slice(start, end int) Text {
++	return Text{Plain: t.Plain[start:end], spans: t.spans, offset: t.offset + start}
++}
++
++// Trim applies a whitespace trimmer while keeping graphemes at the edges whole.
++func (t Text) Trim(trim func(string) string) Text {
++	s := trim(t.Plain)
++	if s == t.Plain {
++		return t
++	}
++	if s == "" {
++		return Text{}
++	}
++	start := strings.Index(t.Plain, s)
++	end := start + len(s)
++	// A whitespace boundary beside non-ASCII text may cut a grapheme.
++	if (start > 0 && s[0] >= 0x80) || (end < len(t.Plain) && s[len(s)-1] >= 0x80) {
++		g := graphemes.FromString(t.Plain)
++		for g.Next() {
++			if g.Start() < start && start < g.End() {
++				start = g.Start()
++			}
++			if g.End() >= end {
++				end = g.End()
++				break
++			}
++		}
++	}
++	return t.Slice(start, end)
++}
++
++// HasStyle reports whether the text may contain decorated ranges.
++func (t Text) HasStyle() bool {
++	return len(t.spans) > 0
++}
++
++func (t Text) overlappingSpans() []span {
++	first := sort.Search(len(t.spans), func(i int) bool { return t.spans[i].end > t.offset })
++	return t.spans[first:]
++}
++
++// String renders the text as a self-contained fragment with the default base style.
++func (t Text) String() string {
++	return t.Render("", "")
++}
++
++// Render emits the text within the renderer's base SGR prefix and suffix.
++func (t Text) Render(prefix, suffix string) string {
++	if !t.HasStyle() || t.Plain == "" {
++		return prefix + t.Plain + suffix
++	}
++	var out strings.Builder
++	out.Grow(len(prefix) + len(t.Plain) + len(suffix))
++	out.WriteString(prefix)
++	var active decoration
++	change := func(next decoration) {
++		if active.link != next.link {
++			closeLink(&out, active.link)
++		}
++		if active.sgr != next.sgr {
++			if active.sgr != "" {
++				out.WriteString(resetSGR)
++				out.WriteString(prefix)
++			}
++			if next.sgr != "" {
++				out.WriteString("\x1b[")
++				out.WriteString(next.sgr)
++				out.WriteByte('m')
++			}
++		}
++		if active.link != next.link {
++			out.WriteString(next.link)
++		}
++		active = next
++	}
++	pos := 0
++	for _, span := range t.overlappingSpans() {
++		start := max(span.start-t.offset, 0)
++		if start >= len(t.Plain) {
++			break
++		}
++		if start > pos {
++			change(decoration{})
++			out.WriteString(t.Plain[pos:start])
++		}
++		change(span.style)
++		pos = min(span.end-t.offset, len(t.Plain))
++		out.WriteString(t.Plain[start:pos])
++	}
++	if pos < len(t.Plain) {
++		change(decoration{})
++		out.WriteString(t.Plain[pos:])
++	}
++	closeLink(&out, active.link)
++	if active.sgr != "" {
++		out.WriteString(resetSGR)
++	} else {
++		out.WriteString(suffix)
++	}
++	return out.String()
++}
++
++func closeLink(out *strings.Builder, link string) {
++	if link == "" {
++		return
++	}
++	out.WriteString("\x1b]8;;")
++	if strings.HasSuffix(link, "\a") {
++		out.WriteByte('\a')
++	} else {
++		out.WriteString("\x1b\\")
++	}
++}
++
++// Builder joins source ranges and generated text without changing their styles.
++type Builder struct {
++	plain strings.Builder
++	spans []span
++}
++
++func (b *Builder) Text() Text {
++	return Text{Plain: b.plain.String(), spans: b.spans}
++}
++
++func (b *Builder) Append(t Text) {
++	if t.Plain == "" {
++		return
++	}
++	base := b.plain.Len()
++	b.plain.WriteString(t.Plain)
++	for _, span := range t.overlappingSpans() {
++		start := max(span.start-t.offset, 0)
++		if start >= len(t.Plain) {
++			break
++		}
++		end := min(span.end-t.offset, len(t.Plain))
++		b.addSpan(base+start, base+end, span.style)
++	}
++}
++
++// Replace appends replacement text with the style at the start of the source range.
++func (b *Builder) Replace(source Text, replacement string) {
++	var style decoration
++	spans := source.overlappingSpans()
++	if source.Plain != "" && len(spans) > 0 && spans[0].start <= source.offset {
++		style = spans[0].style
++	}
++	b.write(replacement, style)
++}
++
++func (b *Builder) write(s string, style decoration) {
++	start := b.plain.Len()
++	b.plain.WriteString(s)
++	if s != "" && style != (decoration{}) {
++		b.addSpan(start, b.plain.Len(), style)
++	}
++}
++
++func (b *Builder) addSpan(start, end int, style decoration) {
++	if n := len(b.spans); n > 0 && b.spans[n-1].end == start && b.spans[n-1].style == style {
++		b.spans[n-1].end = end
++		return
++	}
++	b.spans = append(b.spans, span{start: start, end: end, style: style})
++}
++
++// Prefix returns the byte length and display width of the longest prefix
++// that fits the limit without cutting a grapheme.
++func Prefix(s string, limit int, width func(string) int) (end, used int) {
++	if limit <= 0 {
++		return 0, 0
++	}
++	g := graphemes.FromString(s)
++	g.AnsiEscapeSequences = true
++	for g.Next() {
++		w := width(g.Value())
++		if used+w > limit {
++			break
++		}
++		end = g.End()
++		used += w
++	}
++	return end, used
++}
+diff --git a/internal/terminal/title.go b/internal/terminal/title.go
+new file mode 100644
+index 0000000..bccb4bd
+--- /dev/null
++++ b/internal/terminal/title.go
+@@ -0,0 +1,47 @@
++package terminal
++
++import (
++	"strings"
++	"unicode"
++	"unicode/utf8"
++)
++
++// Title normalizes and uppercases a label while keeping its inline styles.
++func (t Text) Title() Text {
++	runes := []rune(t.Plain)
++	for i, r := range runes {
++		switch r {
++		case '_':
++			runes[i] = ' '
++		case '.':
++			if (i > 0 && !numericOrSpace(runes[i-1])) ||
++				(i+1 < len(runes) && !numericOrSpace(runes[i+1])) {
++				runes[i] = ' '
++			}
++		}
++	}
++
++	var title Text
++	if t.HasStyle() {
++		var b Builder
++		offset := 0
++		for _, r := range runes {
++			_, size := utf8.DecodeRuneInString(t.Plain[offset:])
++			b.Replace(t.Slice(offset, offset+size), string(unicode.ToUpper(r)))
++			offset += size
++		}
++		title = b.Text().Trim(strings.TrimSpace)
++	} else {
++		title = Text{Plain: strings.ToUpper(string(runes))}.Trim(strings.TrimSpace)
++	}
++	if title.Plain == "" && t.Plain != "" {
++		var b Builder
++		b.Replace(t, " ")
++		return b.Text()
++	}
++	return title
++}
++
++func numericOrSpace(r rune) bool {
++	return ('0' <= r && r <= '9') || r == ' '
++}
+diff --git a/pkg/twwarp/wrap.go b/pkg/twwarp/wrap.go
+index f6fa17e..b348e84 100644
+--- a/pkg/twwarp/wrap.go
++++ b/pkg/twwarp/wrap.go
+@@ -10,9 +10,9 @@ package twwarp
+ import (
+ 	"math"
+ 	"strings"
+-	"unicode"
+ 
+ 	"github.com/clipperhouse/uax29/v2/graphemes"
++	"github.com/olekukonko/tablewriter/internal/terminal"
+ 	"github.com/olekukonko/tablewriter/pkg/twwidth"
+ )
+ 
+@@ -25,142 +25,93 @@ const defaultPenalty = 1e5
+ 
+ func SplitWords(s string) []string {
+ 	words := make([]string, 0, len(s)/5)
+-	var wordBegin int
+-	wordPending := false
+-	for i, c := range s {
+-		if unicode.IsSpace(c) {
+-			if wordPending {
+-				words = append(words, s[wordBegin:i])
+-				wordPending = false
++	start := -1
++	g := graphemes.FromString(s)
++	for g.Next() {
++		if strings.TrimSpace(g.Value()) == "" {
++			if start >= 0 {
++				words = append(words, s[start:g.Start()])
++				start = -1
+ 			}
+-			continue
+-		}
+-		if !wordPending {
+-			wordBegin = i
+-			wordPending = true
++		} else if start < 0 {
++			start = g.Start()
+ 		}
+ 	}
+-	if wordPending {
+-		words = append(words, s[wordBegin:])
++	if start >= 0 {
++		words = append(words, s[start:])
+ 	}
+ 	return words
+ }
+ 
+-// WrapString wraps s into a paragraph of lines of length lim, with minimal
+-// raggedness.
++// WrapString wraps s into lines of length lim with minimal raggedness.
+ func WrapString(s string, lim int) ([]string, int) {
+-	if s == sp {
+-		return []string{sp}, lim
+-	}
+-	words := SplitWords(s)
+-	if len(words) == 0 {
+-		return []string{""}, lim
+-	}
+-	var lines []string
+-	max := 0
+-	for _, v := range words {
+-		max = twwidth.Width(v)
+-		if max > lim {
+-			lim = max
+-		}
++	text := terminal.Parse(s)
++	if text.Plain == sp {
++		return []string{text.String()}, lim
+ 	}
+-	for _, line := range WrapWords(words, 1, lim, defaultPenalty) {
+-		lines = append(lines, strings.Join(line, sp))
+-	}
+-	return lines, lim
++	return wrap(text, terminal.Text{}, terminal.Text{}, lim)
+ }
+ 
+-// WrapStringWithSpaces wraps a string into lines of a specified display width while preserving
+-// leading and trailing spaces. It splits the input string into words, condenses internal multiple
+-// spaces to a single space, and wraps the content to fit within the given width limit, measured
+-// using Unicode-aware display width. The function is used in the logging library to format log
+-// messages for consistent output. It returns the wrapped lines as a slice of strings and the
+-// adjusted width limit, which may increase if a single word exceeds the input limit. Thread-safe
+-// as it does not modify shared state.
++// WrapStringWithSpaces wraps s like WrapString, repeating the leading spaces
++// on each line and keeping the trailing spaces on the last line.
+ func WrapStringWithSpaces(s string, lim int) ([]string, int) {
+-	if len(s) == 0 {
++	text := terminal.Parse(s)
++	if text.Plain == "" {
+ 		return []string{""}, lim
+ 	}
+-	if strings.TrimSpace(s) == "" { // All spaces
+-		if twwidth.Width(s) <= lim {
+-			return []string{s}, twwidth.Width(s)
+-		}
+-		// For very long all-space strings, "wrap" by truncating to the limit.
+-		if lim > 0 {
+-			substring, _ := stringToDisplayWidth(s, lim)
+-			return []string{substring}, lim
++	core := text.Trim(strings.TrimSpace)
++	if core.Plain == "" {
++		width := twwidth.Width(text.Plain)
++		if width <= lim {
++			return []string{text.String()}, width
+ 		}
+-		return []string{""}, lim
++		return []string{twwidth.Truncate(text.String(), lim)}, lim
+ 	}
+ 
+-	var leadingSpaces, trailingSpaces, coreContent string
+-	firstNonSpace := strings.IndexFunc(s, func(r rune) bool { return !unicode.IsSpace(r) })
+-	leadingSpaces = s[:firstNonSpace]
+-	lastNonSpace := strings.LastIndexFunc(s, func(r rune) bool { return !unicode.IsSpace(r) })
+-	trailingSpaces = s[lastNonSpace+1:]
+-	coreContent = s[firstNonSpace : lastNonSpace+1]
+-
+-	if coreContent == "" {
+-		return []string{leadingSpaces + trailingSpaces}, lim
+-	}
++	start := strings.Index(text.Plain, core.Plain)
++	return wrap(core, text.Slice(0, start), text.Slice(start+len(core.Plain), len(text.Plain)), lim)
++}
+ 
+-	words := SplitWords(coreContent)
++func wrap(text, leading, trailing terminal.Text, lim int) ([]string, int) {
++	words := SplitWords(text.Plain)
+ 	if len(words) == 0 {
+-		return []string{leadingSpaces + trailingSpaces}, lim
+-	}
+-
+-	var lines []string
+-	currentLim := lim
+-
+-	maxCoreWordWidth := 0
+-	for _, v := range words {
+-		w := twwidth.Width(v)
+-		if w > maxCoreWordWidth {
+-			maxCoreWordWidth = w
+-		}
++		return []string{""}, lim
+ 	}
+-
+-	if maxCoreWordWidth > currentLim {
+-		currentLim = maxCoreWordWidth
++	for _, word := range words {
++		lim = max(lim, twwidth.Width(word))
+ 	}
+ 
+-	wrappedWordLines := WrapWords(words, 1, currentLim, defaultPenalty)
+-
+-	for i, lineWords := range wrappedWordLines {
+-		joinedLine := strings.Join(lineWords, sp)
+-		finalLine := leadingSpaces + joinedLine
+-		if i == len(wrappedWordLines)-1 { // Last line
+-			finalLine += trailingSpaces
++	wrapped := WrapWords(words, 1, lim, defaultPenalty)
++	lines := make([]string, 0, len(wrapped))
++	if !text.HasStyle() {
++		for i, line := range wrapped {
++			s := leading.Plain + strings.Join(line, sp)
++			if i == len(wrapped)-1 {
++				s += trailing.Plain
++			}
++			lines = append(lines, s)
+ 		}
+-		lines = append(lines, finalLine)
+-	}
+-	return lines, currentLim
+-}
+-
+-// stringToDisplayWidth returns a substring of s that has a display width
+-// as close as possible to, but not exceeding, targetWidth.
+-// It returns the substring and its actual display width.
+-func stringToDisplayWidth(s string, targetWidth int) (substring string, actualWidth int) {
+-	if targetWidth <= 0 {
+-		return "", 0
++		return lines, lim
+ 	}
+ 
+-	var currentWidth int
+-	var endIndex int // Tracks the byte index in the original string
+-
+-	g := graphemes.FromString(s)
+-	for g.Next() {
+-		grapheme := g.Value()
+-		graphemeWidth := twwidth.Width(grapheme)
+-
+-		if currentWidth+graphemeWidth > targetWidth {
+-			break
++	offset := 0
++	for i, line := range wrapped {
++		var out terminal.Builder
++		out.Append(leading)
++		for j, word := range line {
++			start := offset + strings.Index(text.Plain[offset:], word)
++			if j > 0 {
++				out.Replace(text.Slice(offset, start), sp)
++			}
++			offset = start + len(word)
++			out.Append(text.Slice(start, offset))
+ 		}
+-
+-		currentWidth += graphemeWidth
+-		endIndex = g.End()
++		if i == len(wrapped)-1 {
++			out.Append(trailing)
++		}
++		lines = append(lines, out.Text().String())
+ 	}
+-	return s[:endIndex], currentWidth
++	return lines, lim
+ }
+ 
+ // WrapWords is the low-level line-breaking algorithm, useful if you need more
+@@ -168,7 +119,7 @@ func stringToDisplayWidth(s string, targetWidth int) (substring string, actualWi
+ // WrapString will be sufficient and more convenient.
+ //
+ // WrapWords splits a list of words into lines with minimal "raggedness",
+-// treating each rune as one unit, accounting for spc units between adjacent
++// using display widths and accounting for spc units between adjacent
+ // words on each line, and attempting to limit lines to lim units. Raggedness
+ // is the total error over all lines, where error is the square of the
+ // difference of the length of the line and lim. Too-long lines (which only
+diff --git a/pkg/twwidth/cache.go b/pkg/twwidth/cache.go
+index 94e9746..896826d 100644
+--- a/pkg/twwidth/cache.go
++++ b/pkg/twwidth/cache.go
+@@ -6,8 +6,8 @@ import "github.com/olekukonko/tablewriter/pkg/twcache"
+ var widthCache *twcache.LRU[cacheKey, int]
+ 
+ type cacheKey struct {
+-	eastAsian bool
+-	str       string
++	options Options
++	str     string
+ }
+ 
+ // SetCacheCapacity changes the cache size dynamically
+diff --git a/pkg/twwidth/width.go b/pkg/twwidth/width.go
+index 14b334b..da8a367 100644
+--- a/pkg/twwidth/width.go
++++ b/pkg/twwidth/width.go
+@@ -1,13 +1,15 @@
+ package twwidth
+ 
+ import (
+-	"bytes"
+ 	"regexp"
+ 	"strings"
+ 	"sync"
++	"unicode/utf8"
+ 
+ 	"github.com/clipperhouse/displaywidth"
++	"github.com/clipperhouse/uax29/v2/graphemes"
+ 	"github.com/mattn/go-runewidth"
++	"github.com/olekukonko/tablewriter/internal/terminal"
+ 	"github.com/olekukonko/tablewriter/pkg/twcache"
+ )
+ 
+@@ -33,9 +35,6 @@ var globalOptions Options
+ // mu protects access to globalOptions for thread safety.
+ var mu sync.Mutex
+ 
+-// ansi is a compiled regular expression for stripping ANSI escape codes from strings.
+-var ansi = Filter()
+-
+ func init() {
+ 	isEastAsian := EastAsianDetect()
+ 
+@@ -67,18 +66,7 @@ func Display(cond *runewidth.Condition, str string) int {
+ // including CSI (Control Sequence Introducer) and OSC (Operating System Command) sequences.
+ // The returned regex can be used to strip ANSI codes from strings.
+ func Filter() *regexp.Regexp {
+-	regESC := "\x1b" // ASCII escape character
+-	regBEL := "\x07" // ASCII bell character
+-
+-	// ANSI string terminator: either ESC+\ or BEL
+-	regST := "(" + regexp.QuoteMeta(regESC+"\\") + "|" + regexp.QuoteMeta(regBEL) + ")"
+-	// Control Sequence Introducer (CSI): ESC[ followed by parameters and a final byte
+-	regCSI := regexp.QuoteMeta(regESC+"[") + "[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]"
+-	// Operating System Command (OSC): ESC] followed by arbitrary content until a terminator
+-	regOSC := regexp.QuoteMeta(regESC+"]") + ".*?" + regST
+-
+-	// Combine CSI and OSC patterns into a single regex
+-	return regexp.MustCompile("(" + regCSI + "|" + regOSC + ")")
++	return terminal.Filter()
+ }
+ 
+ // GetCacheStats returns current cache statistics
+@@ -149,174 +137,37 @@ func SetOptions(opts Options) {
+ }
+ 
+ // Truncate shortens a string to fit within a specified visual width, optionally
+-// appending a suffix (e.g., "..."). It preserves ANSI escape sequences and adds
+-// a reset sequence (\x1b[0m) if needed to prevent formatting bleed. The function
+-// respects the global East Asian width setting and is thread-safe.
+-//
+-// If maxWidth is negative, an empty string is returned. If maxWidth is zero and
+-// a suffix is provided, the suffix is returned. If the string's visual width is
+-// less than or equal to maxWidth, the string (and suffix, if provided and fits)
+-// is returned unchanged.
+-//
+-// Example:
+-//
+-//	s := twdw.Truncate("Hello\x1b[31mWorld", 5, "...") // Returns "Hello..."
+-//	s = twdw.Truncate("Hello", 10) // Returns "Hello"
++// appending a suffix (e.g., "..."). It keeps whole graphemes, and closes any
++// active inline SGR styles and OSC 8 hyperlinks before appending the suffix.
++// If the text fits, the suffix is added only if it also fits. If the text
++// needs truncation, the suffix width is reserved before taking a prefix.
+ func Truncate(s string, maxWidth int, suffix ...string) string {
+-	if maxWidth < 0 {
++	if maxWidth <= 0 {
+ 		return ""
+ 	}
+ 
++	text := terminal.Parse(s)
+ 	suffixStr := strings.Join(suffix, "")
+-	sDisplayWidth := Width(s)              // Uses global cached Width
+-	suffixDisplayWidth := Width(suffixStr) // Uses global cached Width
+-
+-	// Case 1: Original string is visually empty.
+-	if sDisplayWidth == 0 {
+-		// If suffix is provided and fits within maxWidth (or if maxWidth is generous)
+-		if len(suffixStr) > 0 && suffixDisplayWidth <= maxWidth {
+-			return suffixStr
+-		}
+-		// If s has ANSI codes (len(s)>0) but maxWidth is 0, can't display them.
+-		if maxWidth == 0 && len(s) > 0 {
+-			return ""
++	suffixWidth := Width(suffixStr)
++	width := Width(text.Plain)
++	if width <= maxWidth {
++		if width+suffixWidth <= maxWidth {
++			return text.String() + suffixStr
+ 		}
+-		return s // Returns "" or original ANSI codes
++		return text.String()
+ 	}
+-
+-	// Case 2: maxWidth is 0, but string has content. Cannot display anything.
+-	if maxWidth == 0 {
++	if suffixWidth > maxWidth {
+ 		return ""
+ 	}
+ 
+-	// Case 3: String fits completely or fits with suffix.
+-	// Here, maxWidth is the total budget for the line.
+-	if sDisplayWidth <= maxWidth {
+-		// If the string contains ANSI, we must ensure it ends with a reset
+-		// to prevent bleeding, even if we don't truncate.
+-		safeS := s
+-		if strings.Contains(s, "\x1b") && !strings.HasSuffix(s, "\x1b[0m") {
+-			safeS += "\x1b[0m"
+-		}
+-
+-		if len(suffixStr) == 0 { // No suffix.
+-			return safeS
+-		}
+-		// Suffix is provided. Check if s + suffix fits.
+-		if sDisplayWidth+suffixDisplayWidth <= maxWidth {
+-			return safeS + suffixStr
+-		}
+-		// s fits, but s + suffix is too long. Return s (with reset if needed).
+-		return safeS
+-	}
+-
+-	// Case 4: String needs truncation (sDisplayWidth > maxWidth).
+-	// maxWidth is the total budget for the final string (content + suffix).
+ 	mu.Lock()
+-	currentOpts := globalOptions
++	opts := globalOptions
+ 	mu.Unlock()
+-
+-	// Special case for EastAsianDetect true: if only suffix fits, return suffix.
+-	// This was derived from previous test behavior.
+-	if len(suffixStr) > 0 && currentOpts.EastAsianWidth {
+-		provisionalContentWidth := maxWidth - suffixDisplayWidth
+-		if provisionalContentWidth == 0 { // Exactly enough space for suffix only
+-			return suffixStr
+-		}
+-	}
+-
+-	// Calculate the budget for the content part, reserving space for the suffix.
+-	targetContentForIteration := maxWidth
+-	if len(suffixStr) > 0 {
+-		targetContentForIteration -= suffixDisplayWidth
+-	}
+-
+-	// If content budget is negative, means not even suffix fits (or no suffix and no space).
+-	// However, if only suffix fits, it should be handled.
+-	if targetContentForIteration < 0 {
+-		// Can we still fit just the suffix?
+-		if len(suffixStr) > 0 && suffixDisplayWidth <= maxWidth {
+-			if strings.Contains(s, "\x1b[") {
+-				return "\x1b[0m" + suffixStr
+-			}
+-			return suffixStr
+-		}
+-		return "" // Cannot fit anything.
+-	}
+-
+-	var contentBuf bytes.Buffer
+-	var currentContentDisplayWidth int
+-	var ansiSeqBuf bytes.Buffer
+-	inAnsiSequence := false
+-	ansiWrittenToContent := false
+-
+-	for _, r := range s {
+-		if r == '\x1b' {
+-			inAnsiSequence = true
+-			ansiSeqBuf.Reset()
+-			ansiSeqBuf.WriteRune(r)
+-		} else if inAnsiSequence {
+-			ansiSeqBuf.WriteRune(r)
+-			seqBytes := ansiSeqBuf.Bytes()
+-			seqLen := len(seqBytes)
+-			terminated := false
+-			if seqLen >= 2 {
+-				introducer := seqBytes[1]
+-				switch introducer {
+-				case '[':
+-					if seqLen >= 3 && r >= 0x40 && r <= 0x7E {
+-						terminated = true
+-					}
+-				case ']':
+-					if r == '\x07' {
+-						terminated = true
+-					} else if seqLen > 1 && seqBytes[seqLen-2] == '\x1b' && r == '\\' { // Check for ST: \x1b\
+-						terminated = true
+-					}
+-				}
+-			}
+-			if terminated {
+-				inAnsiSequence = false
+-				contentBuf.Write(ansiSeqBuf.Bytes())
+-				ansiWrittenToContent = true
+-				ansiSeqBuf.Reset()
+-			}
+-		} else { // Normal character
+-			runeDisplayWidth := calculateRunewidth(r, currentOpts)
+-			if targetContentForIteration == 0 { // No budget for content at all
+-				break
+-			}
+-			if currentContentDisplayWidth+runeDisplayWidth > targetContentForIteration {
+-				break
+-			}
+-			contentBuf.WriteRune(r)
+-			currentContentDisplayWidth += runeDisplayWidth
+-		}
+-	}
+-
+-	result := contentBuf.String()
+-
+-	// Determine if we need to append a reset sequence to prevent color bleeding.
+-	// This is needed if we wrote any ANSI codes or if the input had active codes
+-	// that we might have cut off or left open.
+-	needsReset := false
+-	if (ansiWrittenToContent || (inAnsiSequence && strings.Contains(s, "\x1b["))) && (currentContentDisplayWidth > 0 || ansiWrittenToContent) {
+-		if !strings.HasSuffix(result, "\x1b[0m") {
+-			needsReset = true
+-		}
+-	} else if currentContentDisplayWidth > 0 && strings.Contains(result, "\x1b[") && !strings.HasSuffix(result, "\x1b[0m") && strings.Contains(s, "\x1b[") {
+-		needsReset = true
+-	}
+-
+-	if needsReset {
+-		result += "\x1b[0m"
+-	}
+-
+-	// Suffix is added if provided.
+-	if len(suffixStr) > 0 {
+-		result += suffixStr
+-	}
+-	return result
++	dw := displaywidth.Options{EastAsianWidth: opts.EastAsianWidth}
++	end, _ := terminal.Prefix(text.Plain, maxWidth-suffixWidth, func(cluster string) int {
++		return graphemeWidth(terminal.Strip(cluster), dw, opts.ForceNarrowBorders)
++	})
++	return text.Slice(0, end).String() + suffixStr
+ }
+ 
+ // Width calculates the visual width of a string using the global cache for performance.
+@@ -327,39 +178,25 @@ func Truncate(s string, maxWidth int, suffix ...string) string {
+ //
+ //	width := twdw.Width("Hello\x1b[31mWorld") // Returns 10
+ func Width(str string) int {
+-	// Fast path ASCII (Optimization)
+-	if len(str) == 1 && str[0] < 0x80 {
+-		// Treat tab as special case even in fast path
+-		if IsTab(rune(str[0])) {
++	if len(str) == 1 && str[0] < utf8.RuneSelf {
++		if str[0] == '\t' {
+ 			return TabWidth()
+ 		}
+-		return 1
++		return displaywidth.Rune(rune(str[0]))
+ 	}
+ 
+ 	mu.Lock()
+-	currentOpts := globalOptions
++	opts, cache := globalOptions, widthCache
+ 	mu.Unlock()
+ 
+-	key := cacheKey{
+-		eastAsian: currentOpts.EastAsianWidth,
+-		str:       str,
++	key := cacheKey{options: opts, str: str}
++	if width, found := cache.Get(key); found {
++		return width
+ 	}
+ 
+-	// Check Cache (Optimization)
+-	if w, found := widthCache.Get(key); found {
+-		return w
+-	}
+-
+-	//stripped := ansi.ReplaceAllLiteralString(str, "")
+-	calculatedWidth := 0
+-
+-	for _, r := range strip(str) {
+-		calculatedWidth += calculateRunewidth(r, currentOpts)
+-	}
+-
+-	// Store in Cache
+-	widthCache.Add(key, calculatedWidth)
+-	return calculatedWidth
++	width := WidthWithOptions(str, opts)
++	cache.Add(key, width)
++	return width
+ }
+ 
+ // WidthNoCache calculates the visual width of a string without using the global cache.
+@@ -381,39 +218,28 @@ func WidthNoCache(str string) int {
+ // bypassing the global settings and cache. This is useful for one-shot calculations
+ // where global state is not desired.
+ func WidthWithOptions(str string, opts Options) int {
+-	// stripped := ansi.ReplaceAllLiteralString(str, "")
+-	calculatedWidth := 0
+-	for _, r := range strip(str) {
+-		calculatedWidth += calculateRunewidth(r, opts)
++	str = terminal.Strip(str)
++	dw := displaywidth.Options{EastAsianWidth: opts.EastAsianWidth}
++	if !opts.ForceNarrowBorders && !strings.ContainsRune(str, '\t') {
++		return dw.String(str)
+ 	}
+-	return calculatedWidth
+-}
+-
+-// calculateRunewidth calculates the width of a single rune based on the provided options.
+-// It applies narrow overrides for box drawing characters if configured and handles Tabs.
+-func calculateRunewidth(r rune, opts Options) int {
+-	if opts.ForceNarrowBorders && isBoxDrawingChar(r) {
+-		return 1
++	width := 0
++	g := graphemes.FromString(str)
++	for g.Next() {
++		width += graphemeWidth(g.Value(), dw, opts.ForceNarrowBorders)
+ 	}
++	return width
++}
+ 
+-	// Explicitly handle Tabinal to ensure tables have enough space
+-	// when TrimTab is Off.
+-	if IsTab(r) {
++func graphemeWidth(s string, dw displaywidth.Options, forceNarrowBorders bool) int {
++	if s == "\t" {
+ 		return TabWidth()
+ 	}
+-
+-	dwOpts := displaywidth.Options{EastAsianWidth: opts.EastAsianWidth}
+-	return dwOpts.Rune(r)
+-}
+-
+-// isBoxDrawingChar checks if a rune is within the Unicode Box Drawing range.
+-func isBoxDrawingChar(r rune) bool {
+-	return r >= 0x2500 && r <= 0x257F
+-}
+-
+-func strip(s string) string {
+-	if strings.IndexByte(s, '\x1b') == -1 {
+-		return s
++	if forceNarrowBorders && len(s) >= 3 {
++		r, _ := utf8.DecodeRuneInString(s)
++		if r >= 0x2500 && r <= 0x257F {
++			return 1
++		}
+ 	}
+-	return ansi.ReplaceAllLiteralString(s, "")
++	return dw.String(s)
+ }
+diff --git a/renderer/blueprint.go b/renderer/blueprint.go
+index 18bece5..dcea8ef 100644
+--- a/renderer/blueprint.go
++++ b/renderer/blueprint.go
+@@ -5,6 +5,7 @@ import (
+ 	"strings"
+ 
+ 	"github.com/olekukonko/ll"
++	"github.com/olekukonko/tablewriter/internal/terminal"
+ 	"github.com/olekukonko/tablewriter/pkg/twwidth"
+ 
+ 	"github.com/olekukonko/tablewriter/tw"
+@@ -541,7 +542,7 @@ func (f *Blueprint) renderLine(ctx tw.Formatting) {
+ 		// Case-insensitive check for "total"
+ 		if isHMergeStart && colIndex > 0 {
+ 			if prevCellCtx, ok := ctx.Row.Current[colIndex-1]; ok {
+-				if strings.Contains(strings.ToLower(prevCellCtx.Data), "total") {
++				if strings.Contains(strings.ToLower(terminal.Strip(prevCellCtx.Data)), "total") {
+ 					isTotalPattern = true
+ 					f.logger.Debugf("renderLine: total pattern in row in %d", colIndex)
+ 				}
+diff --git a/renderer/colorized.go b/renderer/colorized.go
+index 21ef894..39dc751 100644
+--- a/renderer/colorized.go
++++ b/renderer/colorized.go
+@@ -6,6 +6,7 @@ import (
+ 
+ 	"github.com/olekukonko/ll"
+ 	"github.com/olekukonko/ll/lh"
++	"github.com/olekukonko/tablewriter/internal/terminal"
+ 	"github.com/olekukonko/tablewriter/pkg/twwidth"
+ 
+ 	"github.com/olekukonko/tablewriter/tw"
+@@ -413,7 +414,7 @@ func (c *Colorized) formatCell(content string, width int, padding tw.Padding, al
+ 	}
+ 
+ 	// Apply colors to content and padding
+-	coloredContent := tint.Apply(content)
++	coloredContent := tint.applyCell(content)
+ 	coloredPadLeft := padLeftCharStr
+ 	coloredPadRight := padRightCharStr
+ 	coloredAlignPadLeft := leftAlignmentPadSpaces
+@@ -610,7 +611,7 @@ func (c *Colorized) renderLine(ctx tw.Formatting, line []string, tint Tint) {
+ 
+ 		// Detect and handle TOTAL pattern
+ 		isTotalPattern := false
+-		if i == 0 && isHMergeStart && cellCtx.Merge.Horizontal.Span >= 3 && strings.TrimSpace(cellCtx.Data) == "TOTAL" {
++		if i == 0 && isHMergeStart && cellCtx.Merge.Horizontal.Span >= 3 && strings.TrimSpace(terminal.Strip(cellCtx.Data)) == "TOTAL" {
+ 			isTotalPattern = true
+ 			c.logger.Debugf("renderLine: Detected 'TOTAL' HMerge pattern at col 0")
+ 		}
+diff --git a/renderer/tint.go b/renderer/tint.go
+index 4090a0f..ce49c44 100644
+--- a/renderer/tint.go
++++ b/renderer/tint.go
+@@ -1,6 +1,11 @@
+ package renderer
+ 
+-import "github.com/fatih/color"
++import (
++	"strings"
++
++	"github.com/fatih/color"
++	"github.com/olekukonko/tablewriter/internal/terminal"
++)
+ 
+ // Colors is a slice of color attributes for use with fatih/color, such as color.FgWhite or color.Bold.
+ type Colors []color.Attribute
+@@ -23,3 +28,14 @@ func (t Tint) Apply(text string) string {
+ 	c := color.New(combinedColors...).SprintFunc()
+ 	return c(text)
+ }
++
++// applyCell applies the tint as the base for inline SGR and hyperlinks.
++func (t Tint) applyCell(content string) string {
++	text := terminal.Parse(content)
++	if !text.HasStyle() {
++		return t.Apply(text.Plain)
++	}
++	base := t.Apply("")
++	end := strings.IndexByte(base, 'm') + 1
++	return text.Render(base[:end], base[end:])
++}
+diff --git a/stream.go b/stream.go
+index a0f2a48..4086a80 100644
+--- a/stream.go
++++ b/stream.go
+@@ -537,7 +537,7 @@ func (t *Table) streamCalculateWidths(sampling []string, config tw.CellConfig) i
+ 
+ 			sampleContent := ""
+ 			if i < len(sampling) {
+-				sampleContent = t.Trimmer(sampling[i])
++				sampleContent = t.trimmedCellValue(sampling[i])
+ 			}
+ 			sampleContentDisplayWidth := twwidth.Width(sampleContent)
+ 
+diff --git a/tablewriter.go b/tablewriter.go
+index 9fd7404..628f5f8 100644
+--- a/tablewriter.go
++++ b/tablewriter.go
+@@ -964,15 +964,6 @@ func (t *Table) prepareContent(cells []string, config tw.CellConfig) [][]string
+ 			cellContent = tw.Empty
+ 		}
+ 
+-		cellContent = t.Trimmer(cellContent)
+-
+-		if strings.Contains(cellContent, twwidth.TabString.String()) {
+-			// Get the detected width from the singleton
+-			width := twwidth.TabWidth()
+-			spaces := strings.Repeat(tw.Space, width)
+-			cellContent = strings.ReplaceAll(cellContent, twwidth.TabString.String(), spaces)
+-		}
+-
+ 		colPad := config.Padding.Global
+ 		if i < len(config.Padding.PerColumn) && config.Padding.PerColumn[i].Paddable() {
+ 			colPad = config.Padding.PerColumn[i]
+@@ -983,90 +974,7 @@ func (t *Table) prepareContent(cells []string, config tw.CellConfig) [][]string
+ 
+ 		effectiveContentMaxWidth := t.calculateContentMaxWidth(i, config, padLeftWidth, padRightWidth, isStreaming)
+ 
+-		if config.Formatting.AutoFormat.Enabled() {
+-			cellContent = tw.Title(strings.Join(tw.SplitCamelCase(cellContent), tw.Space))
+-		}
+-
+-		lines := strings.Split(cellContent, "\n")
+-		finalLinesForCell := make([]string, 0)
+-		for _, line := range lines {
+-			if effectiveContentMaxWidth > 0 {
+-				switch config.Formatting.AutoWrap {
+-				case tw.WrapNormal:
+-					var wrapped []string
+-					if t.config.Behavior.TrimSpace.Enabled() && t.config.Behavior.TrimTab.Enabled() {
+-						wrapped, _ = twwarp.WrapString(line, effectiveContentMaxWidth)
+-					} else {
+-						wrapped, _ = twwarp.WrapStringWithSpaces(line, effectiveContentMaxWidth)
+-					}
+-					finalLinesForCell = append(finalLinesForCell, wrapped...)
+-				case tw.WrapTruncate:
+-					if twwidth.Width(line) > effectiveContentMaxWidth {
+-						ellipsisWidth := twwidth.Width(tw.CharEllipsis)
+-						if effectiveContentMaxWidth >= ellipsisWidth {
+-							finalLinesForCell = append(finalLinesForCell, twwidth.Truncate(line, effectiveContentMaxWidth-ellipsisWidth, tw.CharEllipsis))
+-						} else {
+-							finalLinesForCell = append(finalLinesForCell, twwidth.Truncate(line, effectiveContentMaxWidth, ""))
+-						}
+-					} else {
+-						finalLinesForCell = append(finalLinesForCell, line)
+-					}
+-				case tw.WrapBreak:
+-					wrapped := make([]string, 0)
+-					currentLine := line
+-					breakCharWidth := twwidth.Width(tw.CharBreak)
+-					for twwidth.Width(currentLine) > effectiveContentMaxWidth {
+-						targetWidth := max(effectiveContentMaxWidth-breakCharWidth, 0)
+-						breakPoint := tw.BreakPoint(currentLine, targetWidth)
+-						runes := []rune(currentLine)
+-						if breakPoint <= 0 || breakPoint > len(runes) {
+-							t.logger.Warnf("prepareContent: WrapBreak - Invalid BreakPoint %d for line '%s' at width %d. Attempting manual break.", breakPoint, currentLine, targetWidth)
+-							actualBreakRuneCount := 0
+-							tempWidth := 0
+-							for charIdx, r := range runes {
+-								runeStr := string(r)
+-								rw := twwidth.Width(runeStr)
+-								if tempWidth+rw > targetWidth && charIdx > 0 {
+-									break
+-								}
+-								tempWidth += rw
+-								actualBreakRuneCount = charIdx + 1
+-								if tempWidth >= targetWidth && charIdx == 0 {
+-									break
+-								}
+-							}
+-							if actualBreakRuneCount == 0 && len(runes) > 0 {
+-								actualBreakRuneCount = 1
+-							}
+-							if actualBreakRuneCount > 0 && actualBreakRuneCount <= len(runes) {
+-								wrapped = append(wrapped, string(runes[:actualBreakRuneCount])+tw.CharBreak)
+-								currentLine = string(runes[actualBreakRuneCount:])
+-							} else {
+-								t.logger.Warnf("prepareContent: WrapBreak - Cannot break line '%s'. Adding as is.", currentLine)
+-								wrapped = append(wrapped, currentLine)
+-								currentLine = ""
+-								break
+-							}
+-						} else {
+-							wrapped = append(wrapped, string(runes[:breakPoint])+tw.CharBreak)
+-							currentLine = string(runes[breakPoint:])
+-						}
+-					}
+-					if twwidth.Width(currentLine) > 0 {
+-						wrapped = append(wrapped, currentLine)
+-					}
+-					if len(wrapped) == 0 && twwidth.Width(line) > 0 && len(finalLinesForCell) == 0 {
+-						finalLinesForCell = append(finalLinesForCell, line)
+-					} else {
+-						finalLinesForCell = append(finalLinesForCell, wrapped...)
+-					}
+-				default:
+-					finalLinesForCell = append(finalLinesForCell, line)
+-				}
+-			} else {
+-				finalLinesForCell = append(finalLinesForCell, line)
+-			}
+-		}
++		finalLinesForCell := t.prepareCellLines(cellContent, config.Formatting, effectiveContentMaxWidth)
+ 
+ 		for len(result) < len(finalLinesForCell) {
+ 			newRow := make([]string, effectiveNumCols)
+@@ -1287,7 +1195,7 @@ func (t *Table) prepareWithMerges(content [][]string, config tw.CellConfig, posi
+ 				if c >= len(originalLine) {
+ 					break
+ 				}
+-				trimmedVal := t.Trimmer(originalLine[c])
++				trimmedVal := t.trimmedCellValue(originalLine[c])
+ 
+ 				if trimmedVal != "" && trimmedVal != "-" { // "-" is often a placeholder not to merge over
+ 					firstContentIdx = c
+@@ -1304,8 +1212,7 @@ func (t *Table) prepareWithMerges(content [][]string, config tw.CellConfig, posi
+ 
+ 				allEmptyBefore := true
+ 				for c := 0; c < firstContentIdx; c++ {
+-					originalLine[c] = t.Trimmer(originalLine[c])
+-					if c >= len(originalLine) || originalLine[c] != "" {
++					if t.trimmedCellValue(originalLine[c]) != "" {
+ 						allEmptyBefore = false
+ 						break
+ 					}
+@@ -1373,7 +1280,7 @@ func (t *Table) prepareWithMerges(content [][]string, config tw.CellConfig, posi
+ 				}
+ 			}
+ 
+-			currentLogicalCellTrimmed := t.Trimmer(currentLogicalCellContentBuilder.String())
++			currentLogicalCellTrimmed := t.trimmedCellValue(currentLogicalCellContentBuilder.String())
+ 			if currentLogicalCellTrimmed == "" || currentLogicalCellTrimmed == "-" {
+ 				col++
+ 				continue
+@@ -1391,7 +1298,7 @@ func (t *Table) prepareWithMerges(content [][]string, config tw.CellConfig, posi
+ 					}
+ 				}
+ 
+-				nextLogicalCellTrimmed := t.Trimmer(nextLogicalCellContentBuilder.String())
++				nextLogicalCellTrimmed := t.trimmedCellValue(nextLogicalCellContentBuilder.String())
+ 				if currentLogicalCellTrimmed == nextLogicalCellTrimmed && nextLogicalCellTrimmed != "-" {
+ 					span++
+ 				} else {
+@@ -2240,7 +2147,7 @@ func (t *Table) renderRow(ctx *renderContext, mctx *mergeContext) error {
+ 				if j > 0 {
+ 					visualLineHasActualContent := false
+ 					for kCellIdx, cellContentInVisualLine := range hctx.line {
+-						if t.Trimmer(cellContentInVisualLine) != "" {
++						if t.trimmedCellValue(cellContentInVisualLine) != "" {
+ 							visualLineHasActualContent = true
+ 							ctx.logger.Debug("Visual line [%d][%d] has content in cell %d: '%s'. Not skipping.", i, j, kCellIdx, cellContentInVisualLine)
+ 							break
+diff --git a/tw/fn.go b/tw/fn.go
+index a8bdeac..e816671 100644
+--- a/tw/fn.go
++++ b/tw/fn.go
+@@ -9,6 +9,8 @@ import (
+ 	"unicode"
+ 	"unicode/utf8"
+ 
++	"github.com/clipperhouse/uax29/v2/graphemes"
++	"github.com/olekukonko/tablewriter/internal/terminal"
+ 	"github.com/olekukonko/tablewriter/pkg/twwidth"
+ 	// For mathematical operations like ceiling
+ 	// For string-to-number conversions
+@@ -20,27 +22,7 @@ import (
+ // Title normalizes and uppercases a label string for use in headers.
+ // It replaces underscores and certain dots with spaces and trims whitespace.
+ func Title(name string) string {
+-	origLen := len(name)
+-	rs := []rune(name)
+-	for i, r := range rs {
+-		switch r {
+-		case '_':
+-			rs[i] = ' ' // Replace underscores with spaces
+-		case '.':
+-			// Replace dots with spaces unless they are between numeric or space characters
+-			if (i != 0 && !IsIsNumericOrSpace(rs[i-1])) || (i != len(rs)-1 && !IsIsNumericOrSpace(rs[i+1])) {
+-				rs[i] = ' '
+-			}
+-		}
+-	}
+-	name = string(rs)
+-	name = strings.TrimSpace(name)
+-	// If the input was non-empty but trimmed to empty, return a single space
+-	if len(name) == 0 && origLen > 0 {
+-		name = " "
+-	}
+-	// Convert to uppercase for header formatting
+-	return strings.ToUpper(name)
++	return (terminal.Text{Plain: name}).Title().Plain
+ }
+ 
+ // PadCenter centers a string within a specified width using a padding character.
+@@ -121,51 +103,56 @@ func IsNumeric(s string) bool {
+ 
+ // SplitCamelCase splits a camelCase or PascalCase or snake_case string into separate words.
+ // It detects transitions between uppercase, lowercase, digits, and other characters.
+-func SplitCamelCase(src string) (entries []string) {
+-	// Validate UTF-8 input; return as single entry if invalid
++// Classification uses the first rune of each grapheme cluster.
++func SplitCamelCase(src string) []string {
+ 	if !utf8.ValidString(src) {
+ 		return []string{src}
+ 	}
+-	entries = []string{}
+-	var runes [][]rune
+-	lastClass := 0
+-	class := 0
+-	// Classify each rune into categories: lowercase (1), uppercase (2), digit (3), other (4)
+-	for _, r := range src {
++	const (
++		lower = iota
++		upper
++		digit
++		other
++	)
++	type group struct {
++		start, end int
++		last       int // Start of the last grapheme in this group.
++		class      int
++	}
++	var groups []group
++	g := graphemes.FromString(src)
++	for g.Next() {
++		r, _ := utf8.DecodeRuneInString(g.Value())
++		class := other
+ 		switch {
+ 		case unicode.IsLower(r):
+-			class = 1
++			class = lower
+ 		case unicode.IsUpper(r):
+-			class = 2
++			class = upper
+ 		case unicode.IsDigit(r):
+-			class = 3
+-		default:
+-			class = 4
++			class = digit
+ 		}
+-		// Group consecutive runes of the same class together
+-		if class == lastClass {
+-			runes[len(runes)-1] = append(runes[len(runes)-1], r)
++		if i := len(groups) - 1; i >= 0 && groups[i].class == class {
++			groups[i].end = g.End()
++			groups[i].last = g.Start()
+ 		} else {
+-			runes = append(runes, []rune{r})
+-		}
+-		lastClass = class
+-	}
+-	// Adjust for cases where an uppercase letter is followed by lowercase (e.g., CamelCase)
+-	for i := 0; i < len(runes)-1; i++ {
+-		if unicode.IsUpper(runes[i][0]) && unicode.IsLower(runes[i+1][0]) {
+-			// Move the last uppercase rune to the next group for proper word splitting
+-			runes[i+1] = append([]rune{runes[i][len(runes[i])-1]}, runes[i+1]...)
+-			runes[i] = runes[i][:len(runes[i])-1]
++			groups = append(groups, group{g.Start(), g.End(), g.Start(), class})
+ 		}
+ 	}
+-	// Convert rune groups to strings, excluding empty, underscore or whitespace-only groups
+-	for _, s := range runes {
+-		str := string(s)
+-		if len(s) > 0 && strings.TrimSpace(str) != "" && str != "_" {
+-			entries = append(entries, str)
++
++	entries := make([]string, 0, len(groups))
++	for i, group := range groups {
++		if group.class == upper && i+1 < len(groups) && groups[i+1].class == lower {
++			// An uppercase grapheme before lowercase text begins the next word.
++			group.end = group.last
++			groups[i+1].start = group.last
++		}
++		s := src[group.start:group.end]
++		if strings.TrimSpace(s) != "" && s != "_" {
++			entries = append(entries, s)
+ 		}
+ 	}
+-	return
++	return entries
+ }
+ 
+ // Or provides a ternary-like operation for strings, returning 'valid' if cond is true, else 'inValid'.
+diff --git a/zoo.go b/zoo.go
+index c24a53d..abf2a44 100644
+--- a/zoo.go
++++ b/zoo.go
+@@ -96,8 +96,8 @@ func (t *Table) applyHierarchicalMerges(ctx *renderContext, mctx *mergeContext)
+ 				}
+ 			}
+ 
+-			currentVal = t.Trimmer(currentVal)
+-			aboveVal = t.Trimmer(aboveVal)
++			currentVal = t.trimmedCellValue(currentVal)
++			aboveVal = t.trimmedCellValue(aboveVal)
+ 
+ 			currentState := mctx.rowMerges[r][c]
+ 			prevStateAbove := mctx.rowMerges[r-1][c]
+@@ -293,7 +293,7 @@ func (t *Table) applyVerticalMerges(ctx *renderContext, mctx *mergeContext) {
+ 				}
+ 			}
+ 
+-			currentValStr := t.Trimmer(currentVal.String())
++			currentValStr := t.trimmedCellValue(currentVal.String())
+ 
+ 			startRow, ongoingMerge := mergeStartRow[col]
+ 			startContent := mergeStartContent[col]
+@@ -661,7 +661,7 @@ func (t *Table) calculateAndNormalizeWidths(ctx *renderContext) error {
+ 						currentLogicalCellContentBuilder.WriteString(hLine[i])
+ 					}
+ 				}
+-				currentHeaderCellContent := t.Trimmer(currentLogicalCellContentBuilder.String())
++				currentHeaderCellContent := t.trimmedCellValue(currentLogicalCellContentBuilder.String())
+ 				span := 1
+ 				for j := i + 1; j < len(firstHeaderLine); j++ {
+ 					var nextLogicalCellContentBuilder strings.Builder
+@@ -670,7 +670,7 @@ func (t *Table) calculateAndNormalizeWidths(ctx *renderContext) error {
+ 							nextLogicalCellContentBuilder.WriteString(hLine[j])
+ 						}
+ 					}
+-					nextHeaderCellContent := t.Trimmer(nextLogicalCellContentBuilder.String())
++					nextHeaderCellContent := t.trimmedCellValue(nextLogicalCellContentBuilder.String())
+ 					if currentHeaderCellContent == nextHeaderCellContent && currentHeaderCellContent != "" && currentHeaderCellContent != "-" {
+ 						span++
+ 					} else {
+@@ -746,7 +746,7 @@ func (t *Table) calculateAndNormalizeWidths(ctx *renderContext) error {
+ 					firstHeaderCellLogicalContentBuilder.WriteString(hLine[0])
+ 				}
+ 			}
+-			mergedContentString := t.Trimmer(firstHeaderCellLogicalContentBuilder.String())
++			mergedContentString := t.trimmedCellValue(firstHeaderCellLogicalContentBuilder.String())
+ 			headerCellPadding := t.config.Header.Padding.Global
+ 			if 0 < len(t.config.Header.Padding.PerColumn) && t.config.Header.Padding.PerColumn[0].Paddable() {
+ 				headerCellPadding = t.config.Header.Padding.PerColumn[0]
+@@ -1491,7 +1491,7 @@ func (t *Table) getEmptyColumnInfo(processedRows [][][]string, numOriginalCols i
+ 					continue
+ 				}
+ 
+-				cellContent = t.Trimmer(cellContent)
++				cellContent = t.trimmedCellValue(cellContent)
+ 
+ 				if cellContent != "" {
+ 					isEmpty[colIdx] = false

@@ -1,0 +1,976 @@
+diff --git a/test/spec/semanticLists-authored-numbering-test.js b/test/spec/semanticLists-authored-numbering-test.js
+new file mode 100644
+index 0000000..2ecd99c
+--- /dev/null
++++ b/test/spec/semanticLists-authored-numbering-test.js
+@@ -0,0 +1,57 @@
++import { convertFromRaw } from 'draft-js';
++import { convertToHTML } from '../../src';
++
++function cssMarker(element) {
++  const style = window.getComputedStyle(element);
++  const type = style.listStyleType.toLowerCase();
++  if (
++    type &&
++    type !== 'inherit' &&
++    type !== 'unset' &&
++    (type !== 'decimal' || element.style.listStyleType)
++  ) {
++    return type;
++  }
++  // jsdom reports the shorthand separately from the list-style-type longhand.
++  if (
++    style.listStyle
++      .toLowerCase()
++      .split(/\s+/)
++      .includes('lower-roman')
++  ) {
++    return 'lower-roman';
++  }
++}
++
++it('keeps the usual marker style on a deeply nested Draft-authored item', () => {
++  const blocks = ['Outline', 'Schedule', 'Confirm'].map((text, depth) => ({
++    key: String(depth),
++    type: 'ordered-list-item',
++    depth,
++    text,
++    inlineStyleRanges: [],
++    entityRanges: [],
++    data: {},
++  }));
++  const content = convertFromRaw({ blocks, entityMap: {} });
++  const result = document.createElement('div');
++  result.innerHTML = convertToHTML({ semanticLists: true })(content);
++  document.body.appendChild(result);
++
++  try {
++    const item = Array.from(result.querySelectorAll('ol > li')).find(
++      element => element.textContent.trim() === 'Confirm'
++    );
++    const list = item && item.parentElement;
++    const owner = list && list.closest('li');
++    const marker =
++      owner &&
++      (cssMarker(item) ||
++        cssMarker(list) ||
++        (list.type === 'i' ? 'lower-roman' : list.type || 'decimal'));
++
++    expect(marker).toBe('lower-roman');
++  } finally {
++    document.body.removeChild(result);
++  }
++});
+diff --git a/test/spec/semanticLists-compatibility-test.js b/test/spec/semanticLists-compatibility-test.js
+new file mode 100644
+index 0000000..d44ac4b
+--- /dev/null
++++ b/test/spec/semanticLists-compatibility-test.js
+@@ -0,0 +1,96 @@
++import {
++  convertFromRaw,
++  convertToRaw,
++  Modifier,
++  SelectionState,
++} from 'draft-js';
++import { convertFromHTML, convertToHTML } from '../../src';
++
++function replaceText(content, before, after) {
++  const block = content
++    .getBlocksAsArray()
++    .find(item => item.getText().includes(before));
++  expect(block).toBeDefined();
++  const offset = block.getText().indexOf(before);
++  const selection = SelectionState.createEmpty(block.getKey()).merge({
++    anchorOffset: offset,
++    focusOffset: offset + before.length,
++  });
++  return Modifier.replaceText(content, selection, after);
++}
++
++function exportSaved(content, hooks = {}) {
++  const saved = JSON.parse(JSON.stringify(convertToRaw(content)));
++  const result = document.createElement('div');
++  const toHTML = convertToHTML(Object.assign({ semanticLists: true }, hooks));
++  result.innerHTML = toHTML(convertFromRaw(saved));
++  return result;
++}
++
++it('round-trips an inline image entity after a nested list in the same item', () => {
++  const fromHTML = convertFromHTML({
++    semanticLists: true,
++    htmlToBlock: tag => (tag === 'img' ? 'atomic' : undefined),
++    htmlToEntity: (tag, node, createEntity) => {
++      if (tag === 'img') {
++        return createEntity('IMAGE', 'IMMUTABLE', {
++          src: node.getAttribute('src'),
++        });
++      }
++    },
++  });
++  const content = fromHTML(
++    '<ol start="4"><li>Pack<ul><li>Books</li></ul><img src="/boxes.png"><p>Label</p></li><li>Send</li></ol>'
++  );
++  const result = exportSaved(replaceText(content, 'Label', 'Label boxes'), {
++    entityToHTML: (entity, text) =>
++      entity.type === 'IMAGE' ? `<img src="/saved${entity.data.src}">` : text,
++  });
++
++  const owner = result.querySelector('ol > li');
++  const sublist = owner && owner.querySelector('ul');
++  expect(sublist).not.toBeNull();
++  const images = Array.from(owner.querySelectorAll('img')).filter(image => {
++    return (
++      image.closest('li') === owner &&
++      sublist.compareDocumentPosition(image) ===
++        Node.DOCUMENT_POSITION_FOLLOWING
++    );
++  });
++  expect(images.map(image => image.getAttribute('src'))).toEqual([
++    '/saved/boxes.png',
++  ]);
++});
++
++it('reopens a nested list saved by the default exporter inside its parent item', () => {
++  const blocks = [['Pack', 0], ['Books', 1], ['Ship', 0]].map(
++    ([text, depth], index) => ({
++      key: String(index),
++      type: 'unordered-list-item',
++      depth,
++      text,
++      inlineStyleRanges: [],
++      entityRanges: [],
++      data: {},
++    })
++  );
++  const savedHTML = convertToHTML(convertFromRaw({ blocks, entityMap: {} }));
++  const reopened = convertFromHTML({ semanticLists: true })(savedHTML);
++  const result = exportSaved(replaceText(reopened, 'Books', 'Books and paper'));
++
++  const root = result.querySelector('ul');
++  const parent =
++    root &&
++    Array.from(root.children).find(item => {
++      return item.matches('li') && item.textContent.trim().startsWith('Pack');
++    });
++  const nested = parent && parent.querySelector('ul');
++  const children =
++    nested &&
++    nested.closest('li') === parent &&
++    Array.from(nested.children, item => [
++      item.localName,
++      item.textContent.trim(),
++    ]);
++  expect(children).toEqual([['li', 'Books and paper']]);
++});
+diff --git a/test/spec/semanticLists-reload-test.js b/test/spec/semanticLists-reload-test.js
+new file mode 100644
+index 0000000..832ed2d
+--- /dev/null
++++ b/test/spec/semanticLists-reload-test.js
+@@ -0,0 +1,47 @@
++/* global jest */
++
++it('reopens edited list content from JSON in a fresh converter instance', () => {
++  // Jest keeps modules first loaded in this callback out of the main cache.
++  let savedJSON;
++  jest.isolateModules(() => {
++    const { convertToRaw, Modifier, SelectionState } = require('draft-js');
++    const { convertFromHTML } = require('../../src');
++    const content = convertFromHTML({ semanticLists: true })(
++      '<ul><li>Pack<ol><li>Books</li></ol>Ready</li><li>Ship</li></ul>'
++    );
++    const block = content
++      .getBlocksAsArray()
++      .find(b => b.getText().includes('Ready'));
++    const offset = block.getText().indexOf('Ready');
++    const selection = SelectionState.createEmpty(block.getKey()).merge({
++      anchorOffset: offset,
++      focusOffset: offset + 'Ready'.length,
++    });
++    const edited = Modifier.replaceText(content, selection, 'Ready for pickup');
++    savedJSON = JSON.stringify(convertToRaw(edited));
++  });
++
++  const result = document.createElement('div');
++  jest.isolateModules(() => {
++    const { convertFromRaw } = require('draft-js');
++    const { convertToHTML } = require('../../src');
++    const content = convertFromRaw(JSON.parse(savedJSON));
++    result.innerHTML = convertToHTML({ semanticLists: true })(content);
++  });
++
++  const firstItem = result.querySelector('ul > li');
++  const sublist = firstItem && firstItem.querySelector('ol');
++  expect(sublist).not.toBeNull();
++  const walker = document.createTreeWalker(firstItem, NodeFilter.SHOW_TEXT);
++  let continuation = '';
++  let node = walker.nextNode();
++  while (node) {
++    if (
++      sublist.compareDocumentPosition(node) === Node.DOCUMENT_POSITION_FOLLOWING
++    ) {
++      continuation += node.textContent;
++    }
++    node = walker.nextNode();
++  }
++  expect(continuation.replace(/\s+/g, ' ').trim()).toBe('Ready for pickup');
++});
+diff --git a/test/spec/semanticLists-test.js b/test/spec/semanticLists-test.js
+new file mode 100644
+index 0000000..29cf379
+--- /dev/null
++++ b/test/spec/semanticLists-test.js
+@@ -0,0 +1,752 @@
++import {
++  convertFromRaw,
++  convertToRaw,
++  Entity,
++  Modifier,
++  SelectionState,
++} from 'draft-js';
++import { convertFromHTML, convertToHTML } from '../../src';
++
++const importLists = convertFromHTML({ semanticLists: true });
++
++function parse(html) {
++  const container = document.createElement('div');
++  container.innerHTML = html;
++  return container;
++}
++
++function reload(content) {
++  return convertFromRaw(JSON.parse(JSON.stringify(convertToRaw(content))));
++}
++
++function exportSaved(content, hooks = {}) {
++  const toHTML = convertToHTML(Object.assign({ semanticLists: true }, hooks));
++  return parse(toHTML(reload(content)));
++}
++
++function selectText(content, text, length = text.length) {
++  const block = content
++    .getBlocksAsArray()
++    .find(b => b.getText().includes(text));
++  if (!block) {
++    throw new Error(`Cannot select "${text}" in Draft content`);
++  }
++  const start = block.getText().indexOf(text);
++  return SelectionState.createEmpty(block.getKey()).merge({
++    anchorOffset: start,
++    focusOffset: start + length,
++  });
++}
++
++function replaceText(content, before, after) {
++  return Modifier.replaceText(content, selectText(content, before), after);
++}
++
++function trimText(text) {
++  return text.replace(/\s+/g, ' ').trim();
++}
++
++function list(tag, ...items) {
++  return { tag, items };
++}
++
++// Read text and nested lists in document order, through any flow wrappers.
++// List items must still be children of their owning list.
++function readFlow(element) {
++  const flow = [];
++  let text = '';
++  const flushText = () => {
++    const normalized = trimText(text);
++    if (normalized) {
++      flow.push(normalized);
++    }
++    text = '';
++  };
++  const visit = node => {
++    if (node.nodeType === Node.TEXT_NODE) {
++      text += node.textContent;
++    } else if (node.nodeType === Node.ELEMENT_NODE) {
++      if (node.matches('ol, ul')) {
++        flushText();
++        const items = Array.from(node.childNodes)
++          .filter(child => {
++            return (
++              (child.nodeType === Node.ELEMENT_NODE &&
++                !child.matches('script, template')) ||
++              (child.nodeType === Node.TEXT_NODE && trimText(child.textContent))
++            );
++          })
++          .map(child => {
++            return child.nodeName === 'LI'
++              ? readFlow(child)
++              : { unexpectedListChild: child.nodeName };
++          });
++        flow.push(list(node.localName, ...items));
++      } else if (node.localName === 'li') {
++        flushText();
++        flow.push({ itemOutsideList: readFlow(node) });
++      } else if (node.localName === 'br') {
++        text += ' ';
++      } else if (!node.matches('script, template')) {
++        Array.from(node.childNodes).forEach(visit);
++      }
++    }
++  };
++  Array.from(element.childNodes).forEach(visit);
++  flushText();
++  return flow;
++}
++
++// jsdom reflects start and value but does not lay out list markers. Compute
++// ordinals for HTML list items using the HTML Standard's ol and li rules.
++function ordinals(element) {
++  const items = Array.from(element.children).filter(item => item.matches('li'));
++  let ordinal = element.reversed ? items.length : 1;
++  if (element.hasAttribute('start')) {
++    ordinal = element.start;
++  }
++  return items.map(item => {
++    if (item.hasAttribute('value')) {
++      ordinal = item.value;
++    }
++    const current = ordinal;
++    ordinal += element.reversed ? -1 : 1;
++    return current;
++  });
++}
++
++describe('semantic list content order', () => {
++  const cases = [
++    [
++      'keeps an edited closing paragraph after the bullets inside its numbered item',
++      '<ol start="4"><li><p>Prepare</p><ul><li>Measure</li></ul><p>Review</p></li><li>Sign</li></ol><ol start="9"><li>Dispatch</li></ol>',
++      'Review',
++      'Review twice',
++      [
++        list(
++          'ol',
++          ['Prepare', list('ul', ['Measure']), 'Review twice'],
++          ['Sign']
++        ),
++        list('ol', ['Dispatch']),
++      ],
++    ],
++    [
++      'keeps bare text on both sides of a nested numbered list inside a bullet',
++      '<ul><li>Plan<ol><li>Book</li><li>Pack</li></ol>Confirm</li></ul>',
++      'Confirm',
++      'Confirm online',
++      [list('ul', ['Plan', list('ol', ['Book'], ['Pack']), 'Confirm online'])],
++    ],
++    [
++      'keeps a trailing edit in an item that begins with a sublist',
++      '<ol><li><ul><li>Wash</li></ul><p>Dry</p></li><li>Store</li></ol>',
++      'Dry',
++      'Dry overnight',
++      [list('ol', [list('ul', ['Wash']), 'Dry overnight'], ['Store'])],
++    ],
++    [
++      'keeps a child edit separate from its parent item’s continuation',
++      '<ul><li><p>Tour</p><ul><li>Garden</li><li>Hall</li></ul><p>Meet outside</p></li></ul>',
++      'Hall',
++      'West hall',
++      [
++        list('ul', [
++          'Tour',
++          list('ul', ['Garden'], ['West hall']),
++          'Meet outside',
++        ]),
++      ],
++    ],
++    [
++      'keeps edited item text between two sublists',
++      '<ol><li><ul><li>Starter</li></ul><p>Pause</p><ol><li>Main</li></ol></li></ol>',
++      'Pause',
++      'Take a break',
++      [
++        list('ol', [
++          list('ul', ['Starter']),
++          'Take a break',
++          list('ol', ['Main']),
++        ]),
++      ],
++    ],
++    [
++      'keeps a sublist and its trailing content in order through a flow wrapper',
++      '<ul><li><div>Setup<ol><li>Check</li></ol>Record</div></li></ul>',
++      'Record',
++      'Record results',
++      [list('ul', ['Setup', list('ol', ['Check']), 'Record results'])],
++    ],
++    [
++      'keeps literal markup characters typed after a sublist as item text',
++      '<ol><li>Example<ul><li>Before</li></ul><p>Placeholder</p></li></ol>',
++      'Placeholder',
++      '<li> & done',
++      [list('ol', ['Example', list('ul', ['Before']), '<li> & done'])],
++    ],
++    [
++      'returns to surrounding body text after completing a nested list',
++      '<p>Route</p><ul><li>North<ol><li>Bridge</li></ol></li></ul><p>Summary</p>',
++      'Summary',
++      'Route complete',
++      [
++        'Route',
++        list('ul', ['North', list('ol', ['Bridge'])]),
++        'Route complete',
++      ],
++    ],
++  ];
++
++  cases.forEach(([name, html, before, after, expected]) => {
++    it(name, () => {
++      const edited = replaceText(importLists(html), before, after);
++      expect(readFlow(exportSaved(edited))).toEqual(expected);
++    });
++  });
++
++  it('restores both levels of trailing content after editing each across saves', () => {
++    const content = importLists(
++      '<ol><li>Plan<ul><li>Stage<ol><li>Launch</li></ol><p>Log</p></li></ul><p>Finish</p></li></ol>'
++    );
++    const firstSave = reload(replaceText(content, 'Log', 'Log the launch'));
++    const secondEdit = replaceText(firstSave, 'Finish', 'File the report');
++    expect(readFlow(exportSaved(secondEdit))).toEqual([
++      list('ol', [
++        'Plan',
++        list('ul', ['Stage', list('ol', ['Launch']), 'Log the launch']),
++        'File the report',
++      ]),
++    ]);
++  });
++});
++
++describe('semantic list boundaries', () => {
++  const cases = [
++    [
++      'preserves adjacent numbered lists even when their numbering settings match',
++      '<ol><li>First</li><li>Second</li></ol><ol><li>Third</li></ol>',
++      [list('ol', ['First'], ['Second']), list('ol', ['Revised'])],
++    ],
++    [
++      'preserves touching bulleted groups between surrounding paragraphs',
++      '<p>Agenda</p><ul><li>Food</li></ul><ul><li>Third</li><li>Water</li></ul><p>Notes</p>',
++      [
++        'Agenda',
++        list('ul', ['Food']),
++        list('ul', ['Revised'], ['Water']),
++        'Notes',
++      ],
++    ],
++    [
++      'preserves distinct adjacent sublists of the same type in one item',
++      '<ol><li>Order<ul><li>Plants</li></ul><ul><li>Third</li><li>Tools</li></ul></li></ol>',
++      [
++        list('ol', [
++          'Order',
++          list('ul', ['Plants']),
++          list('ul', ['Revised'], ['Tools']),
++        ]),
++      ],
++    ],
++    [
++      'keeps identically typed child lists with their separate parent items',
++      '<ul><li>First<ol><li>Check</li></ol></li><li>Second<ol><li>Third</li></ol></li></ul>',
++      [
++        list(
++          'ul',
++          ['First', list('ol', ['Check'])],
++          ['Second', list('ol', ['Revised'])]
++        ),
++      ],
++    ],
++    [
++      'keeps an item whose only content is its nested list',
++      '<ol><li><ul><li>Child</li></ul></li><li>Third</li></ol>',
++      [list('ol', [list('ul', ['Child'])], ['Revised'])],
++    ],
++    [
++      'retains an empty sibling item beside a nested list group',
++      '<ol><li>Intro<ul><li>Child</li></ul></li><li></li><li>Third</li></ol>',
++      [list('ol', ['Intro', list('ul', ['Child'])], [], ['Revised'])],
++    ],
++    [
++      'retains an empty list between two nonempty lists of the same type',
++      '<ul><li>First</li></ul><ul></ul><ul><li>Third</li></ul>',
++      [list('ul', ['First']), list('ul'), list('ul', ['Revised'])],
++    ],
++  ];
++
++  cases.forEach(([name, html, expected]) => {
++    it(name, () => {
++      const edited = replaceText(importLists(html), 'Third', 'Revised');
++      expect(readFlow(exportSaved(edited))).toEqual(expected);
++    });
++  });
++
++  it('uses semantic grouping only in opted-in conversion', () => {
++    const html = '<ul><li>Prepare</li></ul><ul><li>Review</li></ul>';
++    const useDefaults = readFlow(
++      parse(convertToHTML(reload(convertFromHTML(html))))
++    );
++    const fromDisabled = convertFromHTML({ semanticLists: false });
++    const toDisabled = convertToHTML({ semanticLists: false });
++    const disabled = readFlow(parse(toDisabled(reload(fromDisabled(html)))));
++    const enabled = readFlow(exportSaved(importLists(html)));
++
++    expect(disabled).toEqual(useDefaults);
++    expect(enabled).toEqual([list('ul', ['Prepare']), list('ul', ['Review'])]);
++    expect(enabled).not.toEqual(useDefaults);
++  });
++});
++
++describe('semantic list numbering', () => {
++  const cases = [
++    [
++      'retains independent starting ordinals in consecutive ordered lists',
++      '<ol start="4"><li>Mix</li><li>Label</li></ol><ol start="9"><li>Store</li></ol>',
++      [[4, 5], [9]],
++    ],
++    [
++      'keeps zero as an explicit starting ordinal',
++      '<ol start="0"><li>Mix</li><li>Label</li></ol>',
++      [[0, 1]],
++    ],
++    [
++      'keeps a negative starting ordinal local to a nested list',
++      '<ol start="5"><li>Prepare<ol start="-2"><li>Mix</li><li>Label</li></ol></li><li>Store</li></ol>',
++      [[5, 6], [-2, -1]],
++    ],
++    [
++      'counts down from an explicit start in a reversed list',
++      '<ol start="8" reversed><li>Prepare</li><li>Mix</li><li>Label</li></ol>',
++      [[8, 7, 6]],
++    ],
++    [
++      'counts only owned items when starting an implicitly numbered reversed list',
++      '<ol reversed><li>Prepare<ul><li>One</li><li>Two</li><li>Three</li></ul></li><li>Label</li></ol>',
++      [[2, 1]],
++    ],
++    [
++      'continues incrementing from an item’s explicit ordinal',
++      '<ol start="4"><li>Mix</li><li value="12">Label</li><li>Store</li></ol>',
++      [[4, 12, 13]],
++    ],
++    [
++      'continues decrementing from a zero-valued item in a reversed list',
++      '<ol start="9" reversed><li>Mix</li><li value="0">Label</li><li>Store</li></ol>',
++      [[9, 0, -1]],
++    ],
++    [
++      'keeps a nested item’s ordinal override from changing the parent sequence',
++      '<ol start="3"><li>Mix<ol start="5"><li value="-4">Label</li><li>Seal</li></ol></li><li>Store</li></ol>',
++      [[3, 4], [-4, -3]],
++    ],
++  ];
++
++  cases.forEach(([name, html, expected]) => {
++    it(name, () => {
++      const edited = replaceText(importLists(html), 'Label', 'Relabel');
++      const result = exportSaved(edited);
++      expect(Array.from(result.querySelectorAll('ol'), ordinals)).toEqual(
++        expected
++      );
++    });
++  });
++
++  it('retains marker kind and case independently across neighboring lists', () => {
++    const content = importLists(
++      '<ol type="I"><li>One</li></ol><ol type="a"><li>Two</li></ol>'
++    );
++    const result = exportSaved(replaceText(content, 'Two', 'Revised'));
++    expect(
++      Array.from(result.querySelectorAll('ol'), element => element.type)
++    ).toEqual(['I', 'a']);
++  });
++
++  it('keeps the explicit marker type of an ordered sublist', () => {
++    const content = importLists(
++      '<ul><li>Food<ol type="A"><li>Soup</li><li>Salad</li></ol></li></ul>'
++    );
++    const result = exportSaved(replaceText(content, 'Soup', 'Tomato soup'));
++    const nested = result.querySelector('li ol');
++    expect(nested && nested.type).toBe('A');
++  });
++});
++
++// Read the text covered by the exported hook's markup in the parent item's
++// continuation. Text-node matching allows equivalent inline wrapper splits.
++function inlineTextAfterSublist(result, selector) {
++  const nested = result.querySelector('li ol, li ul');
++  if (!nested) {
++    return '';
++  }
++  const owner = nested.closest('li');
++  const walker = document.createTreeWalker(owner, NodeFilter.SHOW_TEXT);
++  let text = '';
++  let node = walker.nextNode();
++  while (node) {
++    if (
++      node.parentElement.closest('li') === owner &&
++      node.parentElement.closest(selector) &&
++      nested.compareDocumentPosition(node) === Node.DOCUMENT_POSITION_FOLLOWING
++    ) {
++      text += node.textContent;
++    }
++    node = walker.nextNode();
++  }
++  return trimText(text);
++}
++
++function styleToHTML(style) {
++  if (style === 'REVIEW') {
++    return { start: '<mark data-tone="review">', end: '</mark>' };
++  }
++}
++
++function entityToHTML(entity, text) {
++  if (entity.type === 'REFERENCE') {
++    return { start: `<a href="${entity.data.path}">`, end: '</a>' };
++  }
++  return text;
++}
++
++describe('semantic list inline hooks after a sublist', () => {
++  it('round-trips a custom style from pasted markup after editing nearby text', () => {
++    const content = convertFromHTML({
++      semanticLists: true,
++      htmlToStyle: (tag, node, current) => {
++        if (tag === 'span' && node.hasAttribute('data-review')) {
++          return current.add('REVIEW');
++        }
++        return current;
++      },
++    })(
++      '<ol><li>Plan<ul><li>Build</li></ul><p>Await <span data-review="yes">approval</span>.</p></li></ol>'
++    );
++    const edited = replaceText(content, 'Await', 'Request written');
++    const result = exportSaved(edited, { styleToHTML });
++    expect(inlineTextAfterSublist(result, 'mark[data-tone="review"]')).toBe(
++      'approval'
++    );
++  });
++
++  it('renders a Draft formatting edit on exactly the selected text', () => {
++    const content = importLists(
++      '<ul><li>Report<ol><li>Draft</li></ol><p>Send the final copy</p></li></ul>'
++    );
++    const edited = Modifier.applyInlineStyle(
++      content,
++      selectText(content, 'final'),
++      'REVIEW'
++    );
++    const result = exportSaved(edited, { styleToHTML });
++    expect(inlineTextAfterSublist(result, 'mark[data-tone="review"]')).toBe(
++      'final'
++    );
++  });
++
++  it('removes pasted formatting from the selected part of a continuation', () => {
++    const content = importLists(
++      '<ol><li>Plan<ul><li>Build</li></ul><p><strong>Keep</strong> and <strong>clear</strong></p></li></ol>'
++    );
++    const edited = Modifier.removeInlineStyle(
++      content,
++      selectText(content, 'clear'),
++      'BOLD'
++    );
++    const result = exportSaved(edited, {
++      styleToHTML: style =>
++        style === 'BOLD'
++          ? { start: '<b data-bold="yes">', end: '</b>' }
++          : undefined,
++    });
++    expect(inlineTextAfterSublist(result, '[data-bold="yes"]')).toBe('Keep');
++  });
++
++  it('renders a pasted node entity with its saved destination and label', () => {
++    const content = convertFromHTML({
++      semanticLists: true,
++      htmlToEntity: (tag, node, createEntity) => {
++        if (tag === 'a') {
++          return createEntity('REFERENCE', 'MUTABLE', {
++            path: `/saved${node.getAttribute('href')}`,
++          });
++        }
++      },
++    })(
++      '<ol><li>Recipe<ul><li>Mix</li></ul><p>See <a href="/guide">the guide</a></p></li></ol>'
++    );
++    const edited = replaceText(content, 'See', 'For the next step, read');
++    const result = exportSaved(edited, { entityToHTML });
++    expect(inlineTextAfterSublist(result, 'a[href="/saved/guide"]')).toBe(
++      'the guide'
++    );
++  });
++
++  it('renders a text entity whose replacement changed the continuation length', () => {
++    const content = convertFromHTML({
++      semanticLists: true,
++      textToEntity: (text, createEntity) => {
++        const match = /@\{(\w+)\}/.exec(text);
++        if (!match) {
++          return [];
++        }
++        return [
++          {
++            offset: match.index,
++            length: match[0].length,
++            result: match[1],
++            entity: createEntity('REFERENCE', 'IMMUTABLE', {
++              path: `/people/${match[1]}`,
++            }),
++          },
++        ];
++      },
++    })(
++      '<ul><li>Staff<ol><li>Publish</li></ol><p>Ask @{Ellis} tomorrow</p></li></ul>'
++    );
++    const edited = replaceText(content, 'tomorrow', 'this afternoon');
++    const result = exportSaved(edited, { entityToHTML });
++    expect(inlineTextAfterSublist(result, 'a[href="/people/Ellis"]')).toBe(
++      'Ellis'
++    );
++  });
++
++  it('renders an entity attached by an editor to newly typed item content', () => {
++    const content = importLists(
++      '<ul><li>Index<ol><li>Authors</li></ol><p>Find entry</p></li></ul>'
++    );
++    const edited = replaceText(content, 'entry', 'glossary');
++    const entityKey = Entity.create('REFERENCE', 'MUTABLE', {
++      path: '/glossary',
++    });
++    const linked = Modifier.applyEntity(
++      edited,
++      selectText(edited, 'glossary'),
++      entityKey
++    );
++    const result = exportSaved(linked, { entityToHTML });
++    expect(inlineTextAfterSublist(result, 'a[href="/glossary"]')).toBe(
++      'glossary'
++    );
++  });
++
++  it('composes a style edit with an entity covering the same text', () => {
++    const content = convertFromHTML({
++      semanticLists: true,
++      htmlToEntity: (tag, node, createEntity) => {
++        if (tag === 'a') {
++          return createEntity('REFERENCE', 'MUTABLE', {
++            path: node.getAttribute('href'),
++          });
++        }
++      },
++    })(
++      '<ol><li>Receipts<ul><li>Paper</li></ul><p>Open <a href="/archive">archive</a></p></li></ol>'
++    );
++    const edited = Modifier.applyInlineStyle(
++      content,
++      selectText(content, 'archive'),
++      'REVIEW'
++    );
++    const result = exportSaved(edited, { styleToHTML, entityToHTML });
++    expect(
++      inlineTextAfterSublist(
++        result,
++        'a[href="/archive"] mark, mark a[href="/archive"]'
++      )
++    ).toBe('archive');
++  });
++});
++
++describe('splitting semantic list items', () => {
++  const cases = [
++    [
++      'keeps both halves at the end of the first ordered list before a neighboring list',
++      '<ol start="4"><li>Gather</li><li>Chop Knead</li></ol><ol start="9"><li>Bake</li></ol>',
++      'Knead',
++      [list('ol', ['Gather'], ['Chop'], ['Knead']), list('ol', ['Bake'])],
++    ],
++    [
++      'keeps a split in the second of two touching bulleted lists',
++      '<ul><li>Morning</li></ul><ul><li>Lunch Dinner</li><li>Close</li></ul>',
++      'Dinner',
++      [list('ul', ['Morning']), list('ul', ['Lunch'], ['Dinner'], ['Close'])],
++    ],
++    [
++      'keeps a split in its own sublist before another sublist of the same type',
++      '<ul><li>Agenda<ol><li>Read Discuss</li></ol><ol><li>Finish</li></ol></li></ul>',
++      'Discuss',
++      [
++        list('ul', [
++          'Agenda',
++          list('ol', ['Read'], ['Discuss']),
++          list('ol', ['Finish']),
++        ]),
++      ],
++    ],
++    [
++      'keeps an empty first half in its own list when splitting at the start',
++      '<ul><li>Supplies</li></ul><ul><li>Pack</li><li>Ship</li></ul>',
++      'Pack',
++      [list('ul', ['Supplies']), list('ul', [], ['Pack'], ['Ship'])],
++    ],
++  ];
++
++  cases.forEach(([name, html, at, expected]) => {
++    it(name, () => {
++      const content = importLists(html);
++      const split = Modifier.splitBlock(content, selectText(content, at, 0));
++      expect(readFlow(exportSaved(split))).toEqual(expected);
++    });
++  });
++
++  it('updates the implicit start of a reversed list to include the new item', () => {
++    const content = importLists(
++      '<ol reversed><li>Award Medal</li><li>Close</li></ol>'
++    );
++    const split = Modifier.splitBlock(content, selectText(content, 'Medal', 0));
++    const result = exportSaved(split);
++    expect(Array.from(result.querySelectorAll('ol'), ordinals)).toEqual([
++      [3, 2, 1],
++    ]);
++  });
++
++  it('keeps multiple splits of the same item in the original list across saves', () => {
++    const content = importLists(
++      '<ul><li>Read Discuss Vote</li></ul><ul><li>Adjourn</li></ul>'
++    );
++    const firstSplit = reload(
++      Modifier.splitBlock(content, selectText(content, 'Discuss', 0))
++    );
++    const secondSplit = Modifier.splitBlock(
++      firstSplit,
++      selectText(firstSplit, 'Vote', 0)
++    );
++    expect(readFlow(exportSaved(secondSplit))).toEqual([
++      list('ul', ['Read'], ['Discuss'], ['Vote']),
++      list('ul', ['Adjourn']),
++    ]);
++  });
++});
++
++describe('semantic export of Draft-authored lists', () => {
++  const ordered = 'ordered-list-item';
++  const unordered = 'unordered-list-item';
++  const cases = [
++    [
++      'places bullets under the preceding numbered item',
++      [
++        [ordered, 0, 'Plan'],
++        [unordered, 1, 'Tools'],
++        [unordered, 1, 'Materials'],
++        [ordered, 0, 'Build'],
++      ],
++      [list('ol', ['Plan', list('ul', ['Tools'], ['Materials'])], ['Build'])],
++    ],
++    [
++      'returns two depths at once after a mixed three-level hierarchy',
++      [
++        [unordered, 0, 'Menu'],
++        [ordered, 1, 'Starter'],
++        [unordered, 2, 'Soup'],
++        [unordered, 0, 'Drinks'],
++      ],
++      [
++        list(
++          'ul',
++          ['Menu', list('ol', ['Starter', list('ul', ['Soup'])])],
++          ['Drinks']
++        ),
++      ],
++    ],
++    [
++      'starts a separate child list when the type changes at the same depth',
++      [
++        [unordered, 0, 'Prep'],
++        [ordered, 1, 'Measure'],
++        [unordered, 1, 'Flour'],
++        [unordered, 1, 'Sugar'],
++      ],
++      [
++        list('ul', [
++          'Prep',
++          list('ol', ['Measure']),
++          list('ul', ['Flour'], ['Sugar']),
++        ]),
++      ],
++    ],
++    [
++      'uses the new parent for a child list after a sibling item',
++      [
++        [ordered, 0, 'North'],
++        [unordered, 1, 'Park'],
++        [ordered, 0, 'South'],
++        [unordered, 1, 'Harbor'],
++      ],
++      [
++        list(
++          'ol',
++          ['North', list('ul', ['Park'])],
++          ['South', list('ul', ['Harbor'])]
++        ),
++      ],
++    ],
++    [
++      'ends a nested list before an ordinary Draft paragraph starts a new run',
++      [
++        [ordered, 0, 'Start'],
++        [unordered, 1, 'First'],
++        ['unstyled', 0, 'Break'],
++        [ordered, 0, 'Resume'],
++        [unordered, 1, 'Next'],
++      ],
++      [
++        list('ol', ['Start', list('ul', ['First'])]),
++        'Break',
++        list('ol', ['Resume', list('ul', ['Next'])]),
++      ],
++    ],
++    [
++      'uses an empty Draft list item as the parent of its deeper items',
++      [
++        [unordered, 0, 'Supplies'],
++        [ordered, 1, ''],
++        [unordered, 2, 'Ink'],
++        [ordered, 1, 'Paper'],
++      ],
++      [list('ul', ['Supplies', list('ol', [list('ul', ['Ink'])], ['Paper'])])],
++    ],
++    [
++      'closes descendants when a root item switches list type',
++      [
++        [ordered, 0, 'Run'],
++        [ordered, 1, 'First'],
++        [unordered, 2, 'Check'],
++        [unordered, 0, 'Stop'],
++        [ordered, 1, 'Signal'],
++      ],
++      [
++        list('ol', ['Run', list('ol', ['First', list('ul', ['Check'])])]),
++        list('ul', ['Stop', list('ol', ['Signal'])]),
++      ],
++    ],
++  ];
++
++  cases.forEach(([name, rows, expected]) => {
++    it(name, () => {
++      const blocks = rows.map(([type, depth, text], index) => ({
++        key: index.toString(32),
++        type,
++        depth,
++        text,
++        inlineStyleRanges: [],
++        entityRanges: [],
++        data: {},
++      }));
++      const content = convertFromRaw({ blocks, entityMap: {} });
++      expect(readFlow(exportSaved(content))).toEqual(expected);
++    });
++  });
++});

@@ -1,0 +1,1116 @@
+diff --git a/README.md b/README.md
+index 4a26073..44e0b14 100644
+--- a/README.md
++++ b/README.md
+@@ -40,6 +40,27 @@ const { normalizeURL, joinURL } = require("ufo");
+ import { parseURL } from "https://unpkg.com/ufo/dist/index.mjs";
+ ```
+ 
++## URL patterns
++
++`URLPattern` matches URL strings and component objects using the WHATWG URL
++Pattern syntax.
++
++```js
++import { URLPattern } from "ufo";
++
++const pattern = new URLPattern(
++  "../books/:id",
++  "https://bücher.example:443/store/catalog/",
++);
++const baseURL = "https://xn--bcher-kva.example/store/";
++const match = pattern.exec("books/a%2Fb?lang=en", baseURL);
++match?.pathname.groups.id; // "a%2Fb"
++pattern.test("books/a/b?lang=en", baseURL); // false
++```
++
++Use a component object such as `{ pathname: "/books/:id" }` to match a pathname
++across origins.
++
+ <!-- automd:jsdocs src=./src defaultGroup=utils -->
+ 
+ ## Encoding Utils
+diff --git a/src/index.ts b/src/index.ts
+index ede636a..1e88f52 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -2,4 +2,5 @@ export * from "./encoding";
+ export * from "./parse";
+ export * from "./query";
+ export * from "./url";
++export * from "./url-pattern";
+ export * from "./utils";
+diff --git a/src/url-pattern.ts b/src/url-pattern.ts
+new file mode 100644
+index 0000000..30f8c8a
+--- /dev/null
++++ b/src/url-pattern.ts
+@@ -0,0 +1,266 @@
++import { parseConstructorString } from "./url-pattern/constructor";
++import { compilePattern, type CompiledPattern } from "./url-pattern/pattern";
++import {
++  canonicalize,
++  componentNames,
++  getURLComponents,
++  matchesSpecialScheme,
++  processInit,
++  specialSchemePorts,
++} from "./url-pattern/url";
++
++export interface URLPatternInit {
++  protocol?: string;
++  username?: string;
++  password?: string;
++  hostname?: string;
++  port?: string;
++  pathname?: string;
++  search?: string;
++  hash?: string;
++  baseURL?: string;
++}
++
++export type URLPatternInput = string | URLPatternInit;
++
++export interface URLPatternOptions {
++  ignoreCase?: boolean;
++}
++
++export interface URLPatternComponentResult {
++  input: string;
++  groups: Record<string, string | undefined>;
++}
++
++export interface URLPatternResult {
++  inputs: URLPatternInput[];
++  protocol: URLPatternComponentResult;
++  username: URLPatternComponentResult;
++  password: URLPatternComponentResult;
++  hostname: URLPatternComponentResult;
++  port: URLPatternComponentResult;
++  pathname: URLPatternComponentResult;
++  search: URLPatternComponentResult;
++  hash: URLPatternComponentResult;
++}
++
++type ComponentName = (typeof componentNames)[number];
++
++/** Matches URL strings or components using the WHATWG URL Pattern syntax. */
++export class URLPattern {
++  readonly #components: Record<ComponentName, CompiledPattern>;
++
++  constructor(input?: URLPatternInput, options?: URLPatternOptions);
++  constructor(
++    input: URLPatternInput,
++    baseURL: string,
++    options?: URLPatternOptions,
++  );
++  constructor(
++    ...args: [
++      input?: URLPatternInput,
++      baseURLOrOptions?: string | URLPatternOptions,
++      options?: URLPatternOptions,
++    ]
++  ) {
++    const [input, baseURLOrOptions, options] = args;
++    const converted = convertInput(input);
++    // The three-argument overload always converts its second argument to a URL string.
++    const hasBase =
++      args.length >= 3 ||
++      (baseURLOrOptions != null && !isObject(baseURLOrOptions));
++    const baseURL = hasBase ? toUSVString(baseURLOrOptions) : undefined;
++    const settings = hasBase
++      ? options
++      : (baseURLOrOptions as URLPatternOptions | undefined);
++    if (settings != null && !isObject(settings)) {
++      throw new TypeError("Invalid URLPattern options");
++    }
++    const ignoreCase = Boolean(settings?.ignoreCase);
++
++    let init: URLPatternInit;
++    if (typeof converted === "string") {
++      init = parseConstructorString(converted);
++      if (baseURL !== undefined) {
++        init.baseURL = baseURL;
++      } else if (init.protocol === undefined) {
++        throw new TypeError("A relative URLPattern requires a base URL");
++      }
++    } else {
++      if (baseURL !== undefined) {
++        throw new TypeError("Use the baseURL property with URLPatternInit");
++      }
++      init = converted;
++    }
++
++    const values = processInit(init, "pattern");
++    if (
++      values.port &&
++      /^\d+$/.test(values.port) &&
++      Number(values.port) === specialSchemePorts.get(values.protocol ?? "")
++    ) {
++      values.port = "";
++    }
++
++    const { hostname = "*", pathname = "*" } = values;
++    const protocol = compilePattern(
++      values.protocol ?? "*",
++      canonicalize.protocol,
++    );
++    const special = matchesSpecialScheme(protocol.regexp);
++    const ipv6 =
++      (hostname.length >= 2 && hostname.startsWith("[")) ||
++      hostname.startsWith("\\[") ||
++      hostname.startsWith("{[");
++    this.#components = {
++      protocol,
++      username: compilePattern(values.username ?? "*", canonicalize.username),
++      password: compilePattern(values.password ?? "*", canonicalize.password),
++      hostname: compilePattern(
++        hostname,
++        ipv6 ? canonicalize.ipv6Hostname : canonicalize.hostname,
++        { delimiter: "." },
++      ),
++      port: compilePattern(values.port ?? "*", canonicalize.port),
++      pathname: special
++        ? compilePattern(pathname, canonicalize.pathname, {
++            delimiter: "/",
++            prefix: "/",
++            ignoreCase,
++          })
++        : compilePattern(pathname, canonicalize.opaquePathname, { ignoreCase }),
++      search: compilePattern(values.search ?? "*", canonicalize.search, {
++        ignoreCase,
++      }),
++      hash: compilePattern(values.hash ?? "*", canonicalize.hash, {
++        ignoreCase,
++      }),
++    };
++  }
++
++  get protocol(): string {
++    return this.#components.protocol.pattern;
++  }
++
++  get username(): string {
++    return this.#components.username.pattern;
++  }
++
++  get password(): string {
++    return this.#components.password.pattern;
++  }
++
++  get hostname(): string {
++    return this.#components.hostname.pattern;
++  }
++
++  get port(): string {
++    return this.#components.port.pattern;
++  }
++
++  get pathname(): string {
++    return this.#components.pathname.pattern;
++  }
++
++  get search(): string {
++    return this.#components.search.pattern;
++  }
++
++  get hash(): string {
++    return this.#components.hash.pattern;
++  }
++
++  get hasRegExpGroups(): boolean {
++    return componentNames.some(
++      (name) => this.#components[name].hasRegExpGroups,
++    );
++  }
++
++  test(input: URLPatternInput = {}, baseURL?: string): boolean {
++    const components = this.#components;
++    const match = prepareMatch(input, baseURL);
++    return (
++      match !== null &&
++      componentNames.every((name) =>
++        components[name].regexp.test(match.values[name] ?? ""),
++      )
++    );
++  }
++
++  exec(input: URLPatternInput = {}, baseURL?: string): URLPatternResult | null {
++    const components = this.#components;
++    const match = prepareMatch(input, baseURL);
++    if (!match) {
++      return null;
++    }
++
++    const results = {} as Record<ComponentName, URLPatternComponentResult>;
++    for (const name of componentNames) {
++      const value = match.values[name] ?? "";
++      const { regexp, names } = components[name];
++      const groups = regexp.exec(value);
++      if (!groups) {
++        return null;
++      }
++      results[name] = {
++        input: value,
++        groups: Object.fromEntries(
++          names.map((key, index) => [key, groups[index + 1]]),
++        ),
++      };
++    }
++    return { inputs: match.inputs, ...results };
++  }
++}
++
++const initKeys = [...componentNames, "baseURL" as const].sort();
++
++function isObject(value: unknown): value is object {
++  return (
++    value !== null && (typeof value === "object" || typeof value === "function")
++  );
++}
++
++function toUSVString(value: unknown): string {
++  return `${value}`.toWellFormed();
++}
++
++function convertInput(input?: URLPatternInput): URLPatternInput {
++  if (input == null) {
++    return {};
++  }
++  if (!isObject(input)) {
++    return toUSVString(input);
++  }
++
++  // Web IDL reads dictionary members in alphabetical order and omits undefined.
++  const init: URLPatternInit = {};
++  for (const key of initKeys) {
++    const value = input[key];
++    if (value !== undefined) {
++      init[key] = toUSVString(value);
++    }
++  }
++  return init;
++}
++
++function prepareMatch(input: URLPatternInput, baseURL?: string) {
++  const converted = convertInput(input);
++  const base = baseURL === undefined ? undefined : toUSVString(baseURL);
++  if (typeof converted !== "string" && base !== undefined) {
++    throw new TypeError("Use the baseURL property with URLPatternInit");
++  }
++
++  try {
++    if (typeof converted === "string") {
++      const values = getURLComponents(new URL(converted, base));
++      return {
++        values,
++        inputs: base === undefined ? [converted] : [converted, base],
++      };
++    }
++    return { values: processInit(converted, "url"), inputs: [converted] };
++  } catch {
++    return null;
++  }
++}
+diff --git a/src/url-pattern/constructor.ts b/src/url-pattern/constructor.ts
+new file mode 100644
+index 0000000..c768cc1
+--- /dev/null
++++ b/src/url-pattern/constructor.ts
+@@ -0,0 +1,132 @@
++import type { URLPatternInit } from "../url-pattern";
++import { compilePattern, tokenize, type Token } from "./pattern";
++import { canonicalize, matchesSpecialScheme } from "./url";
++
++function getDelimiters(tokens: Token[]): string[] {
++  let groupDepth = 0;
++  return tokens.map(({ type, value }, index) => {
++    if (type === "open") {
++      groupDepth++;
++    } else if (groupDepth > 0 && type === "close") {
++      groupDepth--;
++    } else if (groupDepth === 0) {
++      if (type === "char" || type === "escaped" || type === "invalid") {
++        return value;
++      }
++      if (type === "modifier" && value === "?") {
++        // An unescaped question mark after a group modifies that group.
++        const previous = tokens[index - 1]?.type;
++        if (
++          previous !== "name" &&
++          previous !== "regexp" &&
++          previous !== "close" &&
++          previous !== "asterisk"
++        ) {
++          return "?";
++        }
++      }
++    }
++    return "";
++  });
++}
++
++export function parseConstructorString(input: string): URLPatternInit {
++  // Lenient tokenization distinguishes URL separators from pattern syntax.
++  // Each component is validated when it is compiled.
++  const tokens = tokenize(input, true);
++  const delimiters = getDelimiters(tokens);
++  const end = tokens.length - 1;
++  const init: URLPatternInit = {};
++
++  function slice(start: number, stop = end): string {
++    return input.slice(tokens[start].index, tokens[stop].index);
++  }
++
++  function findDelimiter(start: number, values: string, stop = end): number {
++    for (let index = start; index < stop; index++) {
++      if (delimiters[index] && values.includes(delimiters[index])) {
++        return index;
++      }
++    }
++    return stop;
++  }
++
++  let start = 0;
++  const protocolEnd = findDelimiter(start, ":");
++  if (protocolEnd < end) {
++    init.protocol = slice(start, protocolEnd);
++    const protocol = compilePattern(init.protocol, canonicalize.protocol);
++    const special = matchesSpecialScheme(protocol.regexp);
++    const slashes =
++      delimiters[protocolEnd + 1] === "/" &&
++      delimiters[protocolEnd + 2] === "/";
++    start = protocolEnd + (slashes ? 3 : 1);
++
++    if (special || slashes) {
++      const authorityEnd = findDelimiter(start, "/?#");
++      const identityEnd = findDelimiter(start, "@", authorityEnd);
++      if (identityEnd < authorityEnd) {
++        const usernameEnd = findDelimiter(start, ":", identityEnd);
++        init.username = slice(start, usernameEnd);
++        if (usernameEnd < identityEnd) {
++          init.password = slice(usernameEnd + 1, identityEnd);
++        }
++        start = identityEnd + 1;
++      }
++
++      const hostnameEnd = findHostnameEnd(delimiters, start, authorityEnd);
++      init.hostname = slice(start, hostnameEnd);
++      init.port =
++        hostnameEnd < authorityEnd ? slice(hostnameEnd + 1, authorityEnd) : "";
++      start = authorityEnd;
++
++      if (start === end) {
++        return init;
++      }
++      if (delimiters[start] !== "/") {
++        init.pathname = special ? "/" : "";
++      }
++    } else {
++      init.hostname = "";
++      init.port = "";
++      init.pathname = "";
++    }
++  }
++
++  if (delimiters[start] !== "?" && delimiters[start] !== "#") {
++    const pathnameEnd = findDelimiter(start, "?#");
++    init.pathname = slice(start, pathnameEnd);
++    start = pathnameEnd;
++  }
++  if (delimiters[start] === "?") {
++    const searchEnd = findDelimiter(start + 1, "#");
++    init.search = slice(start + 1, searchEnd);
++    start = searchEnd;
++  }
++  if (delimiters[start] === "#") {
++    if (init.pathname !== undefined) {
++      init.search ??= "";
++    }
++    init.hash = slice(start + 1);
++  }
++  return init;
++}
++
++function findHostnameEnd(
++  delimiters: string[],
++  start: number,
++  stop: number,
++): number {
++  let bracketDepth = 0;
++  for (let index = start; index < stop; index++) {
++    const value = delimiters[index];
++    if (value === "[") {
++      bracketDepth++;
++    } else if (value === "]") {
++      bracketDepth--;
++    } else if (value === ":" && bracketDepth === 0) {
++      return index;
++    }
++  }
++  return stop;
++}
+diff --git a/src/url-pattern/pattern.ts b/src/url-pattern/pattern.ts
+new file mode 100644
+index 0000000..8f70a9b
+--- /dev/null
++++ b/src/url-pattern/pattern.ts
+@@ -0,0 +1,393 @@
++// Tokenization, part parsing, and compilation follow the URL Pattern Standard.
++// https://urlpattern.spec.whatwg.org/#pattern-strings
++
++type TokenType =
++  | "char"
++  | "escaped"
++  | "name"
++  | "regexp"
++  | "open"
++  | "close"
++  | "asterisk"
++  | "modifier"
++  | "invalid"
++  | "end";
++
++export interface Token {
++  type: TokenType;
++  value: string;
++  index: number;
++}
++
++const NAME = /[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*/uy;
++const NAME_CONTINUE = /^[$\u200C\u200D\p{ID_Continue}]/u;
++const FULL_WILDCARD = ".*";
++
++export function tokenize(input: string, lenient = false): Token[] {
++  const tokens: Token[] = [];
++  let index = 0;
++
++  while (index < input.length) {
++    let value = String.fromCodePoint(input.codePointAt(index)!);
++    let next = index + value.length;
++    let type: TokenType;
++
++    switch (value) {
++      case "*": {
++        type = "asterisk";
++        break;
++      }
++      case "+":
++      case "?": {
++        type = "modifier";
++        break;
++      }
++      case "{": {
++        type = "open";
++        break;
++      }
++      case "}": {
++        type = "close";
++        break;
++      }
++      case "\\": {
++        type = "invalid";
++        if (next < input.length) {
++          type = "escaped";
++          value = String.fromCodePoint(input.codePointAt(next)!);
++          next += value.length;
++        }
++        break;
++      }
++      case ":": {
++        NAME.lastIndex = next;
++        const name = NAME.exec(input);
++        type = "invalid";
++        if (name) {
++          type = "name";
++          value = name[0];
++          next += value.length;
++        }
++        break;
++      }
++      case "(": {
++        const end = findRegexpEnd(input, next);
++        type = "invalid";
++        if (end !== undefined) {
++          type = "regexp";
++          value = input.slice(next, end);
++          next = end + 1;
++        }
++        break;
++      }
++      default: {
++        type = "char";
++      }
++    }
++
++    if (!lenient && type === "invalid") {
++      throw new TypeError(`Invalid URLPattern token at index ${index}`);
++    }
++    tokens.push({ type, value, index });
++    index = next;
++  }
++
++  tokens.push({ type: "end", value: "", index });
++  return tokens;
++}
++
++function findRegexpEnd(input: string, start: number): number | undefined {
++  if (input[start] === "?" || input[start] === ")") {
++    return;
++  }
++
++  let depth = 1;
++  for (let index = start; index < input.length; index++) {
++    if (input.charCodeAt(index) > 0x7f) {
++      return;
++    }
++    switch (input[index]) {
++      case "\\": {
++        index++;
++        if (index === input.length || input.charCodeAt(index) > 0x7f) {
++          return;
++        }
++        break;
++      }
++      case "(": {
++        if (input[index + 1] !== "?") {
++          return;
++        }
++        depth++;
++        break;
++      }
++      case ")": {
++        if (--depth === 0) {
++          return index;
++        }
++        break;
++      }
++    }
++  }
++}
++
++export function escapePattern(value: string): string {
++  return value.replace(/[+*?:{}()\\]/g, "\\$&");
++}
++
++function escapeRegexp(value: string): string {
++  return value.replace(/[.+*?^${}()[\]|/\\]/g, "\\$&");
++}
++
++type Part =
++  | { type: "fixed"; value: string; modifier: string }
++  | {
++      type: "segment" | "wildcard" | "regexp";
++      value: string;
++      modifier: string;
++      name: string;
++      prefix: string;
++      suffix: string;
++    };
++
++interface PatternOptions {
++  delimiter?: string;
++  prefix?: string;
++  ignoreCase?: boolean;
++}
++
++export interface CompiledPattern {
++  pattern: string;
++  regexp: RegExp;
++  names: string[];
++  hasRegExpGroups: boolean;
++}
++
++export function compilePattern(
++  input: string,
++  encode: (value: string) => string,
++  { delimiter = "", prefix = "", ignoreCase = false }: PatternOptions = {},
++): CompiledPattern {
++  const segmentWildcard = `[^${escapeRegexp(delimiter)}]+?`;
++  const parts = parseParts(input, encode, prefix, segmentWildcard);
++  const names: string[] = [];
++  const source = parts.map((part) => regexpForPart(part, names)).join("");
++
++  let regexp: RegExp;
++  try {
++    regexp = new RegExp(`^${source}$`, ignoreCase ? "vi" : "v");
++  } catch (error) {
++    throw new TypeError(`Invalid URLPattern regular expression in ${input}`, {
++      cause: error,
++    });
++  }
++
++  return {
++    pattern: generatePattern(parts, prefix),
++    regexp,
++    names,
++    hasRegExpGroups: parts.some((part) => part.type === "regexp"),
++  };
++}
++
++function parseParts(
++  input: string,
++  encode: (value: string) => string,
++  automaticPrefix: string,
++  segmentWildcard: string,
++): Part[] {
++  const tokens = tokenize(input);
++  const parts: Part[] = [];
++  const names = new Set<string>();
++  let index = 0;
++  let nextNumericName = 0;
++  let fixed = "";
++
++  function consume(type: TokenType): Token | undefined {
++    if (tokens[index].type === type) {
++      return tokens[index++];
++    }
++  }
++
++  function consumeText(): string {
++    let value = "";
++    for (let token; (token = consume("char") ?? consume("escaped")); ) {
++      value += token.value;
++    }
++    return value;
++  }
++
++  function flushFixed() {
++    if (fixed) {
++      parts.push({ type: "fixed", value: encode(fixed), modifier: "" });
++      fixed = "";
++    }
++  }
++
++  function consumeRegexp(name: Token | undefined): Token | undefined {
++    return consume("regexp") ?? (name ? undefined : consume("asterisk"));
++  }
++
++  function addPart(
++    prefix: string,
++    nameToken: Token | undefined,
++    regexp: Token | undefined,
++    suffix = "",
++  ) {
++    const modifier = (consume("modifier") ?? consume("asterisk"))?.value ?? "";
++    if (!nameToken && !regexp && !modifier) {
++      fixed += prefix;
++      return;
++    }
++
++    flushFixed();
++    if (!nameToken && !regexp) {
++      if (prefix) {
++        parts.push({ type: "fixed", value: encode(prefix), modifier });
++      }
++      return;
++    }
++
++    const name = nameToken?.value ?? String(nextNumericName++);
++    if (names.has(name)) {
++      throw new TypeError(`Duplicate URLPattern group name ${name}`);
++    }
++    names.add(name);
++
++    const value =
++      regexp?.type === "asterisk"
++        ? FULL_WILDCARD
++        : (regexp?.value ?? segmentWildcard);
++    let type: Exclude<Part["type"], "fixed"> = "regexp";
++    if (value === segmentWildcard) {
++      type = "segment";
++    } else if (value === FULL_WILDCARD) {
++      type = "wildcard";
++    }
++    parts.push({
++      type,
++      value,
++      modifier,
++      name,
++      prefix: encode(prefix),
++      suffix: encode(suffix),
++    });
++  }
++
++  while (tokens[index].type !== "end") {
++    const char = consume("char");
++    const name = consume("name");
++    const regexp = consumeRegexp(name);
++    if (name || regexp) {
++      let prefix = char?.value ?? "";
++      if (prefix !== automaticPrefix) {
++        fixed += prefix;
++        prefix = "";
++      }
++      addPart(prefix, name, regexp);
++      continue;
++    }
++
++    const literal = char ?? consume("escaped");
++    if (literal) {
++      fixed += literal.value;
++      continue;
++    }
++
++    if (consume("open")) {
++      const prefix = consumeText();
++      const name = consume("name");
++      const regexp = consumeRegexp(name);
++      const suffix = consumeText();
++      if (consume("close")) {
++        addPart(prefix, name, regexp, suffix);
++        continue;
++      }
++    }
++
++    throw new TypeError(
++      `Unexpected URLPattern token at index ${tokens[index].index}`,
++    );
++  }
++
++  flushFixed();
++  return parts;
++}
++
++function regexpForPart(part: Part, names: string[]): string {
++  const { modifier, value } = part;
++  if (part.type === "fixed") {
++    const literal = escapeRegexp(value);
++    return modifier ? `(?:${literal})${modifier}` : literal;
++  }
++
++  names.push(part.name);
++  const prefix = escapeRegexp(part.prefix);
++  const suffix = escapeRegexp(part.suffix);
++  const repeating = modifier === "*" || modifier === "+";
++
++  if (!prefix && !suffix) {
++    return repeating ? `((?:${value})${modifier})` : `(${value})${modifier}`;
++  }
++  if (!repeating) {
++    return `(?:${prefix}(${value})${suffix})${modifier}`;
++  }
++
++  // Capture the separators between repetitions along with the values.
++  const optional = modifier === "*" ? "?" : "";
++  return `(?:${prefix}((?:${value})(?:${suffix}${prefix}(?:${value}))*)${suffix})${optional}`;
++}
++
++function generatePattern(parts: Part[], automaticPrefix: string): string {
++  let pattern = "";
++
++  for (const [index, part] of parts.entries()) {
++    const { modifier, type, value } = part;
++    if (type === "fixed") {
++      const literal = escapePattern(value);
++      pattern += modifier ? `{${literal}}${modifier}` : literal;
++      continue;
++    }
++
++    const { prefix, suffix, name } = part;
++    const previous = parts[index - 1];
++    const next = parts[index + 1];
++    const named = !/^\d/.test(name);
++    const namedSegment = named && type === "segment";
++    // Braces keep a following token from becoming part of the group name or
++    // regexp, and keep a preceding literal slash from becoming a group prefix.
++    const adjacentToName =
++      next?.type === "fixed"
++        ? NAME_CONTINUE.test(next.value)
++        : next && !next.prefix && !next.suffix && /^\d/.test(next.name);
++    const needsBraces =
++      !!suffix ||
++      (!!prefix && prefix !== automaticPrefix) ||
++      (namedSegment && !modifier && adjacentToName) ||
++      (!prefix &&
++        !!automaticPrefix &&
++        previous?.type === "fixed" &&
++        previous.value.endsWith(automaticPrefix));
++
++    let body = escapePattern(prefix) + (named ? `:${name}` : "");
++    if (type === "regexp" || (type === "segment" && !named)) {
++      body += `(${value})`;
++    } else if (type === "wildcard") {
++      const canUseAsterisk =
++        !named &&
++        (!previous ||
++          previous.type === "fixed" ||
++          previous.modifier ||
++          needsBraces ||
++          prefix);
++      body += canUseAsterisk ? "*" : `(${FULL_WILDCARD})`;
++    }
++    if (namedSegment && NAME_CONTINUE.test(suffix)) {
++      body += "\\";
++    }
++    body += escapePattern(suffix);
++    pattern += (needsBraces ? `{${body}}` : body) + modifier;
++  }
++
++  return pattern;
++}
+diff --git a/src/url-pattern/url.ts b/src/url-pattern/url.ts
+new file mode 100644
+index 0000000..eccb084
+--- /dev/null
++++ b/src/url-pattern/url.ts
+@@ -0,0 +1,259 @@
++import type { URLPatternInit } from "../url-pattern";
++import { escapePattern } from "./pattern";
++
++export const componentNames = [
++  "protocol",
++  "username",
++  "password",
++  "hostname",
++  "port",
++  "pathname",
++  "search",
++  "hash",
++] as const;
++
++type ComponentName = (typeof componentNames)[number];
++type URLComponents = Record<ComponentName, string>;
++
++export const specialSchemePorts = new Map<string, number | null>([
++  ["ftp", 21],
++  ["file", null],
++  ["http", 80],
++  ["https", 443],
++  ["ws", 80],
++  ["wss", 443],
++]);
++
++export function matchesSpecialScheme(regexp: RegExp): boolean {
++  for (const scheme of specialSchemePorts.keys()) {
++    if (regexp.test(scheme)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++const DUMMY_HOSTNAME = "dummy.invalid";
++const DUMMY_URL = `https://${DUMMY_HOSTNAME}/`;
++
++function stripURLWhitespace(value: string): string {
++  return value.replace(/[\t\n\r]/g, "");
++}
++
++function encodeCaret(value: string): string {
++  // Older URL implementations leave carets unencoded in paths.
++  return value.replace(/\^/g, "%5E");
++}
++
++export const canonicalize = {
++  protocol(value: string): string {
++    return value
++      ? new URL(`${value}://${DUMMY_HOSTNAME}/`).protocol.slice(0, -1)
++      : "";
++  },
++
++  username(value: string): string {
++    if (!value) {
++      return "";
++    }
++    const url = new URL(DUMMY_URL);
++    url.username = value;
++    return url.username;
++  },
++
++  password(value: string): string {
++    if (!value) {
++      return "";
++    }
++    const url = new URL(DUMMY_URL);
++    url.password = value;
++    return url.password;
++  },
++
++  hostname(value: string): string {
++    if (!value) {
++      return "";
++    }
++    // Hostname-state parsing stops at the next component separator. Reject
++    // credentials and ports before using URL to validate and normalize the host.
++    const [hostname] = stripURLWhitespace(value).split(/[/\\?#]/, 1);
++    if (
++      !hostname ||
++      hostname.includes("@") ||
++      (hostname.startsWith("[")
++        ? !hostname.endsWith("]")
++        : hostname.includes(":"))
++    ) {
++      throw new TypeError(`Invalid URLPattern hostname ${value}`);
++    }
++    return new URL(`https://${hostname}/`).hostname;
++  },
++
++  ipv6Hostname(value: string): string {
++    // A literal chunk can be part of an address with a group in the middle.
++    if (/[^\da-f:[\]]/i.test(value)) {
++      throw new TypeError(`Invalid URLPattern IPv6 hostname ${value}`);
++    }
++    return value.toLowerCase();
++  },
++
++  port(value: string, protocol = ""): string {
++    if (!value) {
++      return "";
++    }
++    const digits = stripURLWhitespace(value).match(/^\d+/)?.[0];
++    const port = Number(digits);
++    if (!digits || port > 65_535) {
++      throw new TypeError(`Invalid URLPattern port ${value}`);
++    }
++    return port === specialSchemePorts.get(protocol) ? "" : String(port);
++  },
++
++  pathname(value: string): string {
++    if (!value) {
++      return "";
++    }
++    const url = new URL(DUMMY_URL);
++    // Path setters prepend a slash. Protect leading dots in literal chunks
++    // without a slash, then remove the prefix from the serialized path.
++    const prefix = value.startsWith("/") ? "" : "/-";
++    url.pathname = prefix + value;
++    return encodeCaret(url.pathname).slice(prefix.length);
++  },
++
++  opaquePathname(value: string): string {
++    const input = stripURLWhitespace(value);
++    // The opaque path state encodes a space directly before a query or fragment.
++    const end = input.search(/[?#]/);
++    const path = end === -1 ? input : input.slice(0, end).replace(/ $/, "%20");
++    return path.replace(/[^\u0020-\u007E]/gu, encodeURIComponent);
++  },
++
++  search(value: string): string {
++    if (!value) {
++      return "";
++    }
++    const url = new URL(DUMMY_URL);
++    url.search = "?" + value;
++    return url.search.slice(1);
++  },
++
++  hash(value: string): string {
++    if (!value) {
++      return "";
++    }
++    const url = new URL(DUMMY_URL);
++    url.hash = "#" + value;
++    return url.hash.slice(1);
++  },
++};
++
++function hasOpaquePath(url: URL): boolean {
++  return url.href[url.protocol.length] !== "/";
++}
++
++export function getURLComponents(url: URL): URLComponents {
++  let pathname = url.pathname;
++  if (!hasOpaquePath(url)) {
++    pathname = encodeCaret(pathname);
++  } else if (/[?#]/.test(url.href)) {
++    // Match the opaque path encoding on URL implementations that retain the space.
++    pathname = pathname.replace(/ $/, "%20");
++  }
++  return {
++    protocol: url.protocol.slice(0, -1),
++    username: url.username,
++    password: url.password,
++    hostname: url.hostname,
++    port: url.port,
++    pathname,
++    search: url.search.slice(1),
++    hash: url.hash.slice(1),
++  };
++}
++
++const originComponents = ["protocol", "hostname", "port"] as const;
++const baseComponents = [
++  ...originComponents,
++  "pathname",
++  "search",
++  "hash",
++] as const;
++const componentSeparators = { protocol: ":", search: "?", hash: "#" };
++
++export function processInit(
++  init: URLPatternInit,
++  type: "pattern" | "url",
++): Partial<URLComponents> {
++  const result: Partial<URLComponents> = {};
++  const isPattern = type === "pattern";
++  let pathname = init.pathname;
++
++  if (init.baseURL !== undefined) {
++    const base = new URL(init.baseURL);
++    const baseValues = getURLComponents(base);
++
++    // Providing a component stops inheritance of less specific components.
++    for (const name of baseComponents) {
++      if (init[name] !== undefined) {
++        break;
++      }
++      const value = baseValues[name];
++      result[name] = isPattern ? escapePattern(value) : value;
++    }
++    if (
++      !isPattern &&
++      originComponents.every((name) => init[name] === undefined) &&
++      init.username === undefined
++    ) {
++      result.username = baseValues.username;
++      if (init.password === undefined) {
++        result.password = baseValues.password;
++      }
++    }
++    if (
++      pathname !== undefined &&
++      !hasOpaquePath(base) &&
++      !pathname.startsWith("/") &&
++      !(isPattern && (pathname.startsWith("\\/") || pathname.startsWith("{/")))
++    ) {
++      const basePath = baseValues.pathname;
++      const directory = basePath.slice(0, basePath.lastIndexOf("/") + 1);
++      pathname = (isPattern ? escapePattern(directory) : directory) + pathname;
++    }
++  }
++
++  for (const name of componentNames) {
++    let value = name === "pathname" ? pathname : init[name];
++    if (value === undefined) {
++      continue;
++    }
++
++    if (name === "protocol" && value.endsWith(componentSeparators.protocol)) {
++      value = value.slice(0, -1);
++    } else if (
++      (name === "search" || name === "hash") &&
++      value.startsWith(componentSeparators[name])
++    ) {
++      value = value.slice(1);
++    }
++
++    if (!isPattern) {
++      const protocol = result.protocol ?? "";
++      if (
++        name === "pathname" &&
++        protocol &&
++        !specialSchemePorts.has(protocol)
++      ) {
++        value = canonicalize.opaquePathname(value);
++      } else if (name === "port") {
++        value = canonicalize.port(value, protocol);
++      } else {
++        value = canonicalize[name](value);
++      }
++    }
++    result[name] = value;
++  }
++
++  return result;
++}

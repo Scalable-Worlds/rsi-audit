@@ -1,0 +1,648 @@
+diff --git a/README.md b/README.md
+index d7aff3f..ba44d6f 100644
+--- a/README.md
++++ b/README.md
+@@ -93,6 +93,18 @@ The default language is in serveral sub languages like text, arithmetic or propo
+ - Ternary conditional: `?` `:`
+ - Null coalescence: `??`
+ 
++### Function values
++
++Write `(x, y) => expression` to create a function in `gval.Full`. For example,
++`((x, y) => x + y)(2, 3)` evaluates to `5`. Parameters shadow surrounding names,
++and a function retains the bindings and input from the evaluation that created it.
++
++Go functions and methods can accept rule functions as fixed-arity callbacks such
++as `func(float64) (float64, error)`. The callback result must be assignable to the
++Go result type. An optional leading `context.Context` supplies the callback's
++context. Without it, the callback uses the context of the evaluation that passed
++it to Go.
++
+ ## Customize
+ 
+ Gval is completly customizable. Every constant, function or operator can be defined separately and existing expression languages can be reused:
+diff --git a/evaluable.go b/evaluable.go
+index ea857ad..4a33338 100644
+--- a/evaluable.go
++++ b/evaluable.go
+@@ -116,15 +116,22 @@ func (evs Evaluables) EvalStrings(c context.Context, parameter interface{}) ([]s
+ }
+ 
+ func variable(path Evaluables) Evaluable {
++	return variableFrom(path, nil)
++}
++
++func variableFrom(path Evaluables, root func(context.Context) interface{}) Evaluable {
+ 	return func(c context.Context, v interface{}) (interface{}, error) {
+ 		keys, err := path.EvalStrings(c, v)
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		if root != nil {
++			v = root(c)
++		}
+ 		for i, k := range keys {
+ 			switch o := v.(type) {
+ 			case Selector:
+-				v, err = o.SelectGVal(c, k)
++				v, err = o.SelectGVal(withoutLambdaScope(c), k)
+ 				if err != nil {
+ 					return nil, fmt.Errorf("failed to select '%s' on %T: %w", k, o, err)
+ 				}
+@@ -222,19 +229,27 @@ func reflectConvertTo(k reflect.Kind, value string) (interface{}, bool) {
+ }
+ 
+ func (*Parser) callFunc(fun function, args ...Evaluable) Evaluable {
+-	return func(c context.Context, v interface{}) (ret interface{}, err error) {
+-		a := make([]interface{}, len(args))
+-		for i, arg := range args {
+-			ai, err := arg(c, v)
+-			if err != nil {
+-				return nil, err
+-			}
+-			a[i] = ai
++	return func(c context.Context, v interface{}) (interface{}, error) {
++		a, err := evalArguments(c, v, args)
++		if err != nil {
++			return nil, err
+ 		}
+-		return fun(c, a...)
++		return fun(withoutLambdaScope(c), a...)
+ 	}
+ }
+ 
++func evalArguments(c context.Context, v interface{}, args []Evaluable) ([]interface{}, error) {
++	a := make([]interface{}, len(args))
++	for i, arg := range args {
++		value, err := arg(c, v)
++		if err != nil {
++			return nil, err
++		}
++		a[i] = value
++	}
++	return a, nil
++}
++
+ func (*Parser) callEvaluable(fullname string, fun Evaluable, args ...Evaluable) Evaluable {
+ 	return func(c context.Context, v interface{}) (ret interface{}, err error) {
+ 		f, err := fun(c, v)
+@@ -250,19 +265,32 @@ func (*Parser) callEvaluable(fullname string, fun Evaluable, args ...Evaluable)
+ 			}
+ 		}()
+ 
++		if f, ok := f.(*lambda); ok {
++			a, err := evalArguments(c, v, args)
++			if err != nil {
++				return nil, err
++			}
++			return f.call(c, a...)
++		}
++
+ 		ff := reflect.ValueOf(f)
+ 
+ 		if ff.Kind() != reflect.Func {
+ 			return nil, fmt.Errorf("could not call '%s' type %T", fullname, f)
+ 		}
+ 
++		t := ff.Type()
++		ctx := withoutLambdaScope(c)
+ 		a := make([]reflect.Value, len(args))
+ 		for i := range args {
+ 			arg, err := args[i](c, v)
+ 			if err != nil {
+ 				return nil, err
+ 			}
+-			a[i] = reflect.ValueOf(arg)
++			a[i], err = adaptCallArgument(ctx, arg, callParameterType(t, i))
++			if err != nil {
++				return nil, fmt.Errorf("parameter %d: %w", i, err)
++			}
+ 		}
+ 
+ 		rr := ff.Call(a)
+@@ -272,8 +300,7 @@ func (*Parser) callEvaluable(fullname string, fun Evaluable, args ...Evaluable)
+ 			r[i] = e.Interface()
+ 		}
+ 
+-		errorInterface := reflect.TypeOf((*error)(nil)).Elem()
+-		if len(r) > 0 && ff.Type().Out(len(r)-1).Implements(errorInterface) {
++		if len(r) > 0 && t.Out(len(r)-1).Implements(errorType) {
+ 			if r[len(r)-1] != nil {
+ 				err = r[len(r)-1].(error)
+ 			}
+diff --git a/functions.go b/functions.go
+index 39f050d..3d6334d 100644
+--- a/functions.go
++++ b/functions.go
+@@ -8,6 +8,11 @@ import (
+ 
+ type function func(ctx context.Context, arguments ...interface{}) (interface{}, error)
+ 
++var (
++	contextType = reflect.TypeOf((*context.Context)(nil)).Elem()
++	errorType   = reflect.TypeOf((*error)(nil)).Elem()
++)
++
+ func toFunc(f interface{}) function {
+ 	if f, ok := f.(func(arguments ...interface{}) (interface{}, error)); ok {
+ 		return function(func(ctx context.Context, arguments ...interface{}) (interface{}, error) {
+@@ -61,8 +66,7 @@ func toFunc(f interface{}) function {
+ 			}
+ 
+ 			err = nil
+-			errorInterface := reflect.TypeOf((*error)(nil)).Elem()
+-			if len(r) > 0 && t.Out(len(r)-1).Implements(errorInterface) {
++			if len(r) > 0 && t.Out(len(r)-1).Implements(errorType) {
+ 				if r[len(r)-1] != nil {
+ 					err = r[len(r)-1].(error)
+ 				}
+@@ -95,12 +99,8 @@ func createCallArguments(ctx context.Context, t reflect.Type, args []interface{}
+ 	numIn := t.NumIn()
+ 
+ 	// if first argument is a context, use the given execution context
+-	if numIn > 0 {
+-		thisFun := reflect.ValueOf(createCallArguments)
+-		thisT := thisFun.Type()
+-		if t.In(0) == thisT.In(0) {
+-			args = append([]interface{}{ctx}, args...)
+-		}
++	if numIn > 0 && t.In(0) == contextType {
++		args = append([]interface{}{ctx}, args...)
+ 	}
+ 
+ 	if (!variadic && len(args) != numIn) || (variadic && len(args) < numIn-1) {
+@@ -108,15 +108,13 @@ func createCallArguments(ctx context.Context, t reflect.Type, args []interface{}
+ 	}
+ 
+ 	in := make([]reflect.Value, len(args))
+-	var inType reflect.Type
+ 	for i, arg := range args {
+-		if !variadic || i < numIn-1 {
+-			inType = t.In(i)
+-		} else if i == numIn-1 {
+-			inType = t.In(numIn - 1).Elem()
++		inType := callParameterType(t, i)
++		argVal, err := adaptCallArgument(ctx, arg, inType)
++		if err != nil {
++			return nil, fmt.Errorf("parameter %d: %w", i, err)
+ 		}
+-		argVal := reflect.ValueOf(arg)
+-		if arg == nil {
++		if !argVal.IsValid() {
+ 			argVal = reflect.Zero(reflect.TypeOf((*interface{})(nil)).Elem())
+ 		} else if !argVal.Type().AssignableTo(inType) {
+ 			return nil, fmt.Errorf("expected type %s for parameter %d but got %T",
+@@ -126,3 +124,71 @@ func createCallArguments(ctx context.Context, t reflect.Type, args []interface{}
+ 	}
+ 	return in, nil
+ }
++
++func callParameterType(t reflect.Type, i int) reflect.Type {
++	if t.IsVariadic() && i >= t.NumIn()-1 {
++		return t.In(t.NumIn() - 1).Elem()
++	}
++	if i < t.NumIn() {
++		return t.In(i)
++	}
++	return nil
++}
++
++func adaptCallArgument(ctx context.Context, arg interface{}, target reflect.Type) (reflect.Value, error) {
++	if f, ok := arg.(*lambda); ok && target != nil && target.Kind() == reflect.Func {
++		return f.callback(ctx, target)
++	}
++	return reflect.ValueOf(arg), nil
++}
++
++func (f *lambda) callback(ctx context.Context, target reflect.Type) (reflect.Value, error) {
++	if target.IsVariadic() || target.NumOut() != 2 || target.Out(1) != errorType {
++		return reflect.Value{}, fmt.Errorf("cannot use a rule function as %s, want a fixed-arity callback returning a value and an error", target)
++	}
++	offset := 0
++	if target.NumIn() > 0 && target.In(0) == contextType {
++		offset = 1
++	}
++	if n := target.NumIn() - offset; n != f.arity {
++		return reflect.Value{}, fmt.Errorf("cannot use a rule function with %d parameters as %s, want %d parameters", f.arity, target, n)
++	}
++
++	resultType := target.Out(0)
++	return reflect.MakeFunc(target, func(in []reflect.Value) []reflect.Value {
++		callCtx := ctx
++		if offset != 0 {
++			callCtx, _ = in[0].Interface().(context.Context)
++		}
++		args := make([]interface{}, len(in)-offset)
++		for i, v := range in[offset:] {
++			args[i] = v.Interface()
++		}
++
++		value, err := f.call(callCtx, args...)
++		result := reflect.Zero(resultType)
++		if err == nil {
++			result, err = callbackResult(value, resultType)
++		}
++		errValue := reflect.Zero(errorType)
++		if err != nil {
++			errValue = reflect.ValueOf(err)
++		}
++		return []reflect.Value{result, errValue}
++	}), nil
++}
++
++func callbackResult(result interface{}, target reflect.Type) (reflect.Value, error) {
++	v := reflect.ValueOf(result)
++	if v.IsValid() {
++		if v.Type().AssignableTo(target) {
++			return v, nil
++		}
++	} else {
++		switch target.Kind() {
++		case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice, reflect.UnsafePointer:
++			return reflect.Zero(target), nil
++		}
++	}
++	return reflect.Zero(target), fmt.Errorf("callback returned %T, want %s", result, target)
++}
+diff --git a/gval.go b/gval.go
+index af42142..97b2c51 100644
+--- a/gval.go
++++ b/gval.go
+@@ -35,6 +35,8 @@ func EvaluateWithContext(c context.Context, expression string, parameter interfa
+ //	Operator in: a in b is true iff value a is an element of array b
+ //	Operator ??: a ?? b returns a if a is not false or nil, otherwise n
+ //
++// Function values (x, y) => expression capture the surrounding bindings and input.
++//
+ // Function Date: Date(a) parses string a. a must match RFC3339, ISO8601, ruby date, or unix date
+ func Full(extensions ...Language) Language {
+ 	if len(extensions) == 0 {
+@@ -119,6 +121,7 @@ func Base() Language {
+ }
+ 
+ var full = NewLanguage(arithmetic, bitmask, text, propositionalLogic, ljson,
++	Language{functionValues: true},
+ 
+ 	InfixOperator("in", inArray),
+ 
+@@ -276,7 +279,7 @@ var parentheses = NewLanguage(
+ )
+ 
+ var ident = NewLanguage(
+-	PrefixMetaPrefix(scanner.Ident, parseIdent),
++	PrefixExtension(scanner.Ident, parseIdent),
+ )
+ 
+ var base = NewLanguage(
+diff --git a/lambda.go b/lambda.go
+new file mode 100644
+index 0000000..c1a9011
+--- /dev/null
++++ b/lambda.go
+@@ -0,0 +1,144 @@
++package gval
++
++import (
++	"context"
++	"fmt"
++	"strings"
++	"text/scanner"
++)
++
++// scanLambdaParams distinguishes a lambda header from a grouped expression
++// without consuming any tokens of a grouped expression.
++func (p *Parser) scanLambdaParams() ([]string, bool) {
++	start := p.scanner.Position.Offset
++	if start >= p.lastArrow {
++		return nil, false
++	}
++
++	var look scanner.Scanner
++	look.Init(strings.NewReader(p.source[start:]))
++	look.Mode = p.scanner.Mode
++	look.Whitespace = p.scanner.Whitespace
++	look.IsIdentRune = p.scanner.IsIdentRune
++	look.Error = p.scanner.Error
++	look.Next() // skip the opening parenthesis
++
++	var params []string
++	if token := look.Scan(); token != ')' {
++		for {
++			if token != scanner.Ident {
++				return nil, false
++			}
++			params = append(params, look.TokenText())
++			token = look.Scan()
++			if token == ')' {
++				break
++			}
++			if token != ',' {
++				return nil, false
++			}
++			token = look.Scan()
++		}
++	}
++	if look.Scan() != '=' || look.Peek() != '>' {
++		return nil, false
++	}
++	look.Next()
++	end := start + look.Pos().Offset
++	for p.scanner.Pos().Offset < end {
++		p.Next()
++	}
++	return params, true
++}
++
++func (p *Parser) parseLambda(c context.Context, params []string) (Evaluable, error) {
++	seen := make(map[string]bool, len(params))
++	for _, name := range params {
++		if seen[name] {
++			return nil, fmt.Errorf("duplicate function parameter %q", name)
++		}
++		seen[name] = true
++	}
++
++	outer := p.lambdaParams
++	p.lambdaParams = append(outer, params)
++	defer func() { p.lambdaParams = outer }()
++	body, err := p.ParseExpression(c)
++	if err != nil {
++		return nil, err
++	}
++
++	arity := len(params)
++	return func(c context.Context, input interface{}) (interface{}, error) {
++		return &lambda{arity: arity, body: body, input: input, outer: lambdaScope(c)}, nil
++	}, nil
++}
++
++func (p *Parser) localBinding(name string) func(context.Context) interface{} {
++	for i := len(p.lambdaParams) - 1; i >= 0; i-- {
++		for index, param := range p.lambdaParams[i] {
++			if name == param {
++				depth := len(p.lambdaParams) - 1 - i
++				return func(c context.Context) interface{} {
++					frame := lambdaScope(c)
++					for i := 0; i < depth; i++ {
++						frame = frame.outer
++					}
++					return frame.args[index]
++				}
++			}
++		}
++	}
++	return nil
++}
++
++type lambda struct {
++	arity int
++	body  Evaluable
++	input interface{}
++	outer *lambdaFrame
++}
++
++func (f *lambda) call(c context.Context, args ...interface{}) (interface{}, error) {
++	if len(args) != f.arity {
++		return nil, fmt.Errorf("rule function expects %d arguments, got %d", f.arity, len(args))
++	}
++	frame := &lambdaFrame{args: args, outer: f.outer}
++	return f.body(&lambdaContext{Context: withoutLambdaScope(c), frame: frame}, f.input)
++}
++
++type lambdaFrame struct {
++	args  []interface{}
++	outer *lambdaFrame
++}
++
++// Carry the lexical frame through Evaluables while preserving their input.
++type lambdaContext struct {
++	context.Context
++	frame *lambdaFrame
++}
++
++type lambdaScopeKey struct{}
++
++func (c *lambdaContext) Value(key interface{}) interface{} {
++	if key == (lambdaScopeKey{}) {
++		return c.frame
++	}
++	return c.Context.Value(key)
++}
++
++func lambdaScope(c context.Context) *lambdaFrame {
++	if c == nil {
++		return nil
++	}
++	frame, _ := c.Value(lambdaScopeKey{}).(*lambdaFrame)
++	return frame
++}
++
++// Go calls receive the original context, with lexical bindings kept internal.
++func withoutLambdaScope(c context.Context) context.Context {
++	if scoped, ok := c.(*lambdaContext); ok {
++		return scoped.Context
++	}
++	return c
++}
+diff --git a/language.go b/language.go
+index ddaefa3..d9ba4a6 100644
+--- a/language.go
++++ b/language.go
+@@ -17,6 +17,7 @@ type Language struct {
+ 	init            extension
+ 	def             extension
+ 	selector        func(Evaluables) Evaluable
++	functionValues  bool
+ }
+ 
+ // NewLanguage returns the union of given Languages as new Language.
+@@ -42,6 +43,7 @@ func NewLanguage(bases ...Language) Language {
+ 		if base.selector != nil {
+ 			l.selector = base.selector
+ 		}
++		l.functionValues = l.functionValues || base.functionValues
+ 	}
+ 	return l
+ }
+@@ -94,7 +96,8 @@ func (l Language) EvaluateWithContext(c context.Context, expression string, para
+ }
+ 
+ // Function returns a Language with given function.
+-// Function has no conversion for input types.
++// Arguments must be assignable to the Go parameter types. Rule functions can
++// also be passed as fixed-arity Go callbacks with a (value, error) result.
+ //
+ // If the function returns an error it must be the last return parameter.
+ //
+@@ -179,6 +182,13 @@ func PrefixOperator(name string, e Evaluable) Language {
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		if p.functionValues {
++			eval, _, err = p.parseCalls(c, p.Scan(), eval)
++			if err != nil {
++				return nil, err
++			}
++			p.Camouflage("operator")
++		}
+ 		prefix := func(c context.Context, v interface{}) (interface{}, error) {
+ 			a, err := eval(c, v)
+ 			if err != nil {
+diff --git a/parse.go b/parse.go
+index 623a39b..e817e71 100644
+--- a/parse.go
++++ b/parse.go
+@@ -101,6 +101,11 @@ func parseDecimal(c context.Context, p *Parser) (Evaluable, error) {
+ }
+ 
+ func parseParentheses(c context.Context, p *Parser) (Evaluable, error) {
++	if p.functionValues {
++		if params, ok := p.scanLambdaParams(); ok {
++			return p.parseLambda(c, params)
++		}
++	}
+ 	eval, err := p.ParseExpression(c)
+ 	if err != nil {
+ 		return nil, err
+@@ -116,6 +121,12 @@ func parseParentheses(c context.Context, p *Parser) (Evaluable, error) {
+ func (p *Parser) parseOperator(c context.Context, stack *stageStack, eval Evaluable) (st stage, err error) {
+ 	for {
+ 		scan := p.Scan()
++		if scan == '(' && p.functionValues {
++			eval, scan, err = p.parseCalls(c, scan, eval)
++			if err != nil {
++				return stage{}, err
++			}
++		}
+ 		op := p.TokenText()
+ 		mustOp := false
+ 		if p.isSymbolOperation(scan) {
+@@ -165,49 +176,61 @@ func (p *Parser) parseOperator(c context.Context, stack *stageStack, eval Evalua
+ 	}
+ }
+ 
+-func parseIdent(c context.Context, p *Parser) (call string, alternative func() (Evaluable, error), err error) {
+-	token := p.TokenText()
+-	return token,
+-		func() (Evaluable, error) {
+-			fullname := token
++func parseIdent(c context.Context, p *Parser) (Evaluable, error) {
++	name := p.TokenText()
++	selectVar := p.Var
++	var keys []Evaluable
++	if binding := p.localBinding(name); binding != nil {
++		selectVar = func(path ...Evaluable) Evaluable {
++			return variableFrom(path, binding)
++		}
++	} else {
++		if prefix, ok := p.prefixes[p.makePrefixKey(name)]; ok {
++			return prefix(c, p)
++		}
++		keys = []Evaluable{p.Const(name)}
++	}
+ 
+-			keys := []Evaluable{p.Const(token)}
+-			for {
+-				scan := p.Scan()
+-				switch scan {
+-				case '.':
+-					scan = p.Scan()
+-					switch scan {
+-					case scanner.Ident:
+-						token = p.TokenText()
+-						keys = append(keys, p.Const(token))
+-					default:
+-						return nil, p.Expected("field", scanner.Ident)
+-					}
+-				case '(':
+-					args, err := p.parseArguments(c)
+-					if err != nil {
+-						return nil, err
+-					}
+-					return p.callEvaluable(fullname, p.Var(keys...), args...), nil
+-				case '[':
+-					key, err := p.ParseExpression(c)
+-					if err != nil {
+-						return nil, err
+-					}
+-					switch p.Scan() {
+-					case ']':
+-						keys = append(keys, key)
+-					default:
+-						return nil, p.Expected("array key", ']')
+-					}
+-				default:
+-					p.Camouflage("variable", '.', '(', '[')
+-					return p.Var(keys...), nil
+-				}
++	for {
++		switch p.Scan() {
++		case '.':
++			if p.Scan() != scanner.Ident {
++				return nil, p.Expected("field", scanner.Ident)
++			}
++			keys = append(keys, p.Const(p.TokenText()))
++		case '(':
++			args, err := p.parseArguments(c)
++			if err != nil {
++				return nil, err
++			}
++			return p.callEvaluable(name, selectVar(keys...), args...), nil
++		case '[':
++			key, err := p.ParseExpression(c)
++			if err != nil {
++				return nil, err
+ 			}
+-		}, nil
++			if p.Scan() != ']' {
++				return nil, p.Expected("array key", ']')
++			}
++			keys = append(keys, key)
++		default:
++			p.Camouflage("variable", '.', '(', '[')
++			return selectVar(keys...), nil
++		}
++	}
++}
+ 
++// parseCalls consumes call suffixes and scans the first token after them.
++func (p *Parser) parseCalls(c context.Context, token rune, eval Evaluable) (Evaluable, rune, error) {
++	for token == '(' {
++		args, err := p.parseArguments(c)
++		if err != nil {
++			return nil, token, err
++		}
++		eval = p.callEvaluable("expression", eval, args...)
++		token = p.Scan()
++	}
++	return eval, token, nil
+ }
+ 
+ func (p *Parser) parseArguments(c context.Context) (args []Evaluable, err error) {
+diff --git a/parser.go b/parser.go
+index 19cbabe..dd0aa0a 100644
+--- a/parser.go
++++ b/parser.go
+@@ -12,8 +12,11 @@ import (
+ type Parser struct {
+ 	scanner scanner.Scanner
+ 	Language
+-	lastScan   rune
+-	camouflage error
++	lastScan     rune
++	camouflage   error
++	source       string
++	lastArrow    int
++	lambdaParams [][]string
+ }
+ 
+ func newParser(expression string, l Language) *Parser {
+@@ -21,7 +24,7 @@ func newParser(expression string, l Language) *Parser {
+ 	sc.Init(strings.NewReader(expression))
+ 	sc.Error = func(*scanner.Scanner, string) {}
+ 	sc.Filename = expression + "\t"
+-	p := &Parser{scanner: sc, Language: l}
++	p := &Parser{scanner: sc, Language: l, source: expression, lastArrow: strings.LastIndex(expression, "=>")}
+ 	p.resetScannerProperties()
+ 	return p
+ }

@@ -1,0 +1,1625 @@
+diff --git a/README.md b/README.md
+index 0415ddf..33a18b3 100644
+--- a/README.md
++++ b/README.md
+@@ -52,7 +52,11 @@ To address that issue, Fengari uses [`Uint8Array`](https://developer.mozilla.org
+ 
+ ### Integers
+ 
+-The JS number type is always a double, and hence cannot accurately represent integers with more than 53 bits. As such, we've taken the route of a rarely used define (`LUA_INT_TYPE=LUA_INT_LONG`) in the PUC-Rio sources, where floats are doubles, but integers are 32 bits.
++By default, Fengari uses signed 32-bit Lua integers represented as JavaScript numbers. Set `FENGARICONF='{"LUA_INTEGER_BITS":64}'` before loading Fengari to use signed 64-bit integers in a JavaScript runtime with BigInt support. Lua floats are double-precision JavaScript numbers in both modes.
++
++In 64-bit mode, JavaScript functions that take a Lua integer, including `lua_pushinteger`, `lua_geti`, and `lua_rawseti`, accept safe integer numbers and bigints in the signed 64-bit range. Successful reads through `lua_tointeger`, `lua_tointegerx`, and helpers such as `luaL_checkinteger` return bigints. On failed conversion, `lua_tointeger` returns `0` and `lua_tointegerx` returns `false`. Stack indices, counts, and `lua_rawlen` use JavaScript numbers.
++
++The 64-bit mode reads and writes stock little-endian x86-64 Lua 5.3 binary chunks and can also read existing 32-bit Fengari chunks.
+ 
+ 
+ ### `require` and `package.loadlib`
+diff --git a/src/lapi.js b/src/lapi.js
+index 7443fb7..3004ebb 100644
+--- a/src/lapi.js
++++ b/src/lapi.js
+@@ -45,7 +45,7 @@ const {
+     luaS_newliteral
+ } = require('./lstring.js');
+ const ltm       = require('./ltm.js');
+-const { LUAI_MAXSTACK } = require('./luaconf.js');
++const { LUAI_MAXSTACK, lua_integerarg } = require('./luaconf.js');
+ const lvm       = require('./lvm.js');
+ const ltable    = require('./ltable.js');
+ const { ZIO } = require('./lzio.js');
+@@ -265,8 +265,7 @@ const lua_pushnumber = function(L, n) {
+ };
+ 
+ const lua_pushinteger = function(L, n) {
+-    fengari_argcheckinteger(n);
+-    L.stack[L.top] = new TValue(LUA_TNUMINT, n);
++    L.stack[L.top] = new TValue(LUA_TNUMINT, lua_integerarg(n));
+     api_incr_top(L);
+ };
+ 
+@@ -435,7 +434,7 @@ const lua_setfield = function(L, idx, k) {
+ };
+ 
+ const lua_seti = function(L, idx, n) {
+-    fengari_argcheckinteger(n);
++    n = lua_integerarg(n);
+     api_checknelems(L, 1);
+     let t = index2addr(L, idx);
+     L.stack[L.top] = new TValue(LUA_TNUMINT, n);
+@@ -459,7 +458,7 @@ const lua_rawset = function(L, idx) {
+ };
+ 
+ const lua_rawseti = function(L, idx, n) {
+-    fengari_argcheckinteger(n);
++    n = lua_integerarg(n);
+     api_checknelems(L, 1);
+     let o = index2addr(L, idx);
+     api_check(L, o.ttistable(), "table expected");
+@@ -491,7 +490,7 @@ const auxgetstr = function(L, t, k) {
+ 
+ const lua_rawgeti = function(L, idx, n) {
+     let t = index2addr(L, idx);
+-    fengari_argcheckinteger(n);
++    n = lua_integerarg(n);
+     api_check(L, t.ttistable(), "table expected");
+     lobject.pushobj2s(L, ltable.luaH_getint(t.value, n));
+     api_check(L, L.top <= L.ci.top, "stack overflow");
+@@ -636,8 +635,7 @@ const lua_getfield = function(L, idx, k) {
+ 
+ const lua_geti = function(L, idx, n) {
+     let t = index2addr(L, idx);
+-    fengari_argcheckinteger(n);
+-    L.stack[L.top] = new TValue(LUA_TNUMINT, n);
++    L.stack[L.top] = new TValue(LUA_TNUMINT, lua_integerarg(n));
+     api_incr_top(L);
+     lvm.luaV_gettable(L, t, L.stack[L.top - 1], L.top - 1);
+     return L.stack[L.top - 1].ttnov();
+diff --git a/src/lauxlib.js b/src/lauxlib.js
+index 2b8a5bf..f61d0de 100644
+--- a/src/lauxlib.js
++++ b/src/lauxlib.js
+@@ -1,7 +1,10 @@
+ "use strict";
+ 
+ const {
+-    LUAL_BUFFERSIZE
++    LUA_INTEGER_SIZE,
++    LUAL_BUFFERSIZE,
++    lua_integerarg,
++    lua_inttocint
+ } = require('./luaconf.js');
+ const {
+     LUA_ERRERR,
+@@ -96,7 +99,7 @@ const LUA_PRELOAD_TABLE = to_luastring("_PRELOAD");
+ 
+ const LUA_FILEHANDLE = to_luastring("FILE*");
+ 
+-const LUAL_NUMSIZES  = 4*16 + 8;
++const LUAL_NUMSIZES  = LUA_INTEGER_SIZE*16 + 8;
+ 
+ const __name = to_luastring("__name");
+ const __tostring = to_luastring("__tostring");
+@@ -452,7 +455,7 @@ const luaL_checkinteger = function(L, arg) {
+ };
+ 
+ const luaL_optinteger = function(L, arg, def) {
+-    return luaL_opt(L, luaL_checkinteger, arg, def);
++    return lua_type(L, arg) <= 0 ? lua_integerarg(def) : luaL_checkinteger(L, arg);
+ };
+ 
+ const luaL_prepbuffsize = function(B, sz) {
+@@ -743,7 +746,7 @@ const luaL_ref = function(L, t) {
+     }
+     t = lua_absindex(L, t);
+     lua_rawgeti(L, t, 0);  /* get first free element */
+-    ref = lua_tointeger(L, -1);  /* ref = t[freelist] */
++    ref = lua_inttocint(lua_tointeger(L, -1));  /* ref = t[freelist] (a C int) */
+     lua_pop(L, 1);  /* remove it from stack */
+     if (ref !== 0) {  /* any free element? */
+         lua_rawgeti(L, t, ref);  /* remove it from list */
+diff --git a/src/lbaselib.js b/src/lbaselib.js
+index a0b45a7..4707868 100644
+--- a/src/lbaselib.js
++++ b/src/lbaselib.js
+@@ -71,6 +71,8 @@ const {
+     luaL_tolstring,
+     luaL_where
+ } = require('./lauxlib.js');
++const { lua_int, lua_inttocint, lua_intwrap } = require('./luaconf.js');
++const { luaO_hexavalue } = require('./lobject.js');
+ const {
+     to_jsstring,
+     to_luastring
+@@ -246,7 +248,7 @@ const luaB_pairs = function(L) {
+ ** Traversal function for 'ipairs'
+ */
+ const ipairsaux = function(L) {
+-    let i = luaL_checkinteger(L, 2) + 1;
++    let i = lua_intwrap(luaL_checkinteger(L, 2) + lua_int(1));
+     lua_pushinteger(L, i);
+     return lua_geti(L, 1, i) === LUA_TNIL ? 1 : 2;
+ };
+@@ -272,11 +274,15 @@ const b_str2int = function(s, base) {
+     } catch (e) {
+         return null;
+     }
+-    let r = /^[\t\v\f \n\r]*([+-]?)0*([0-9A-Za-z]+)[\t\v\f \n\r]*$/.exec(s);
++    let r = /^[\t\v\f \n\r]*([+-]?)([0-9A-Za-z]+)[\t\v\f \n\r]*$/.exec(s);
+     if (!r) return null;
+-    let v = parseInt(r[1]+r[2], base);
+-    if (isNaN(v)) return null;
+-    return v|0;
++    let n = lua_int(0);
++    for (let i = 0; i < r[2].length; i++) {
++        let d = luaO_hexavalue(r[2].charCodeAt(i));
++        if (d >= base) return null;
++        n = lua_intwrap(n * base + lua_int(d));
++    }
++    return lua_intwrap(r[1] === "-" ? -n : n);
+ };
+ 
+ const luaB_tonumber = function(L) {
+@@ -307,7 +313,7 @@ const luaB_tonumber = function(L) {
+ };
+ 
+ const luaB_error = function(L) {
+-    let level = luaL_optinteger(L, 2, 1);
++    let level = lua_inttocint(luaL_optinteger(L, 2, 1));
+     lua_settop(L, 1);
+     if (lua_type(L, 1) === LUA_TSTRING && level > 0) {
+         luaL_where(L, level);  /* add extra information */
+@@ -336,10 +342,10 @@ const luaB_select = function(L) {
+         return 1;
+     } else {
+         let i = luaL_checkinteger(L, 1);
+-        if (i < 0) i = n + i;
+-        else if (i > n) i = n;
++        if (i < 0) i += lua_int(n);
++        else if (i > n) i = lua_int(n);
+         luaL_argcheck(L, 1 <= i, 1, "index out of range");
+-        return n - i;
++        return n - Number(i);
+     }
+ };
+ 
+diff --git a/src/lcode.js b/src/lcode.js
+index b6b9b16..ae9c5e3 100644
+--- a/src/lcode.js
++++ b/src/lcode.js
+@@ -462,7 +462,7 @@ const addk = function(fs, key, v) {
+     let f = fs.f;
+     let idx = ltable.luaH_get(fs.L, fs.ls.h, key);  /* index scanner table */
+     if (idx.ttisinteger()) {  /* is there an index there? */
+-        let k = idx.value;
++        let k = Number(idx.value);  /* prototype constant index */
+         /* correct value? (warning: must distinguish floats from integers!) */
+         if (k < fs.nk && f.k[k].ttype() === v.ttype() && f.k[k].value === v.value)
+             return k;  /* reuse index */
+@@ -974,7 +974,7 @@ const validop = function(op, v1, v2) {
+             return (lvm.tointeger(v1) !== false && lvm.tointeger(v2) !== false);
+         }
+         case LUA_OPDIV: case LUA_OPIDIV: case LUA_OPMOD:  /* division by 0 */
+-            return (v2.value !== 0);
++            return Number(v2.value) !== 0;
+         default: return 1;  /* everything else is valid */
+     }
+ };
+diff --git a/src/ldblib.js b/src/ldblib.js
+index 03be3df..6044e06 100644
+--- a/src/ldblib.js
++++ b/src/ldblib.js
+@@ -73,6 +73,7 @@ const {
+     luaL_traceback,
+     lua_writestringerror
+ } = require('./lauxlib.js');
++const { lua_inttocint } = require('./luaconf.js');
+ const lualib = require('./lualib.js');
+ const {
+     luastring_indexOf,
+@@ -201,7 +202,7 @@ const db_getinfo = function(L) {
+         lua_pushvalue(L, arg + 1);  /* move function to 'L1' stack */
+         lua_xmove(L, L1, 1);
+     } else {  /* stack level */
+-        if (!lua_getstack(L1, luaL_checkinteger(L, arg + 1), ar)) {
++        if (!lua_getstack(L1, lua_inttocint(luaL_checkinteger(L, arg + 1)), ar)) {
+             lua_pushnil(L);  /* level out of range */
+             return 1;
+         }
+@@ -242,13 +243,13 @@ const db_getlocal = function(L) {
+     let L1 = thread.thread;
+     let arg = thread.arg;
+     let ar = new lua_Debug();
+-    let nvar = luaL_checkinteger(L, arg + 2);  /* local-variable index */
++    let nvar = lua_inttocint(luaL_checkinteger(L, arg + 2));  /* local-variable index */
+     if (lua_isfunction(L, arg + 1)) {
+         lua_pushvalue(L, arg + 1);  /* push function */
+         lua_pushstring(L, lua_getlocal(L, null, nvar));  /* push local name */
+         return 1;  /* return only name (there is no value) */
+     } else {  /* stack-level argument */
+-        let level = luaL_checkinteger(L, arg + 1);
++        let level = lua_inttocint(luaL_checkinteger(L, arg + 1));
+         if (!lua_getstack(L1, level, ar))  /* out of range? */
+             return luaL_argerror(L, arg+1, "level out of range");
+         checkstack(L, L1, 1);
+@@ -271,8 +272,8 @@ const db_setlocal = function(L) {
+     let L1 = thread.thread;
+     let arg = thread.arg;
+     let ar = new lua_Debug();
+-    let level = luaL_checkinteger(L, arg + 1);
+-    let nvar = luaL_checkinteger(L, arg + 2);
++    let level = lua_inttocint(luaL_checkinteger(L, arg + 1));
++    let nvar = lua_inttocint(luaL_checkinteger(L, arg + 2));
+     if (!lua_getstack(L1, level, ar))  /* out of range? */
+         return luaL_argerror(L, arg + 1, "level out of range");
+     luaL_checkany(L, arg + 3);
+@@ -290,7 +291,7 @@ const db_setlocal = function(L) {
+ ** get (if 'get' is true) or set an upvalue from a closure
+ */
+ const auxupvalue = function(L, get) {
+-    let n = luaL_checkinteger(L, 2);  /* upvalue index */
++    let n = lua_inttocint(luaL_checkinteger(L, 2));  /* upvalue index */
+     luaL_checktype(L, 1, LUA_TFUNCTION);  /* closure */
+     let name = get ? lua_getupvalue(L, 1, n) : lua_setupvalue(L, 1, n);
+     if (name === null) return 0;
+@@ -314,7 +315,7 @@ const db_setupvalue = function(L) {
+ ** returns its index
+ */
+ const checkupval = function(L, argf, argnup) {
+-    let nup = luaL_checkinteger(L, argnup);  /* upvalue index */
++    let nup = lua_inttocint(luaL_checkinteger(L, argnup));  /* upvalue index */
+     luaL_checktype(L, argf, LUA_TFUNCTION);  /* closure */
+     luaL_argcheck(L, (lua_getupvalue(L, argf, nup) !== null), argnup, "invalid upvalue index");
+     return nup;
+@@ -397,7 +398,7 @@ const db_sethook = function(L) {
+     else {
+         const smask = luaL_checkstring(L, arg + 2);
+         luaL_checktype(L, arg+1, LUA_TFUNCTION);
+-        count = luaL_optinteger(L, arg + 3, 0);
++        count = lua_inttocint(luaL_optinteger(L, arg + 3, 0));
+         func = hookf; mask = makemask(smask, count);
+     }
+     /* as weak tables are not supported; use a JS weak-map */
+@@ -444,7 +445,7 @@ const db_traceback = function(L) {
+     if (msg === null && !lua_isnoneornil(L, arg + 1))  /* non-string 'msg'? */
+         lua_pushvalue(L, arg + 1);  /* return it untouched */
+     else {
+-        let level = luaL_optinteger(L, arg + 2, L === L1 ? 1 : 0);
++        let level = lua_inttocint(luaL_optinteger(L, arg + 2, L === L1 ? 1 : 0));
+         luaL_traceback(L, L1, msg, level);
+     }
+     return 1;
+diff --git a/src/ldump.js b/src/ldump.js
+index 6a30f0b..1f164bb 100644
+--- a/src/ldump.js
++++ b/src/ldump.js
+@@ -14,6 +14,10 @@ const {
+     },
+     luastring_of
+ } = require('./defs.js');
++const { LUA_INTEGER_SIZE, lua_int } = require('./luaconf.js');
++
++/* Use the stock x86-64 layout in 64-bit mode and the legacy layout otherwise. */
++const SIZE_T_SIZE = LUA_INTEGER_SIZE;
+ 
+ const LUAC_DATA    = luastring_of(25, 147, 13, 10, 26, 10);
+ const LUAC_INT     = 0x5678;
+@@ -48,14 +52,16 @@ const DumpInt = function(x, D) {
+     DumpBlock(t, 4, D);
+ };
+ 
+-const DumpInteger = function(x, D) {
+-    let ab = new ArrayBuffer(4);
++const DumpInt64 = function(x, D) {
++    let ab = new ArrayBuffer(8);
+     let dv = new DataView(ab);
+-    dv.setInt32(0, x, true);
++    dv.setBigInt64(0, x, true);
+     let t = new Uint8Array(ab);
+-    DumpBlock(t, 4, D);
++    DumpBlock(t, 8, D);
+ };
+ 
++const DumpInteger = LUA_INTEGER_SIZE === 8 ? DumpInt64 : DumpInt;
++
+ const DumpNumber = function(x, D) {
+     let ab = new ArrayBuffer(8);
+     let dv = new DataView(ab);
+@@ -74,7 +80,8 @@ const DumpString = function(s, D) {
+             DumpByte(size, D);
+         else {
+             DumpByte(0xFF, D);
+-            DumpInteger(size, D);
++            if (SIZE_T_SIZE === 8) DumpInt64(BigInt(size), D);
++            else DumpInt(size, D);
+         }
+         DumpBlock(str, size - 1, D);  /* no need to save '\0' */
+     }
+@@ -171,11 +178,11 @@ const DumpHeader = function(D) {
+     DumpByte(LUAC_FORMAT, D);
+     DumpBlock(LUAC_DATA, LUAC_DATA.length, D);
+     DumpByte(4, D); // intSize
+-    DumpByte(4, D); // size_tSize
++    DumpByte(SIZE_T_SIZE, D);
+     DumpByte(4, D); // instructionSize
+-    DumpByte(4, D); // integerSize
++    DumpByte(LUA_INTEGER_SIZE, D);
+     DumpByte(8, D); // numberSize
+-    DumpInteger(LUAC_INT, D);
++    DumpInteger(lua_int(LUAC_INT), D);
+     DumpNumber(LUAC_NUM, D);
+ };
+ 
+diff --git a/src/llimits.js b/src/llimits.js
+index 4f2b3f3..788ea04 100644
+--- a/src/llimits.js
++++ b/src/llimits.js
+@@ -19,13 +19,13 @@ module.exports.LUA_MINBUFFER = LUA_MINBUFFER;
+ 
+ const luai_nummod = function(L, a, b) {
+     let m = a % b;
+-    if ((m*b) < 0)
++    if (m < 0 ? b > 0 : m > 0 && b < 0)
+         m += b;
+     return m;
+ };
+ module.exports.luai_nummod = luai_nummod;
+ 
+-// If later integers are more than 32bit, LUA_MAXINTEGER will then be != MAX_INT
++/* Limits for C int-sized fields such as stack indices and line numbers. */
+ const MAX_INT = 2147483647;
+ module.exports.MAX_INT = MAX_INT;
+ const MIN_INT = -2147483648;
+diff --git a/src/lmathlib.js b/src/lmathlib.js
+index 8313e93..7a90424 100644
+--- a/src/lmathlib.js
++++ b/src/lmathlib.js
+@@ -32,6 +32,8 @@ const {
+ const {
+     LUA_MAXINTEGER,
+     LUA_MININTEGER,
++    lua_int,
++    lua_intwrap,
+     lua_numbertointeger
+ } = require('./luaconf.js');
+ const { to_luastring } = require("./fengaricore.js");
+@@ -57,7 +59,7 @@ const math_random = function(L) {
+             lua_pushnumber(L, r);  /* Number between 0 and 1 */
+             return 1;
+         case 1: {
+-            low = 1;
++            low = lua_int(1);
+             up = luaL_checkinteger(L, 1);
+             break;
+         }
+@@ -74,8 +76,8 @@ const math_random = function(L) {
+     luaL_argcheck(L, low >= 0 || up <= LUA_MAXINTEGER + low, 1,
+         "interval too large");
+ 
+-    r *= (up - low) + 1;
+-    lua_pushinteger(L, Math.floor(r) + low);
++    r *= Number(up - low) + 1;
++    lua_pushinteger(L, lua_int(Math.floor(r)) + low);
+     return 1;
+ };
+ 
+@@ -88,7 +90,7 @@ const math_randomseed = function(L) {
+ const math_abs = function(L) {
+     if (lua_isinteger(L, 1)) {
+         let n = lua_tointeger(L, 1);
+-        if (n < 0) n = (-n)|0;
++        if (n < 0) n = lua_intwrap(-n);
+         lua_pushinteger(L, n);
+     }
+     else
+@@ -251,10 +253,10 @@ const math_fmod = function(L) {
+     if (lua_isinteger(L, 1) && lua_isinteger(L, 2)) {
+         let d = lua_tointeger(L, 2);
+         /* no special case needed for -1 in javascript */
+-        if (d === 0) {
++        if (d === lua_int(0)) {
+             luaL_argerror(L, 2, "zero");
+         } else
+-            lua_pushinteger(L, (lua_tointeger(L, 1) % d)|0);
++            lua_pushinteger(L, lua_intwrap(lua_tointeger(L, 1) % d));
+     } else {
+         let a = luaL_checknumber(L, 1);
+         let b = luaL_checknumber(L, 2);
+diff --git a/src/loadlib.js b/src/loadlib.js
+index 92bf677..be03ab4 100644
+--- a/src/loadlib.js
++++ b/src/loadlib.js
+@@ -6,7 +6,9 @@ const {
+     LUA_JSPATH_DEFAULT,
+     LUA_PATH_DEFAULT,
+     LUA_PATH_MARK,
+-    LUA_PATH_SEP
++    LUA_PATH_SEP,
++    lua_int,
++    lua_intwrap
+ } = require('./luaconf.js');
+ const {
+     LUA_OK,
+@@ -324,7 +326,7 @@ const addtojslib = function(L, path, plib) {
+     lua_pushlightuserdata(L, plib);
+     lua_pushvalue(L, -1);
+     lua_setfield(L, -3, path);  /* JSLIBS[path] = plib */
+-    lua_rawseti(L, -2, luaL_len(L, -2) + 1);  /* JSLIBS[#JSLIBS + 1] = plib */
++    lua_rawseti(L, -2, lua_intwrap(luaL_len(L, -2) + lua_int(1)));  /* JSLIBS[#JSLIBS + 1] = plib */
+     lua_pop(L, 1);  /* pop JSLIBS table */
+ };
+ 
+diff --git a/src/lobject.js b/src/lobject.js
+index c83439c..bf6da83 100644
+--- a/src/lobject.js
++++ b/src/lobject.js
+@@ -56,13 +56,17 @@ const {
+ const ltable  = require('./ltable.js');
+ const {
+     LUA_COMPAT_FLOATSTRING,
++    LUA_INTEGER_BITS,
++    LUA_MAXINTEGER,
+     ldexp,
++    lua_int,
++    lua_integerarg,
+     lua_integer2str,
++    lua_intwrap,
+     lua_number2str
+ } = require('./luaconf.js');
+ const lvm     = require('./lvm.js');
+ const {
+-    MAX_INT,
+     luai_nummod,
+     lua_assert
+ } = require("./llimits.js");
+@@ -75,7 +79,7 @@ class TValue {
+ 
+     constructor(type, value) {
+         this.type = type;
+-        this.value = value;
++        this.value = type === LUA_TNUMINT ? lua_int(value) : value;
+     }
+ 
+     /* type tag of a TValue (bits 0-3 for tags + variant bits 4-5) */
+@@ -184,12 +188,12 @@ class TValue {
+ 
+     setivalue(x) {
+         this.type = LUA_TNUMINT;
+-        this.value = x;
++        this.value = lua_int(x);
+     }
+ 
+     chgivalue(x) {
+         lua_assert(this.type == LUA_TNUMINT);
+-        this.value = x;
++        this.value = lua_int(x);
+     }
+ 
+     setnilvalue() {
+@@ -531,12 +535,14 @@ const l_str2d = function(s) {
+     return end;
+ };
+ 
+-const MAXBY10  = Math.floor(MAX_INT / 10);
+-const MAXLASTD = MAX_INT % 10;
++const INT_TEN = lua_int(10);
++const INT_SIXTEEN = lua_int(16);
++const MAXBY10 = LUA_INTEGER_BITS === 64 ? LUA_MAXINTEGER / INT_TEN : Math.floor(LUA_MAXINTEGER / 10);
++const MAXLASTD = Number(LUA_MAXINTEGER % INT_TEN);
+ 
+ const l_str2int = function(s) {
+     let i = 0;
+-    let a = 0;
++    let a = lua_int(0);
+     let empty = true;
+     let neg;
+ 
+@@ -546,7 +552,7 @@ const l_str2int = function(s) {
+     if (s[i] === 48 /* ('0').charCodeAt(0) */ && (s[i+1] === 120 /* ('x').charCodeAt(0) */ || s[i+1] === 88 /* ('X').charCodeAt(0) */)) {  /* hex? */
+         i += 2;  /* skip '0x' */
+         for (; i < s.length && lisxdigit(s[i]); i++) {
+-            a = (a * 16 + luaO_hexavalue(s[i]))|0;
++            a = lua_intwrap(a * INT_SIXTEEN + lua_int(luaO_hexavalue(s[i])));
+             empty = false;
+         }
+     } else {  /* decimal */
+@@ -554,7 +560,7 @@ const l_str2int = function(s) {
+             let d = s[i] - 48 /* ('0').charCodeAt(0) */;
+             if (a >= MAXBY10 && (a > MAXBY10 || d > MAXLASTD + neg))  /* overflow? */
+                 return null;  /* do not accept it (as integer) */
+-            a = (a * 10 + d)|0;
++            a = a * INT_TEN + lua_int(d);
+             empty = false;
+         }
+     }
+@@ -562,7 +568,7 @@ const l_str2int = function(s) {
+     if (empty || (i !== s.length && s[i] !== 0)) return null;  /* something wrong in the numeral */
+     else {
+         return {
+-            n: (neg ? -a : a)|0,
++            n: lua_intwrap(neg ? -a : a),
+             i: i
+         };
+     }
+@@ -634,10 +640,10 @@ const luaO_pushvfstring = function(L, fmt, argp) {
+                 break;
+             }
+             case 100 /* ('d').charCodeAt(0) */:
++                pushstr(L, to_luastring(lua_integer2str(argp[a++])));
++                break;
+             case 73 /* ('I').charCodeAt(0) */:
+-                ldo.luaD_inctop(L);
+-                L.stack[L.top-1].setivalue(argp[a++]);
+-                luaO_tostring(L, L.stack[L.top-1]);
++                pushstr(L, to_luastring(lua_integer2str(lua_integerarg(argp[a++]))));
+                 break;
+             case 102 /* ('f').charCodeAt(0) */:
+                 ldo.luaD_inctop(L);
+@@ -660,6 +666,9 @@ const luaO_pushvfstring = function(L, fmt, argp) {
+                         case "number":  /* before check object as null is an object */
+                             pushstr(L, to_luastring("Number("+v+")"));
+                             break;
++                        case "bigint":
++                            pushstr(L, to_luastring("BigInt("+v+")"));
++                            break;
+                         case "string":  /* before check object as null is an object */
+                             pushstr(L, to_luastring("String("+JSON.stringify(v)+")"));
+                             break;
+@@ -735,8 +744,8 @@ const luaO_int2fb = function(x) {
+ 
+ const intarith = function(L, op, v1, v2) {
+     switch (op) {
+-        case LUA_OPADD:  return (v1 + v2)|0;
+-        case LUA_OPSUB:  return (v1 - v2)|0;
++        case LUA_OPADD:  return lua_intwrap(v1 + v2);
++        case LUA_OPSUB:  return lua_intwrap(v1 - v2);
+         case LUA_OPMUL:  return lvm.luaV_imul(v1, v2);
+         case LUA_OPMOD:  return lvm.luaV_mod(L, v1, v2);
+         case LUA_OPIDIV: return lvm.luaV_div(L, v1, v2);
+@@ -745,8 +754,8 @@ const intarith = function(L, op, v1, v2) {
+         case LUA_OPBXOR: return (v1 ^ v2);
+         case LUA_OPSHL:  return lvm.luaV_shiftl(v1, v2);
+         case LUA_OPSHR:  return lvm.luaV_shiftl(v1, -v2);
+-        case LUA_OPUNM:  return (0 - v1)|0;
+-        case LUA_OPBNOT: return (~0 ^ v1);
++        case LUA_OPUNM:  return lua_intwrap(-v1);
++        case LUA_OPBNOT: return ~v1;
+         default: lua_assert(0);
+     }
+ };
+diff --git a/src/loslib.js b/src/loslib.js
+index 2e7b90e..3ddcb1a 100644
+--- a/src/loslib.js
++++ b/src/loslib.js
+@@ -41,6 +41,8 @@ const {
+     luaL_optstring,
+     luaL_pushresult
+ } = require('./lauxlib.js');
++const { lua_inttocint } = require('./luaconf.js');
++const { MAX_INT } = require('./llimits.js');
+ const {
+     luastring_eq,
+     to_jsstring,
+@@ -89,7 +91,7 @@ const setallfields = function(L, time, utc) {
+     // setboolfield(L, "isdst", time.get);
+ };
+ 
+-const L_MAXDATEFIELD = (Number.MAX_SAFE_INTEGER / 2);
++const L_MAXDATEFIELD = Math.floor(MAX_INT / 2);
+ 
+ const getfield = function(L, key, d, delta) {
+     let t = lua_getfield(L, -1, to_luastring(key, true));  /* get field and its type */
+@@ -104,7 +106,7 @@ const getfield = function(L, key, d, delta) {
+     else {
+         if (!(-L_MAXDATEFIELD <= res && res <= L_MAXDATEFIELD))
+             return luaL_error(L, to_luastring("field '%s' is out-of-bound"), key);
+-        res -= delta;
++        res = Number(res) - delta;
+     }
+     lua_pop(L, 1);
+     return res;
+@@ -396,7 +398,9 @@ const checkoption = function(L, conv, i) {
+ 
+ const os_date = function(L) {
+     let s = luaL_optlstring(L, 1, "%c");
+-    let stm = lua_isnoneornil(L, 2) ? new Date() : new Date(l_checktime(L, 2) * 1000);
++    let stm = lua_isnoneornil(L, 2) ? new Date() : new Date(Number(l_checktime(L, 2)) * 1000);
++    if (isNaN(stm.getTime()))
++        return luaL_error(L, "time result cannot be represented in this installation");
+     let utc = false;
+     let i = 0;
+     if (s[i] === '!'.charCodeAt(0)) {  /* UTC? */
+@@ -432,6 +436,8 @@ const os_time = function(L) {
+             getfield(L, "min", 0, 0),
+             getfield(L, "sec", 0, 0)
+         );
++        if (isNaN(t.getTime()))
++            return luaL_error(L, "time result cannot be represented in this installation");
+         setallfields(L, t);
+     }
+ 
+@@ -440,15 +446,13 @@ const os_time = function(L) {
+ };
+ 
+ const l_checktime = function(L, arg) {
+-    let t = luaL_checkinteger(L, arg);
+-    // luaL_argcheck(L, t, arg, "time out-of-bounds");
+-    return t;
++    return luaL_checkinteger(L, arg);
+ };
+ 
+ const os_difftime = function(L) {
+     let t1 = l_checktime(L, 1);
+     let t2 = l_checktime(L, 2);
+-    lua_pushnumber(L, t1 - t2);
++    lua_pushnumber(L, Number(t1 - t2));
+     return 1;
+ };
+ 
+@@ -493,7 +497,7 @@ if (typeof process === "undefined") {
+         if (lua_isboolean(L, 1))
+             status = (lua_toboolean(L, 1) ? 0 : 1);
+         else
+-            status = luaL_optinteger(L, 1, 0);
++            status = lua_inttocint(luaL_optinteger(L, 1, 0));
+         if (lua_toboolean(L, 2))
+             lua_close(L);
+         if (L) process.exit(status);  /* 'if' to avoid warnings for unreachable 'return' */
+diff --git a/src/lstrlib.js b/src/lstrlib.js
+index e58b6fb..f5cca87 100644
+--- a/src/lstrlib.js
++++ b/src/lstrlib.js
+@@ -3,13 +3,18 @@
+ const { sprintf } = require('sprintf-js');
+ 
+ const {
+-    LUA_INTEGER_FMT,
++    LUA_INTEGER_BITS,
+     LUA_INTEGER_FRMLEN,
++    LUA_INTEGER_SIZE,
+     LUA_MININTEGER,
+     LUA_NUMBER_FMT,
+     LUA_NUMBER_FRMLEN,
+     frexp,
+-    lua_getlocaledecpoint
++    lua_getlocaledecpoint,
++    lua_int,
++    lua_integer2str,
++    lua_intunsigned,
++    lua_intwrap
+ } = require('./luaconf.js');
+ const {
+     LUA_TBOOLEAN,
+@@ -24,6 +29,7 @@ const {
+     lua_gettable,
+     lua_gettop,
+     lua_isinteger,
++    lua_isnoneornil,
+     lua_isstring,
+     lua_pop,
+     lua_pushcclosure,
+@@ -93,6 +99,8 @@ const LUA_MAXCAPTURES = 32;
+ 
+ // (sizeof(size_t) < sizeof(int) ? MAX_SIZET : (size_t)(INT_MAX))
+ const MAXSIZE = 2147483647;
++const INT_ZERO = lua_int(0);
++const INT_BYTE_MASK = lua_int(0xff);
+ 
+ /* Give natural (i.e. strings end at the first \0) length of a string represented by an array of bytes */
+ const strlen = function(s) {
+@@ -102,6 +110,7 @@ const strlen = function(s) {
+ 
+ /* translate a relative string position: negative means back from end */
+ const posrelat = function(pos, len) {
++    pos = Number(pos);  /* only positions within a JS string are used as offsets */
+     if (pos >= 0) return pos;
+     else if (0 - pos > len) return 0;
+     else return len + pos + 1;
+@@ -131,8 +140,8 @@ const str_char = function(L) {
+     let p = luaL_buffinitsize(L, b, n);
+     for (let i = 1; i <= n; i++) {
+         let c = luaL_checkinteger(L, i);
+-        luaL_argcheck(L, c >= 0 && c <= 255, "value out of range"); // Strings are 8-bit clean
+-        p[i-1] = c;
++        luaL_argcheck(L, c >= 0 && c <= 255, i, "value out of range");
++        p[i-1] = Number(c);
+     }
+     luaL_pushresultsize(b, n);
+     return 1;
+@@ -279,10 +288,10 @@ const addliteral = function(L, b, arg) {
+                 checkdp(buff);  /* ensure it uses a dot */
+             } else {  /* integers */
+                 let n = lua_tointeger(L, arg);
+-                let format = (n === LUA_MININTEGER)  /* corner case? */
+-                    ? "0x%" + LUA_INTEGER_FRMLEN + "x"  /* use hexa */
+-                    : LUA_INTEGER_FMT;  /* else use default format */
+-                buff = to_luastring(sprintf(format, n));
++                /* The decimal magnitude of mininteger would parse as a float. */
++                buff = to_luastring(n === LUA_MININTEGER
++                    ? "0x" + lua_intunsigned(n).toString(16)
++                    : lua_integer2str(n));
+             }
+             luaL_addstring(b, buff);
+             break;
+@@ -331,6 +340,46 @@ const addlenmod = function(form, lenmod) {
+     // form[l + lm] = 0;
+ };
+ 
++/* sprintf-js coerces integers to JS numbers. Format Lua integers directly. */
++const addinteger = function(b, form, n) {
++    const [, flags, widthText, precisionText, spec] =
++        /^%([-+ #0]*)([0-9]*)(?:\.([0-9]*))?([cdiouxX])$/.exec(String.fromCharCode(...form));
++    const width = Number(widthText);
++    const left = flags.includes("-");
++    if (spec === "c") {
++        let char = String.fromCharCode(Number(n & INT_BYTE_MASK));
++        let padding = " ".repeat(Math.max(0, width - 1));
++        let str = left ? char + padding : padding + char;
++        for (let i = 0; i < str.length; i++)
++            luaL_addchar(b, str.charCodeAt(i));
++        return;
++    }
++
++    const signed = spec === "d" || spec === "i";
++    const base = spec === "o" ? 8 : spec === "x" || spec === "X" ? 16 : 10;
++    const value = signed ? (n < 0 ? -n : n) : lua_intunsigned(n);
++    const precision = precisionText === undefined ? 1 : Number(precisionText);
++    let digits = value === INT_ZERO && precision === 0 ? "" : value.toString(base);
++    if (spec === "X") digits = digits.toUpperCase();
++    digits = "0".repeat(Math.max(0, precision - digits.length)) + digits;
++
++    let prefix = "";
++    if (signed)
++        prefix = n < 0 ? "-" : flags.includes("+") ? "+" : flags.includes(" ") ? " " : "";
++    else if (flags.includes("#")) {
++        if (base === 8 && digits[0] !== "0") prefix = "0";
++        if (base === 16 && n !== INT_ZERO) prefix = "0" + spec;
++    }
++
++    const pad = Math.max(0, width - prefix.length - digits.length);
++    let str;
++    if (left) str = prefix + digits + " ".repeat(pad);
++    else if (precisionText === undefined && flags.includes("0"))
++        str = prefix + "0".repeat(pad) + digits;
++    else str = " ".repeat(pad) + prefix + digits;
++    luaL_addstring(b, to_luastring(str));
++};
++
+ const str_format = function(L) {
+     let top = lua_gettop(L);
+     let arg = 1;
+@@ -349,16 +398,9 @@ const str_format = function(L) {
+                 luaL_argerror(L, arg, to_luastring("no value"));
+             i = scanformat(L, strfrmt, i, form);
+             switch (String.fromCharCode(strfrmt[i++])) {
+-                case 'c': {
+-                    // sprintf(String.fromCharCode(...form), luaL_checkinteger(L, arg));
+-                    luaL_addchar(b, luaL_checkinteger(L, arg));
+-                    break;
+-                }
+-                case 'd': case 'i':
++                case 'c': case 'd': case 'i':
+                 case 'o': case 'u': case 'x': case 'X': {
+-                    let n = luaL_checkinteger(L, arg);
+-                    addlenmod(form, to_luastring(LUA_INTEGER_FRMLEN, true));
+-                    luaL_addstring(b, to_luastring(sprintf(String.fromCharCode(...form), n)));
++                    addinteger(b, form, luaL_checkinteger(L, arg));
+                     break;
+                 }
+                 case 'a': case 'A': {
+@@ -410,13 +452,16 @@ const LUAL_PACKPADBYTE = 0x00;
+ /* maximum size for the binary representation of an integer */
+ const MAXINTSIZE = 16;
+ 
+-const SZINT = 4; // Size of lua_Integer
++/* Native lua_Integer, long and size_t sizes in the configured layout. */
++const SZINT = LUA_INTEGER_SIZE;
+ 
+ /* number of bits in a character */
+ const NB = 8;
+ 
+ /* mask for one character (NB 1's) */
+ const MC = ((1 << NB) - 1);
++const INT_BYTE_BASE = lua_int(MC + 1);
++const INT_BYTE_BITS = lua_int(NB);
+ 
+ const MAXALIGN = 8;
+ 
+@@ -482,17 +527,17 @@ const getoption = function(h, fmt) {
+         case 66  /*'B'*/: r.size = 1; r.opt = Kuint;  return r;
+         case 104 /*'h'*/: r.size = 2; r.opt = Kint;   return r; // sizeof(short): 2
+         case 72  /*'H'*/: r.size = 2; r.opt = Kuint;  return r;
+-        case 108 /*'l'*/: r.size = 4; r.opt = Kint;   return r; // sizeof(long): 4
+-        case 76  /*'L'*/: r.size = 4; r.opt = Kuint;  return r;
+-        case 106 /*'j'*/: r.size = 4; r.opt = Kint;   return r; // sizeof(lua_Integer): 4
+-        case 74  /*'J'*/: r.size = 4; r.opt = Kuint;  return r;
+-        case 84  /*'T'*/: r.size = 4; r.opt = Kuint;  return r; // sizeof(size_t): 4
++        case 108 /*'l'*/: r.size = SZINT; r.opt = Kint;   return r;
++        case 76  /*'L'*/: r.size = SZINT; r.opt = Kuint;  return r;
++        case 106 /*'j'*/: r.size = SZINT; r.opt = Kint;   return r;
++        case 74  /*'J'*/: r.size = SZINT; r.opt = Kuint;  return r;
++        case 84  /*'T'*/: r.size = SZINT; r.opt = Kuint;  return r;
+         case 102 /*'f'*/: r.size = 4; r.opt = Kfloat; return r; // sizeof(float): 4
+         case 100 /*'d'*/: r.size = 8; r.opt = Kfloat; return r; // sizeof(double): 8
+         case 110 /*'n'*/: r.size = 8; r.opt = Kfloat; return r; // sizeof(lua_Number): 8
+         case 105 /*'i'*/: r.size = getnumlimit(h, fmt, 4); r.opt = Kint;    return r; // sizeof(int): 4
+         case 73  /*'I'*/: r.size = getnumlimit(h, fmt, 4); r.opt = Kuint;   return r;
+-        case 115 /*'s'*/: r.size = getnumlimit(h, fmt, 4); r.opt = Kstring; return r;
++        case 115 /*'s'*/: r.size = getnumlimit(h, fmt, SZINT); r.opt = Kstring; return r;
+         case 99  /*'c'*/: {
+             r.size = getnum(fmt, -1);
+             if (r.size === -1)
+@@ -565,15 +610,14 @@ const getdetails = function(h, totalsize, fmt) {
+ */
+ const packint = function(b, n, islittle, size, neg) {
+     let buff = luaL_prepbuffsize(b, size);
+-    buff[islittle ? 0 : size - 1] = n & MC;  /* first byte */
+-    for (let i = 1; i < size; i++) {
+-        n >>= NB;
+-        buff[islittle ? i : size - 1 - i] = n & MC;
+-    }
+-    if (neg && size > SZINT) {  /* negative number need sign extension? */
+-        for (let i = SZINT; i < size; i++)  /* correct extra bytes */
+-            buff[islittle ? i : size - 1 - i] = MC;
++    let limit = Math.min(size, SZINT);
++    n = lua_intunsigned(n);
++    for (let i = 0; i < limit; i++) {
++        buff[islittle ? i : size - 1 - i] = Number(n & INT_BYTE_MASK);
++        n = LUA_INTEGER_BITS === 64 ? n >> INT_BYTE_BITS : n >>> NB;
+     }
++    for (let i = limit; i < size; i++)
++        buff[islittle ? i : size - 1 - i] = neg ? MC : 0;
+     luaL_addsize(b, size);  /* add result to buffer */
+ };
+ 
+@@ -601,17 +645,17 @@ const str_pack = function(L) {
+             case Kint: {  /* signed integers */
+                 let n = luaL_checkinteger(L, arg);
+                 if (size < SZINT) {  /* need overflow check? */
+-                    let lim = 1 << (size * 8) - 1;
++                    let lim = Math.pow(2, size * NB - 1);
+                     luaL_argcheck(L, -lim <= n && n < lim, arg, "integer overflow");
+                 }
+                 packint(b, n, h.islittle, size, n < 0);
+                 break;
+             }
+             case Kuint: {  /* unsigned integers */
+-                let n = luaL_checkinteger(L, arg);
++                let n = lua_intunsigned(luaL_checkinteger(L, arg));
+                 if (size < SZINT)
+-                    luaL_argcheck(L, (n>>>0) < (1 << (size * NB)), arg, "unsigned overflow");
+-                packint(b, n>>>0, h.islittle, size, false);
++                    luaL_argcheck(L, n < Math.pow(2, size * NB), arg, "unsigned overflow");
++                packint(b, n, h.islittle, size, false);
+                 break;
+             }
+             case Kfloat: {  /* floating-point options */
+@@ -636,9 +680,9 @@ const str_pack = function(L) {
+                 let s = luaL_checkstring(L, arg);
+                 let len = s.length;
+                 luaL_argcheck(L,
+-                    size >= 4 /* sizeof(size_t) */ || len < (1 << (size * NB)),
++                    size >= SZINT || len < Math.pow(2, size * NB),
+                     arg, "string length does not fit in given size");
+-                packint(b, len, h.islittle, size, 0);  /* pack length */
++                packint(b, lua_int(len), h.islittle, size, false);
+                 luaL_addlstring(b, s, len);
+                 totalsize += len;
+                 break;
+@@ -703,10 +747,10 @@ const str_upper = function(L) {
+ const str_rep = function(L) {
+     let s = luaL_checkstring(L, 1);
+     let l = s.length;
+-    let n = luaL_checkinteger(L, 2);
++    let n = Number(luaL_checkinteger(L, 2));
+     let sep = luaL_optstring(L, 3, "");
+     let lsep = sep.length;
+-    if (n <= 0) lua_pushliteral(L, "");
++    if (n <= 0 || (l === 0 && lsep === 0)) lua_pushliteral(L, "");
+     else if (l + lsep < l || l + lsep > MAXSIZE / n)  /* may overflow? */
+         return luaL_error(L, to_luastring("resulting string too large"));
+     else {
+@@ -732,7 +776,7 @@ const str_byte = function(L) {
+     let s = luaL_checkstring(L, 1);
+     let l = s.length;
+     let posi = posrelat(luaL_optinteger(L, 2, 1), l);
+-    let pose = posrelat(luaL_optinteger(L, 3, posi), l);
++    let pose = lua_isnoneornil(L, 3) ? posi : posrelat(luaL_checkinteger(L, 3), l);
+ 
+     if (posi < 1) posi = 1;
+     if (pose > l) pose = l;
+@@ -783,23 +827,19 @@ const str_packsize = function(L) {
+ ** overflow.
+ */
+ const unpackint = function(L, str, islittle, size, issigned) {
+-    let res = 0;
+-    let limit = size <= SZINT ? size : SZINT;
+-    for (let i = limit - 1; i >= 0; i--) {
+-        res <<= NB;
+-        res |= str[islittle ? i : size - 1 - i];
++    let res = INT_ZERO;
++    let limit = Math.min(size, SZINT);
++    for (let i = limit - 1; i >= 0; i--)
++        res = res * INT_BYTE_BASE + lua_int(str[islittle ? i : size - 1 - i]);
++    if (size < SZINT && issigned) {  /* sign-extend a narrow integer */
++        let sign = lua_int(Math.pow(2, size * NB - 1));
++        if (res >= sign) res -= sign + sign;
+     }
+-    if (size < SZINT) {  /* real size smaller than lua_Integer? */
+-        if (issigned) {  /* needs sign extension? */
+-            let mask = 1 << (size * NB - 1);
+-            res = ((res ^ mask) - mask);  /* do sign extension */
+-        }
+-    } else if (size > SZINT) {  /* must check unread bytes */
+-        let mask = !issigned || res >= 0 ? 0 : MC;
+-        for (let i = limit; i < size; i++) {
+-            if (str[islittle ? i : size - 1 - i] !== mask)
+-                luaL_error(L, to_luastring("%d-byte integer does not fit into Lua Integer"), size);
+-        }
++    res = lua_intwrap(res);
++    let mask = issigned && res < 0 ? MC : 0;
++    for (let i = limit; i < size; i++) {
++        if (str[islittle ? i : size - 1 - i] !== mask)
++            luaL_error(L, to_luastring("%d-byte integer does not fit into Lua Integer"), size);
+     }
+     return res;
+ };
+@@ -854,8 +894,9 @@ const str_unpack = function(L) {
+                 break;
+             }
+             case Kstring: {
+-                let len = unpackint(L, data.subarray(pos), h.islittle, size, 0);
+-                luaL_argcheck(L, pos + len + size <= ld, 2, "data string too short");
++                let len = lua_intunsigned(unpackint(L, data.subarray(pos), h.islittle, size, false));
++                luaL_argcheck(L, len <= ld - pos - size, 2, "data string too short");
++                len = Number(len);
+                 lua_pushstring(L, data.subarray(pos + size, pos + size + len));
+                 pos += len;  /* skip string */
+                 break;
+diff --git a/src/ltable.js b/src/ltable.js
+index fdc34bf..7adcbfc 100644
+--- a/src/ltable.js
++++ b/src/ltable.js
+@@ -19,7 +19,9 @@ const {
+     to_luastring
+ } = require('./defs.js');
+ const {
+-    LUA_MAXINTEGER
++    LUA_MAXINTEGER,
++    lua_int,
++    lua_numbertointeger
+ } = require('./luaconf.js');
+ const { lua_assert } = require('./llimits.js');
+ const ldebug  = require('./ldebug.js');
+@@ -47,11 +49,13 @@ const table_hash = function(L, key) {
+     switch(key.type) {
+         case LUA_TNIL:
+             return ldebug.luaG_runerror(L, to_luastring("table index is nil", true));
+-        case LUA_TNUMFLT:
++        case LUA_TNUMFLT: {
+             if (isNaN(key.value))
+                 return ldebug.luaG_runerror(L, to_luastring("table index is NaN", true));
+-            /* fall through */
+-        case LUA_TNUMINT: /* takes advantage of floats and integers being same in JS */
++            let integer = lua_numbertointeger(key.value);
++            return integer === false ? key.value : integer;
++        }
++        case LUA_TNUMINT:
+         case LUA_TBOOLEAN:
+         case LUA_TTABLE:
+         case LUA_TLCL:
+@@ -74,6 +78,8 @@ const table_hash = function(L, key) {
+                     /* possible conflict with LUA_TNUMBER.
+                        turn into string and prefix with "#" to avoid clash with other strings */
+                     return "#" + v;
++                case "bigint":
++                    return "!" + v;
+                 case "boolean":
+                     /* possible conflict with LUA_TBOOLEAN. use strings ?true and ?false instead */
+                     return v?"?true":"?false";
+@@ -172,8 +178,7 @@ const getgeneric = function(t, hash) {
+ };
+ 
+ const luaH_getint = function(t, key) {
+-    lua_assert(typeof key == "number" && (key|0) === key);
+-    return getgeneric(t, key);
++    return getgeneric(t, lua_int(key));
+ };
+ 
+ const luaH_getstr = function(t, key) {
+@@ -189,8 +194,8 @@ const luaH_get = function(L, t, key) {
+ };
+ 
+ const luaH_setint = function(t, key, value) {
+-    lua_assert(typeof key == "number" && (key|0) === key && value instanceof lobject.TValue);
+-    let hash = key; /* table_hash known result */
++    lua_assert(value instanceof lobject.TValue);
++    let hash = lua_int(key);
+     if (value.ttisnil()) {
+         mark_dead(t, hash);
+         return;
+@@ -200,7 +205,7 @@ const luaH_setint = function(t, key, value) {
+         let tv = e.value;
+         tv.setfrom(value);
+     } else {
+-        let k = new lobject.TValue(LUA_TNUMINT, key);
++        let k = new lobject.TValue(LUA_TNUMINT, hash);
+         let v = new lobject.TValue(value.type, value.value);
+         add(t, hash, k, v);
+     }
+@@ -218,19 +223,16 @@ const luaH_setfrom = function(L, t, key, value) {
+     if (e) {
+         e.value.setfrom(value);
+     } else {
+-        let k;
+-        let kv = key.value;
+-        if ((key.ttisfloat() && (kv|0) === kv)) { /* does index fit in an integer? */
+-            /* insert it as an integer */
+-            k = new lobject.TValue(LUA_TNUMINT, kv);
+-        } else {
+-            k = new lobject.TValue(key.type, kv);
+-        }
++        let integer = key.ttisfloat() ? lua_numbertointeger(key.value) : false;
++        let k = integer !== false ? new lobject.TValue(LUA_TNUMINT, integer)
++            : new lobject.TValue(key.type, key.value);
+         let v = new lobject.TValue(value.type, value.value);
+         add(t, hash, k, v);
+     }
+ };
+ 
++const MAX_TABLE_LENGTH = Math.min(Number(LUA_MAXINTEGER), Number.MAX_SAFE_INTEGER);
++
+ /*
+ ** Try to find a boundary in table 't'. A 'boundary' is an integer index
+ ** such that t[i] is non-nil and t[i+1] is nil (and 0 if t[1] is nil).
+@@ -241,7 +243,7 @@ const luaH_getn = function(t) {
+     /* find 'i' and 'j' such that i is present and j is not */
+     while (!(luaH_getint(t, j).ttisnil())) {
+         i = j;
+-        if (j > LUA_MAXINTEGER / 2) {  /* overflow? */
++        if (j > MAX_TABLE_LENGTH / 2) {  /* overflow or loss of precision? */
+             /* table was built with bad purposes: resort to linear search */
+             i = 1;
+             while (!luaH_getint(t, i).ttisnil()) i++;
+@@ -251,7 +253,7 @@ const luaH_getn = function(t) {
+     }
+     /* now do a binary search between them */
+     while (j - i > 1) {
+-        let m = Math.floor((i+j)/2);
++        let m = i + Math.floor((j-i)/2);
+         if (luaH_getint(t, m).ttisnil()) j = m;
+         else i = m;
+     }
+diff --git a/src/ltablib.js b/src/ltablib.js
+index 0a1d951..690d411 100644
+--- a/src/ltablib.js
++++ b/src/ltablib.js
+@@ -1,6 +1,7 @@
+ "use strict";
+ 
+-const { LUA_MAXINTEGER } = require('./luaconf.js');
++const { LUA_MAXINTEGER, lua_int, lua_intwrap } = require('./luaconf.js');
++const { MAX_INT } = require('./llimits.js');
+ const {
+     LUA_OPEQ,
+     LUA_OPLT,
+@@ -41,7 +42,6 @@ const {
+     luaL_error,
+     luaL_len,
+     luaL_newlib,
+-    luaL_opt,
+     luaL_optinteger,
+     luaL_optlstring,
+     luaL_pushresult,
+@@ -50,6 +50,9 @@ const {
+ const lualib = require('./lualib.js');
+ const { to_luastring } = require("./fengaricore.js");
+ 
++const INT_ZERO = lua_int(0);
++const INT_ONE = lua_int(1);
++
+ /*
+ ** Operations that an object must define to mimic a table
+ ** (some functions only need some of them)
+@@ -90,14 +93,14 @@ const aux_getn = function(L, n, w) {
+ const addfield = function(L, b, i) {
+     lua_geti(L, 1, i);
+     if (!lua_isstring(L, -1))
+-        luaL_error(L, to_luastring("invalid value (%s) at index %d in table for 'concat'"),
++        luaL_error(L, to_luastring("invalid value (%s) at index %I in table for 'concat'"),
+             luaL_typename(L, -1), i);
+ 
+     luaL_addvalue(b);
+ };
+ 
+ const tinsert = function(L) {
+-    let e = aux_getn(L, 1, TAB_RW) + 1;  /* first empty element */
++    let e = lua_intwrap(aux_getn(L, 1, TAB_RW) + INT_ONE);  /* first empty element */
+     let pos;
+     switch (lua_gettop(L)) {
+         case 2:
+@@ -107,7 +110,7 @@ const tinsert = function(L) {
+             pos = luaL_checkinteger(L, 2);  /* 2nd argument is the position */
+             luaL_argcheck(L, 1 <= pos && pos <= e, 2, "position out of bounds");
+             for (let i = e; i > pos; i--) {  /* move up elements */
+-                lua_geti(L, 1, i - 1);
++                lua_geti(L, 1, i - INT_ONE);
+                 lua_seti(L, 1, i);  /* t[i] = t[i - 1] */
+             }
+             break;
+@@ -125,10 +128,10 @@ const tremove = function(L) {
+     let size = aux_getn(L, 1, TAB_RW);
+     let pos = luaL_optinteger(L, 2, size);
+     if (pos !== size)  /* validate 'pos' if given */
+-        luaL_argcheck(L, 1 <= pos && pos <= size + 1, 1, "position out of bounds");
++        luaL_argcheck(L, 1 <= pos && pos <= lua_intwrap(size + INT_ONE), 1, "position out of bounds");
+     lua_geti(L, 1, pos);  /* result = t[pos] */
+     for (; pos < size; pos++) {
+-        lua_geti(L, 1, pos + 1);
++        lua_geti(L, 1, pos + INT_ONE);
+         lua_seti(L, 1, pos);  /* t[pos] = t[pos + 1] */
+     }
+     lua_pushnil(L);
+@@ -151,16 +154,16 @@ const tmove = function(L) {
+     checktab(L, tt, TAB_W);
+     if (e >= f) {  /* otherwise, nothing to move */
+         luaL_argcheck(L, f > 0 || e < LUA_MAXINTEGER + f, 3, "too many elements to move");
+-        let n = e - f + 1;  /* number of elements to move */
+-        luaL_argcheck(L, t <= LUA_MAXINTEGER - n + 1, 4, "destination wrap around");
++        let n = e - f + INT_ONE;  /* number of elements to move */
++        luaL_argcheck(L, t <= LUA_MAXINTEGER - n + INT_ONE, 4, "destination wrap around");
+ 
+         if (t > e || t <= f || (tt !== 1 && lua_compare(L, 1, tt, LUA_OPEQ) !== 1)) {
+-            for (let i = 0; i < n; i++) {
++            for (let i = INT_ZERO; i < n; i++) {
+                 lua_geti(L, 1, f + i);
+                 lua_seti(L, tt, t + i);
+             }
+         } else {
+-            for (let i = n - 1; i >= 0; i--) {
++            for (let i = n - INT_ONE; i >= 0; i--) {
+                 lua_geti(L, 1, f + i);
+                 lua_seti(L, tt, t + i);
+             }
+@@ -207,10 +210,10 @@ const pack = function(L) {
+ 
+ const unpack = function(L) {
+     let i = luaL_optinteger(L, 2, 1);
+-    let e = luaL_opt(L, luaL_checkinteger, 3, luaL_len(L, 1));
++    let e = lua_isnoneornil(L, 3) ? luaL_len(L, 1) : luaL_checkinteger(L, 3);
+     if (i > e) return 0;  /* empty range */
+-    let n = e - i;  /* number of elements minus 1 (avoid overflows) */
+-    if (n >= Number.MAX_SAFE_INTEGER || !lua_checkstack(L, ++n))
++    let n = Number(e - i) + 1;  /* checked against the C int limit below */
++    if (n > MAX_INT || !lua_checkstack(L, n))
+         return luaL_error(L, to_luastring("too many results to unpack"));
+     for (; i < e; i++)  /* push arg[i..e - 1] (to avoid overflows) */
+         lua_geti(L, 1, i);
+@@ -335,11 +338,11 @@ const auxsort = function(L, lo, up, rnd) {
+ const sort = function(L) {
+     let n = aux_getn(L, 1, TAB_RW);
+     if (n > 1) {  /* non-trivial interval? */
+-        luaL_argcheck(L, n < LUA_MAXINTEGER, 1, "array too big");
++        luaL_argcheck(L, n < MAX_INT, 1, "array too big");
+         if (!lua_isnoneornil(L, 2))  /* is there a 2nd argument? */
+             luaL_checktype(L, 2, LUA_TFUNCTION);  /* must be a function */
+         lua_settop(L, 2);  /* make sure there are two arguments */
+-        auxsort(L, 1, n, 0);
++        auxsort(L, 1, Number(n), 0);
+     }
+     return 0;
+ };
+diff --git a/src/luaconf.js b/src/luaconf.js
+index 5fb91cd..6fb24fc 100644
+--- a/src/luaconf.js
++++ b/src/luaconf.js
+@@ -128,8 +128,31 @@ if (typeof process === "undefined") {
+ */
+ const LUA_COMPAT_FLOATSTRING = conf.LUA_COMPAT_FLOATSTRING || false;
+ 
+-const LUA_MAXINTEGER = 2147483647;
+-const LUA_MININTEGER = -2147483648;
++const LUA_INTEGER_BITS = conf.LUA_INTEGER_BITS === undefined ? 32 : conf.LUA_INTEGER_BITS;
++if (LUA_INTEGER_BITS !== 32 && LUA_INTEGER_BITS !== 64)
++    throw RangeError("LUA_INTEGER_BITS must be 32 or 64");
++
++const LUA_INTEGER_SIZE = LUA_INTEGER_BITS / 8;
++const LUA_MAXINTEGER = LUA_INTEGER_BITS === 64 ? BigInt("9223372036854775807") : 2147483647;
++const LUA_MININTEGER = LUA_INTEGER_BITS === 64 ? BigInt("-9223372036854775808") : -2147483648;
++
++/* Convert a known integral value to the configured representation. */
++const lua_int = LUA_INTEGER_BITS === 64 ? BigInt : n => n;
++const lua_intwrap = LUA_INTEGER_BITS === 64 ? n => BigInt.asIntN(LUA_INTEGER_BITS, n) : n => n | 0;
++const lua_intunsigned = LUA_INTEGER_BITS === 64 ? n => BigInt.asUintN(LUA_INTEGER_BITS, n) : n => n >>> 0;
++const lua_inttocint = LUA_INTEGER_BITS === 64 ? n => Number(BigInt.asIntN(32, lua_int(n))) : n => n;
++
++/* Validate Lua integer arguments supplied by JavaScript callers. */
++const lua_integerarg = function(n) {
++    if (LUA_INTEGER_BITS === 64) {
++        if (Number.isSafeInteger(n) ||
++            (typeof n === "bigint" && n >= LUA_MININTEGER && n <= LUA_MAXINTEGER))
++            return lua_int(n);
++    } else if (typeof n === "number" && (n | 0) === n) {
++        return n;
++    }
++    throw TypeError("invalid argument");
++};
+ 
+ /*
+ @@ LUAI_MAXSTACK limits the size of the Lua stack.
+@@ -154,8 +177,10 @@ const lua_number2str = function(n) {
+     return String(Number(n.toPrecision(14))); /* should match behaviour of LUA_NUMBER_FMT */
+ };
+ 
++const NUMBER_MININTEGER = Number(LUA_MININTEGER);
+ const lua_numbertointeger = function(n) {
+-    return n >= LUA_MININTEGER && n < -LUA_MININTEGER ? n : false;
++    return Number.isInteger(n) && n >= NUMBER_MININTEGER && n < -NUMBER_MININTEGER
++        ? lua_int(n) : false;
+ };
+ 
+ const LUA_INTEGER_FRMLEN = "";
+@@ -203,8 +228,10 @@ const ldexp = function(mantissa, exponent) {
+ module.exports.LUAI_MAXSTACK          = LUAI_MAXSTACK;
+ module.exports.LUA_COMPAT_FLOATSTRING = LUA_COMPAT_FLOATSTRING;
+ module.exports.LUA_IDSIZE             = LUA_IDSIZE;
++module.exports.LUA_INTEGER_BITS       = LUA_INTEGER_BITS;
+ module.exports.LUA_INTEGER_FMT        = LUA_INTEGER_FMT;
+ module.exports.LUA_INTEGER_FRMLEN     = LUA_INTEGER_FRMLEN;
++module.exports.LUA_INTEGER_SIZE       = LUA_INTEGER_SIZE;
+ module.exports.LUA_MAXINTEGER         = LUA_MAXINTEGER;
+ module.exports.LUA_MININTEGER         = LUA_MININTEGER;
+ module.exports.LUA_NUMBER_FMT         = LUA_NUMBER_FMT;
+@@ -213,6 +240,11 @@ module.exports.LUAL_BUFFERSIZE        = LUAL_BUFFERSIZE;
+ module.exports.frexp                  = frexp;
+ module.exports.ldexp                  = ldexp;
+ module.exports.lua_getlocaledecpoint  = lua_getlocaledecpoint;
++module.exports.lua_int                = lua_int;
++module.exports.lua_integerarg         = lua_integerarg;
+ module.exports.lua_integer2str        = lua_integer2str;
++module.exports.lua_inttocint          = lua_inttocint;
++module.exports.lua_intunsigned        = lua_intunsigned;
++module.exports.lua_intwrap            = lua_intwrap;
+ module.exports.lua_number2str         = lua_number2str;
+ module.exports.lua_numbertointeger    = lua_numbertointeger;
+diff --git a/src/lundump.js b/src/lundump.js
+index 807d8be..014399c 100644
+--- a/src/lundump.js
++++ b/src/lundump.js
+@@ -33,7 +33,8 @@ const {
+     SIZE_C,
+     SIZE_OP
+ } = require('./lopcodes.js');
+-const { lua_assert } = require("./llimits.js");
++const { MAX_INT, lua_assert } = require("./llimits.js");
++const { LUA_INTEGER_SIZE, lua_int } = require('./luaconf.js');
+ const { luaS_bless } = require('./lstring.js');
+ const {
+     luaZ_read,
+@@ -45,12 +46,6 @@ let LUAC_DATA = [0x19, 0x93, 13, 10, 0x1a, 10];
+ class BytecodeParser {
+ 
+     constructor(L, Z, name) {
+-        this.intSize = 4;
+-        this.size_tSize = 4;
+-        this.instructionSize = 4;
+-        this.integerSize = 4;
+-        this.numberSize = 8;
+-
+         lua_assert(Z instanceof ZIO, "BytecodeParser only operates on a ZIO");
+         lua_assert(is_luastring(name));
+ 
+@@ -65,9 +60,7 @@ class BytecodeParser {
+         this.Z = Z;
+ 
+         // Used to do buffer to number conversions
+-        this.arraybuffer = new ArrayBuffer(
+-            Math.max(this.intSize, this.size_tSize, this.instructionSize, this.integerSize, this.numberSize)
+-        );
++        this.arraybuffer = new ArrayBuffer(8);  /* largest supported scalar */
+         this.dv = new DataView(this.arraybuffer);
+         this.u8 = new Uint8Array(this.arraybuffer);
+     }
+@@ -100,11 +93,18 @@ class BytecodeParser {
+     LoadInteger() {
+         if (luaZ_read(this.Z, this.u8, 0, this.integerSize) !== 0)
+             this.error("truncated");
+-        return this.dv.getInt32(0, true);
++        return this.integerSize === 8 ? this.dv.getBigInt64(0, true)
++            : lua_int(this.dv.getInt32(0, true));
+     }
+ 
+     LoadSize_t() {
+-        return this.LoadInteger();
++        if (luaZ_read(this.Z, this.u8, 0, this.size_tSize) !== 0)
++            this.error("truncated");
++        let size = this.size_tSize === 8 ? this.dv.getBigUint64(0, true)
++            : this.dv.getUint32(0, true);
++        if (size > MAX_INT)
++            this.error("string size overflow in");
++        return Number(size);
+     }
+ 
+     LoadString() {
+@@ -251,13 +251,16 @@ class BytecodeParser {
+         this.integerSize     = this.LoadByte();
+         this.numberSize      = this.LoadByte();
+ 
++        /* The length and integer fields are independent. Keep reading legacy widths. */
+         this.checksize(this.intSize, 4, "int");
+-        this.checksize(this.size_tSize, 4, "size_t");
++        if (this.size_tSize !== LUA_INTEGER_SIZE)
++            this.checksize(this.size_tSize, 4, "size_t");
+         this.checksize(this.instructionSize, 4, "instruction");
+-        this.checksize(this.integerSize, 4, "integer");
++        if (this.integerSize !== LUA_INTEGER_SIZE)
++            this.checksize(this.integerSize, 4, "integer");
+         this.checksize(this.numberSize, 8, "number");
+ 
+-        if (this.LoadInteger() !== 0x5678)
++        if (this.LoadInteger() !== lua_int(0x5678))
+             this.error("endianness mismatch in");
+ 
+         if (this.LoadNumber() !== 370.5)
+diff --git a/src/lutf8lib.js b/src/lutf8lib.js
+index d3dc3a2..bb100c4 100644
+--- a/src/lutf8lib.js
++++ b/src/lutf8lib.js
+@@ -2,6 +2,7 @@
+ 
+ const {
+     lua_gettop,
++    lua_isnoneornil,
+     lua_pushcfunction,
+     lua_pushfstring,
+     lua_pushinteger,
+@@ -24,12 +25,15 @@ const {
+     luaL_optinteger,
+     luaL_pushresult
+ } = require('./lauxlib.js');
++const { lua_int, lua_intwrap } = require('./luaconf.js');
+ const {
+     luastring_of,
+     to_luastring
+ } = require("./fengaricore.js");
+ 
+ const MAXUNICODE = 0x10FFFF;
++const INT_ZERO = lua_int(0);
++const INT_ONE = lua_int(1);
+ 
+ const iscont = function(p) {
+     let c = p & 0xC0;
+@@ -38,6 +42,7 @@ const iscont = function(p) {
+ 
+ /* translate a relative string position: negative means back from end */
+ const u_posrelat = function(pos, len) {
++    pos = Number(pos);  /* only positions within a JS string are used as offsets */
+     if (pos >= 0) return pos;
+     else if (0 - pos > len) return 0;
+     else return len + pos + 1;
+@@ -106,7 +111,7 @@ const p_U = to_luastring("%U");
+ const pushutfchar = function(L, arg) {
+     let code = luaL_checkinteger(L, arg);
+     luaL_argcheck(L, 0 <= code && code <= MAXUNICODE, arg, "value out of range");
+-    lua_pushfstring(L, p_U, code);
++    lua_pushfstring(L, p_U, Number(code));
+ };
+ 
+ /*
+@@ -140,7 +145,7 @@ const byteoffset = function(L) {
+ 
+     luaL_argcheck(L, 1 <= posi && --posi <= s.length, 3, "position out of range");
+ 
+-    if (n === 0) {
++    if (n === INT_ZERO) {
+         /* find beginning of current byte sequence */
+         while (posi > 0 && iscont(s[posi])) posi--;
+     } else {
+@@ -165,7 +170,7 @@ const byteoffset = function(L) {
+         }
+     }
+ 
+-    if (n === 0)  /* did it find given character? */
++    if (n === INT_ZERO)  /* did it find given character? */
+         lua_pushinteger(L, posi + 1);
+     else  /* no such character */
+         lua_pushnil(L);
+@@ -180,7 +185,7 @@ const byteoffset = function(L) {
+ const codepoint = function(L) {
+     let s = luaL_checkstring(L, 1);
+     let posi = u_posrelat(luaL_optinteger(L, 2, 1), s.length);
+-    let pose = u_posrelat(luaL_optinteger(L, 3, posi), s.length);
++    let pose = lua_isnoneornil(L, 3) ? posi : u_posrelat(luaL_checkinteger(L, 3), s.length);
+ 
+     luaL_argcheck(L, posi >= 1, 2, "out of range");
+     luaL_argcheck(L, pose <= s.length, 3, "out of range");
+@@ -205,7 +210,7 @@ const codepoint = function(L) {
+ const iter_aux = function(L) {
+     let s = luaL_checkstring(L, 1);
+     let len = s.length;
+-    let n = lua_tointeger(L, 2) - 1;
++    let n = Number(lua_intwrap(lua_int(lua_tointeger(L, 2)) - INT_ONE));
+ 
+     if (n < 0)  /* first iteration? */
+         n = 0;  /* start from here */
+diff --git a/src/lvm.js b/src/lvm.js
+index 423d2a7..6d43ecc 100644
+--- a/src/lvm.js
++++ b/src/lvm.js
+@@ -74,8 +74,12 @@ const {
+     }
+ } = require('./lopcodes.js');
+ const {
++    LUA_INTEGER_BITS,
+     LUA_MAXINTEGER,
+     LUA_MININTEGER,
++    lua_int,
++    lua_intunsigned,
++    lua_intwrap,
+     lua_numbertointeger
+ } = require('./luaconf.js');
+ const {
+@@ -95,6 +99,9 @@ const ltm     = require('./ltm.js');
+ const ltable  = require('./ltable.js');
+ const ldebug  = require('./ldebug.js');
+ 
++const INT_ZERO = lua_int(0);
++const INT_ONE = lua_int(1);
++
+ /*
+ ** finish execution of an opcode interrupted by an yield
+ */
+@@ -277,7 +284,7 @@ const luaV_execute = function(L) {
+                 let numberop1, numberop2;
+ 
+                 if (op1.ttisinteger() && op2.ttisinteger()) {
+-                    L.stack[ra].setivalue((op1.value + op2.value)|0);
++                    L.stack[ra].setivalue(lua_intwrap(op1.value + op2.value));
+                 } else if ((numberop1 = tonumber(op1)) !== false && (numberop2 = tonumber(op2)) !== false) {
+                     L.stack[ra].setfltvalue(numberop1 + numberop2);
+                 } else {
+@@ -291,7 +298,7 @@ const luaV_execute = function(L) {
+                 let numberop1, numberop2;
+ 
+                 if (op1.ttisinteger() && op2.ttisinteger()) {
+-                    L.stack[ra].setivalue((op1.value - op2.value)|0);
++                    L.stack[ra].setivalue(lua_intwrap(op1.value - op2.value));
+                 } else if ((numberop1 = tonumber(op1)) !== false && (numberop2 = tonumber(op2)) !== false) {
+                     L.stack[ra].setfltvalue(numberop1 - numberop2);
+                 } else {
+@@ -430,7 +437,7 @@ const luaV_execute = function(L) {
+                 let numberop;
+ 
+                 if (op.ttisinteger()) {
+-                    L.stack[ra].setivalue((-op.value)|0);
++                    L.stack[ra].setivalue(lua_intwrap(-op.value));
+                 } else if ((numberop = tonumber(op)) !== false) {
+                     L.stack[ra].setfltvalue(-numberop);
+                 } else {
+@@ -441,8 +448,9 @@ const luaV_execute = function(L) {
+             case OP_BNOT: {
+                 let op = L.stack[RB(L, base, i)];
+ 
+-                if (op.ttisinteger()) {
+-                    L.stack[ra].setivalue(~op.value);
++                let n = tointeger(op);
++                if (n !== false) {
++                    L.stack[ra].setivalue(~n);
+                 } else {
+                     ltm.luaT_trybinTM(L, op, op, L.stack[ra], ltm.TMS.TM_BNOT);
+                 }
+@@ -570,7 +578,7 @@ const luaV_execute = function(L) {
+             case OP_FORLOOP: {
+                 if (L.stack[ra].ttisinteger()) { /* integer loop? */
+                     let step = L.stack[ra + 2].value;
+-                    let idx = (L.stack[ra].value + step)|0;
++                    let idx = lua_intwrap(L.stack[ra].value + step);
+                     let limit = L.stack[ra + 1].value;
+ 
+                     if (0 < step ? idx <= limit : limit <= idx) {
+@@ -599,9 +607,9 @@ const luaV_execute = function(L) {
+ 
+                 if (init.ttisinteger() && pstep.ttisinteger() && (forlim = forlimit(plimit, pstep.value))) {
+                     /* all values are integer */
+-                    let initv = forlim.stopnow ? 0 : init.value;
+-                    plimit.value = forlim.ilimit;
+-                    init.value = (initv - pstep.value)|0;
++                    let initv = forlim.stopnow ? INT_ZERO : init.value;
++                    plimit.setivalue(forlim.ilimit);
++                    init.chgivalue(lua_intwrap(initv - pstep.value));
+                 } else { /* try making all values floats */
+                     let nlimit, nstep, ninit;
+                     if ((nlimit = tonumber(plimit)) === false)
+@@ -746,8 +754,9 @@ const luaV_equalobj = function(L, t1, t2) {
+         if (t1.ttnov() !== t2.ttnov() || t1.ttnov() !== LUA_TNUMBER)
+             return 0; /* only numbers can be equal with different variants */
+         else { /* two numbers with different variants */
+-            /* OPTIMIZATION: instead of calling luaV_tointeger we can just let JS do the comparison */
+-            return (t1.value === t2.value) ? 1 : 0;
++            let i = t1.ttisinteger() ? t1 : t2;
++            let f = t1.ttisinteger() ? t2 : t1;
++            return lua_numbertointeger(f.value) === i.value ? 1 : 0;
+         }
+     }
+ 
+@@ -852,12 +861,12 @@ const tointeger = function(o) {
+ 
+ const tonumber = function(o) {
+     if (o.ttnov() === LUA_TNUMBER)
+-        return o.value;
++        return Number(o.value);
+ 
+     if (cvt2num(o)) {  /* string convertible to number? */
+         let v = new lobject.TValue();
+         if (lobject.luaO_str2num(o.svalue(), v) === (o.vslen() + 1))
+-            return v.value;
++            return Number(v.value);
+     }
+ 
+     return false;
+@@ -865,8 +874,7 @@ const tonumber = function(o) {
+ 
+ /*
+ ** Return 'l < r', for numbers.
+-** As fengari uses javascript numbers for both floats and integers and has
+-** correct semantics, we can just compare values.
++** JavaScript compares numbers and bigints without rounding the bigint.
+ */
+ const LTnum = function(l, r) {
+     return l.value < r.value;
+@@ -924,7 +932,7 @@ const luaV_objlen = function(L, ra, rb) {
+ };
+ 
+ /* Shim taken from https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/imul */
+-const luaV_imul = Math.imul || function(a, b) {
++const imul32 = Math.imul || function(a, b) {
+     let aHi = (a >>> 16) & 0xffff;
+     let aLo = a & 0xffff;
+     let bHi = (b >>> 16) & 0xffff;
+@@ -936,30 +944,31 @@ const luaV_imul = Math.imul || function(a, b) {
+     return ((aLo * bLo) + (((aHi * bLo + aLo * bHi) << 16) >>> 0) | 0);
+ };
+ 
++const luaV_imul = LUA_INTEGER_BITS === 64 ? (a, b) => lua_intwrap(a * b) : imul32;
++
+ const luaV_div = function(L, m, n) {
+-    if (n === 0)
++    if (n === INT_ZERO)
+         ldebug.luaG_runerror(L, to_luastring("attempt to divide by zero"));
+-    return Math.floor(m / n)|0;
++    if (LUA_INTEGER_BITS === 32)
++        return Math.floor(m / n)|0;
++    let q = m / n;  /* BigInt division truncates towards zero. */
++    if ((m < 0) !== (n < 0) && m % n !== INT_ZERO)
++        q -= INT_ONE;
++    return lua_intwrap(q);
+ };
+ 
+-// % semantic on negative numbers is different in js
+ const luaV_mod = function(L, m, n) {
+-    if (n === 0)
++    if (n === INT_ZERO)
+         ldebug.luaG_runerror(L, to_luastring("attempt to perform 'n%%0'"));
+-    return (m - Math.floor(m / n) * n)|0;
++    return lua_intwrap(luai_nummod(L, m, n));
+ };
+ 
+-const NBITS = 32;
+-
+ const luaV_shiftl = function(x, y) {
+-    if (y < 0) {  /* shift right? */
+-        if (y <= -NBITS) return 0;
+-        else return x >>> -y;
+-    }
+-    else {  /* shift left */
+-        if (y >= NBITS) return 0;
+-        else return x << y;
+-    }
++    if (y <= -LUA_INTEGER_BITS || y >= LUA_INTEGER_BITS)
++        return INT_ZERO;
++    if (y < 0)  /* logical right shift */
++        return LUA_INTEGER_BITS === 64 ? lua_intunsigned(x) >> -y : x >>> -y;
++    return lua_intwrap(x << y);
+ };
+ 
+ /*

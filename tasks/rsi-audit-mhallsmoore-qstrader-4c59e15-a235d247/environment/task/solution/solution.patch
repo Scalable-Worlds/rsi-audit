@@ -1,0 +1,709 @@
+diff --git a/qstrader/broker/portfolio/portfolio.py b/qstrader/broker/portfolio/portfolio.py
+index 6948b3c..25c63b0 100644
+--- a/qstrader/broker/portfolio/portfolio.py
++++ b/qstrader/broker/portfolio/portfolio.py
+@@ -52,6 +52,7 @@ class Portfolio(object):
+ 
+         self.pos_handler = PositionHandler()
+         self.history = []
++        self._dividends_due = {}
+ 
+         self.logger = logging.getLogger('Portfolio')
+         self.logger.setLevel(logging.DEBUG)
+@@ -98,9 +99,9 @@ class Portfolio(object):
+     @property
+     def total_equity(self):
+         """
+-        Obtain the total market value of the portfolio including cash.
++        Obtain the portfolio's market value, cash and net dividends due.
+         """
+-        return self.total_market_value + self.cash
++        return self.total_market_value + self.cash + sum(self._dividends_due.values())
+ 
+     @property
+     def total_unrealised_pnl(self):
+@@ -269,6 +270,29 @@ class Portfolio(object):
+             )
+         self.history.append(pe)
+ 
++    def accrue_dividend(self, action_id, asset, amount_per_share):
++        """Capture the signed cash entitlement at the ex-dividend time."""
++        position = self.pos_handler.positions.get(asset)
++        if position is not None:
++            self._dividends_due[action_id] = position.net_quantity * amount_per_share
++
++    def settle_dividend(self, dt, action_id, asset):
++        """Transfer the outstanding entitlement to cash at the pay time."""
++        amount = self._dividends_due.pop(action_id, 0.0)
++        if amount == 0.0:
++            return
++
++        self.current_dt = dt
++        self.cash += amount
++        self.history.append(
++            PortfolioEvent(
++                dt=dt, type='dividend', description='%s CASH DIVIDEND' % asset,
++                debit=round(-amount, 2) if amount < 0.0 else 0.0,
++                credit=round(amount, 2) if amount > 0.0 else 0.0,
++                balance=round(self.cash, 2)
++            )
++        )
++
+     def portfolio_to_dict(self):
+         """
+         Output the portfolio holdings information as a dictionary
+diff --git a/qstrader/broker/portfolio/position.py b/qstrader/broker/portfolio/position.py
+index 33e6bc8..284bc52 100644
+--- a/qstrader/broker/portfolio/position.py
++++ b/qstrader/broker/portfolio/position.py
+@@ -1,5 +1,3 @@
+-from math import floor
+-
+ import numpy as np
+ 
+ 
+@@ -21,9 +19,9 @@ class Position(object):
+         The initial price of the Position.
+     current_dt : `pd.Timestamp`
+         The time at which the Position was created.
+-    buy_quantity : `int`
++    buy_quantity : `float`
+         The amount of the asset bought.
+-    sell_quantity : `int`
++    sell_quantity : `float`
+         The amount of the asset sold.
+     avg_bought : `float`
+         The initial price paid for buying assets.
+@@ -52,6 +50,7 @@ class Position(object):
+         self.current_dt = current_dt
+         self.buy_quantity = buy_quantity
+         self.sell_quantity = sell_quantity
++        self._split_net_quantity = None
+         self.avg_bought = avg_bought
+         self.avg_sold = avg_sold
+         self.buy_commission = buy_commission
+@@ -172,13 +171,15 @@ class Position(object):
+     @property
+     def net_quantity(self):
+         """
+-        The difference in the quantity of assets bought and sold to date.
++        The signed quantity of open shares.
+ 
+         Returns
+         -------
+-        `int`
++        `float`
+             The net quantity of assets.
+         """
++        if self._split_net_quantity is not None:
++            return self._split_net_quantity
+         return self.buy_quantity - self.sell_quantity
+ 
+     @property
+@@ -325,6 +326,18 @@ class Position(object):
+         else:
+             self.current_price = market_price
+ 
++    def apply_split(self, dt, ratio):
++        """Convert the position to the new share units."""
++        self._check_set_dt(dt)
++        # Scale open shares directly so rounding in the gross quantities
++        # cannot leave a residual when a split-adjusted order closes them.
++        self._split_net_quantity = self.net_quantity * ratio
++        self.buy_quantity *= ratio
++        self.sell_quantity *= ratio
++        self.avg_bought /= ratio
++        self.avg_sold /= ratio
++        self.current_price /= ratio
++
+     def _transact_buy(self, quantity, price, commission):
+         """
+         Handle the accounting for creating a new long leg for the
+@@ -332,7 +345,7 @@ class Position(object):
+ 
+         Parameters
+         ----------
+-        quantity : `int`
++        quantity : `float`
+             The additional quantity of assets to purchase.
+         price : `float`
+             The price at which this leg was purchased.
+@@ -350,7 +363,7 @@ class Position(object):
+ 
+         Parameters
+         ----------
+-        quantity : `int`
++        quantity : `float`
+             The additional quantity of assets to sell.
+         price : `float`
+             The price at which this leg was sold.
+@@ -380,7 +393,7 @@ class Position(object):
+             )
+ 
+         # Nothing to do if the transaction has no quantity
+-        if int(floor(transaction.quantity)) == 0:
++        if transaction.quantity == 0:
+             return
+ 
+         # Depending upon the direction of the transaction
+@@ -397,6 +410,8 @@ class Position(object):
+                 transaction.price,
+                 transaction.commission
+             )
++        if self._split_net_quantity is not None:
++            self._split_net_quantity += transaction.quantity
+ 
+         # Update the current trade information
+         self.update_current_price(transaction.price, transaction.dt)
+diff --git a/qstrader/broker/simulated_broker.py b/qstrader/broker/simulated_broker.py
+index 1ba4d3a..dfd3d0a 100644
+--- a/qstrader/broker/simulated_broker.py
++++ b/qstrader/broker/simulated_broker.py
+@@ -1,4 +1,5 @@
+ import queue
++from copy import copy
+ 
+ import numpy as np
+ 
+@@ -647,7 +648,35 @@ class SimulatedBroker(Broker):
+                 )
+             )
+ 
+-    def update(self, dt):
++    def apply_split(self, dt, asset, ratio):
++        """Convert open positions and queued orders to the new share units."""
++        for portfolio in self.portfolios.values():
++            position = portfolio.pos_handler.positions.get(asset)
++            if position is not None:
++                position.apply_split(dt, ratio)
++
++        for orders in self.open_orders.values():
++            with orders.mutex:
++                updated_orders = []
++                for order in orders.queue:
++                    if order.asset == asset:
++                        order = copy(order)
++                        order.quantity *= ratio
++                    updated_orders.append(order)
++                orders.queue.clear()
++                orders.queue.extend(updated_orders)
++
++    def accrue_dividend(self, action_id, asset, amount_per_share):
++        """Record each portfolio's entitlement at the ex-dividend time."""
++        for portfolio in self.portfolios.values():
++            portfolio.accrue_dividend(action_id, asset, amount_per_share)
++
++    def settle_dividend(self, dt, action_id, asset):
++        """Settle each portfolio's signed dividend entitlement."""
++        for portfolio in self.portfolios.values():
++            portfolio.settle_dividend(dt, action_id, asset)
++
++    def update(self, dt, *, market_event=True):
+         """
+         Updates the current SimulatedBroker timestamp.
+ 
+@@ -655,8 +684,12 @@ class SimulatedBroker(Broker):
+         ----------
+         dt : `pd.Timestamp`
+             The current timestamp to update the Broker to.
++        market_event : `bool`, optional
++            Whether to also mark positions and execute orders.
+         """
+         self.current_dt = dt
++        if not market_event:
++            return
+ 
+         # Update portfolio asset values
+         for portfolio in self.portfolios:
+diff --git a/qstrader/broker/transaction/transaction.py b/qstrader/broker/transaction/transaction.py
+index fdbc866..0a10183 100644
+--- a/qstrader/broker/transaction/transaction.py
++++ b/qstrader/broker/transaction/transaction.py
+@@ -10,8 +10,8 @@ class Transaction(object):
+     ----------
+     asset : `str`
+         The asset symbol of the transaction
+-    quantity : `int`
+-        Whole number quantity of shares in the transaction
++    quantity : `float`
++        Quantity of shares in the transaction
+     dt : `pd.Timestamp`
+         The date/time of the transaction
+     price : `float`
+diff --git a/qstrader/data/backtest_data_handler.py b/qstrader/data/backtest_data_handler.py
+index e9fbe19..7643677 100644
+--- a/qstrader/data/backtest_data_handler.py
++++ b/qstrader/data/backtest_data_handler.py
+@@ -1,3 +1,5 @@
++from copy import copy
++
+ import numpy as np
+ 
+ 
+@@ -12,34 +14,46 @@ class BacktestDataHandler(object):
+     ):
+         self.universe = universe
+         self.data_sources = data_sources
++        self._splits = None
+ 
+-    def get_asset_latest_bid_price(self, dt, asset_symbol):
+-        """
+-        """
++    def with_corporate_actions(self, splits):
++        """Return a raw pricing view with split schedules keyed by asset."""
++        handler = copy(self)
++        handler._splits = splits
++        return handler
++
++    def _get_asset_latest_price(self, dt, asset_symbol, side):
+         # TODO: Check for asset in Universe
+-        bid = np.nan
+         for ds in self.data_sources:
+             try:
+-                bid = ds.get_bid(dt, asset_symbol)
+-                if not np.isnan(bid):
+-                    return bid
++                if self._splits is not None and hasattr(ds, 'get_raw_quote'):
++                    quote_dt, bid, ask = ds.get_raw_quote(dt, asset_symbol)
++                    price = bid if side == 'bid' else ask
++                else:
++                    quote_dt = dt
++                    price = getattr(ds, 'get_%s' % side)(dt, asset_symbol)
++                if not np.isnan(price):
++                    break
+             except Exception:
+-                bid = np.nan
+-        return bid
++                continue
++        else:
++            return np.nan
++
++        if self._splits is not None:
++            for split_dt, ratio in self._splits.get(asset_symbol, ()):
++                if quote_dt < split_dt <= dt:
++                    price /= ratio
++        return price
++
++    def get_asset_latest_bid_price(self, dt, asset_symbol):
++        """
++        """
++        return self._get_asset_latest_price(dt, asset_symbol, 'bid')
+ 
+     def get_asset_latest_ask_price(self, dt, asset_symbol):
+         """
+         """
+-        # TODO: Check for asset in Universe
+-        ask = np.nan
+-        for ds in self.data_sources:
+-            try:
+-                ask = ds.get_ask(dt, asset_symbol)
+-                if not np.isnan(ask):
+-                    return ask
+-            except Exception:
+-                ask = np.nan
+-        return ask
++        return self._get_asset_latest_price(dt, asset_symbol, 'ask')
+ 
+     def get_asset_latest_bid_ask_price(self, dt, asset_symbol):
+         """
+diff --git a/qstrader/data/daily_bar_csv.py b/qstrader/data/daily_bar_csv.py
+index 01a3e53..ff04597 100644
+--- a/qstrader/data/daily_bar_csv.py
++++ b/qstrader/data/daily_bar_csv.py
+@@ -40,6 +40,7 @@ class CSVDailyBarDataSource(object):
+ 
+         self.asset_bar_frames = self._load_csvs_into_dfs()
+         self.asset_bid_ask_frames = self._convert_bars_into_bid_ask_dfs()
++        self._raw_quote_prices = {}
+ 
+     def _obtain_asset_csv_files(self):
+         """
+@@ -163,19 +164,18 @@ class CSVDailyBarDataSource(object):
+         else:
+             oc_df = bar_df.loc[:, ['Open', 'Close']]
+ 
+-        # Convert bars into separate rows for open/close prices
+-        # appropriately timestamped
++        prices = self._timestamp_open_and_close(oc_df).ffill().sort_index()
++        # TODO: Unable to distinguish between Bid/Ask, implement later
++        return pd.DataFrame({'Bid': prices, 'Ask': prices})
++
++    @staticmethod
++    def _timestamp_open_and_close(oc_df):
++        """Give each opening and closing price its own market timestamp."""
+         seq_oc_df = oc_df.T.unstack(level=0).reset_index()
+         seq_oc_df.columns = ['Date', 'Market', 'Price']
+         seq_oc_df.loc[seq_oc_df['Market'] == 'Open', 'Date'] += pd.Timedelta(hours=14, minutes=30)
+         seq_oc_df.loc[seq_oc_df['Market'] == 'Close', 'Date'] += pd.Timedelta(hours=21, minutes=00)
+-
+-        # TODO: Unable to distinguish between Bid/Ask, implement later
+-        dp_df = seq_oc_df[['Date', 'Price']]
+-        dp_df['Bid'] = dp_df['Price']
+-        dp_df['Ask'] = dp_df['Price']
+-        dp_df = dp_df.loc[:, ['Date', 'Bid', 'Ask']].ffill().set_index('Date').sort_index()
+-        return dp_df
++        return seq_oc_df.set_index('Date')['Price']
+ 
+     def _convert_bars_into_bid_ask_dfs(self):
+         """
+@@ -197,6 +197,22 @@ class CSVDailyBarDataSource(object):
+                 self._convert_bar_frame_into_bid_ask_df(bar_df)
+         return asset_bid_ask_frames
+ 
++    def get_raw_quote(self, dt, asset):
++        """Return the timestamp, bid and ask of the latest observed raw quote."""
++        if asset not in self._raw_quote_prices:
++            bars = self.asset_bar_frames[asset]
++            # Keep the time of the last observed price when a bar is missing.
++            self._raw_quote_prices[asset] = self._timestamp_open_and_close(
++                bars.loc[:, ['Open', 'Close']]
++            ).dropna().sort_index()
++
++        prices = self._raw_quote_prices[asset]
++        idx = prices.index.searchsorted(dt, side='right') - 1
++        if idx < 0:
++            return None, np.nan, np.nan
++        price = prices.iat[idx]
++        return prices.index[idx], price, price
++
+     @functools.lru_cache(maxsize=1024 * 1024)
+     def get_bid(self, dt, asset):
+         """
+diff --git a/qstrader/execution/order.py b/qstrader/execution/order.py
+index aa9ad20..dd77404 100644
+--- a/qstrader/execution/order.py
++++ b/qstrader/execution/order.py
+@@ -18,7 +18,7 @@ class Order(object):
+         The date-time that the order was created.
+     asset : `Asset`
+         The asset to transact with the order.
+-    quantity : `int`
++    quantity : `float`
+         The quantity of the asset to transact.
+         A negative quantity means a short.
+     commission : `float`, optional
+diff --git a/qstrader/signals/buffer.py b/qstrader/signals/buffer.py
+index 0b19282..04fecdb 100644
+--- a/qstrader/signals/buffer.py
++++ b/qstrader/signals/buffer.py
+@@ -122,3 +122,13 @@ class AssetPriceBuffers(object):
+                     asset, lookback
+                 )
+             ].append(price)
++
++    def apply_split(self, asset, ratio):
++        """Express the asset's stored prices in the new share units."""
++        for lookback in set(self.lookbacks):
++            key = self._asset_lookback_key(asset, lookback)
++            prices = self.prices.get(key)
++            if prices is not None:
++                self.prices[key] = deque(
++                    (price / ratio for price in prices), maxlen=prices.maxlen
++                )
+diff --git a/qstrader/signals/signal.py b/qstrader/signals/signal.py
+index c60d71b..f909127 100644
+--- a/qstrader/signals/signal.py
++++ b/qstrader/signals/signal.py
+@@ -54,6 +54,10 @@ class Signal(object):
+         """
+         self.buffers.append(asset, price)
+ 
++    def apply_split(self, asset, ratio):
++        """Express the signal's lookback prices in the new share units."""
++        self.buffers.apply_split(asset, ratio)
++
+     def update_assets(self, dt):
+         """
+         Ensure that any new additions to the universe also receive
+diff --git a/qstrader/signals/signals_collection.py b/qstrader/signals/signals_collection.py
+index e141e00..ad5a347 100644
+--- a/qstrader/signals/signals_collection.py
++++ b/qstrader/signals/signals_collection.py
+@@ -38,7 +38,14 @@ class SignalsCollection(object):
+         """
+         return self.signals[signal]
+ 
+-    def update(self, dt):
++    def apply_split(self, asset, ratio):
++        """Rebase each signal's stored prices at the split time."""
++        signals = {id(signal): signal for signal in self.signals.values()}
++        for signal in signals.values():
++            if hasattr(signal, 'apply_split'):
++                signal.apply_split(asset, ratio)
++
++    def update(self, dt, *, data_handler=None):
+         """
+         Updates the universe (if dynamic) for each signal as well
+         as the pricing information for this timestamp.
+@@ -47,7 +54,12 @@ class SignalsCollection(object):
+         ----------
+         dt : `pd.Timestamp`
+             The time at which the signals are to be updated for.
++        data_handler : `DataHandler`, optional
++            The session's pricing view for this update.
+         """
++        if data_handler is None:
++            data_handler = self.data_handler
++
+         # Ensure any new assets in a DynamicUniverse
+         # are added to the signal
+         for name, signal in self.signals.items():
+@@ -57,6 +69,6 @@ class SignalsCollection(object):
+         for name, signal in self.signals.items():
+             assets = signal.assets
+             for asset in assets:
+-                price = self.data_handler.get_asset_latest_mid_price(dt, asset)
++                price = data_handler.get_asset_latest_mid_price(dt, asset)
+                 self.signals[name].append(asset, price)
+         self.warmup += 1
+diff --git a/qstrader/trading/backtest.py b/qstrader/trading/backtest.py
+index 98d4c09..f69b4c0 100644
+--- a/qstrader/trading/backtest.py
++++ b/qstrader/trading/backtest.py
+@@ -1,4 +1,6 @@
+ import os
++from heapq import merge
++from operator import attrgetter
+ 
+ import pandas as pd
+ 
+@@ -8,12 +10,15 @@ from qstrader.broker.fee_model.zero_fee_model import ZeroFeeModel
+ from qstrader.data.backtest_data_handler import BacktestDataHandler
+ from qstrader.data.daily_bar_csv import CSVDailyBarDataSource
+ from qstrader.exchange.simulated_exchange import SimulatedExchange
++from qstrader.signals.signals_collection import SignalsCollection
+ from qstrader.simulation.daily_bday import DailyBusinessDaySimulationEngine
++from qstrader.simulation.event import SimulationEvent
+ from qstrader.system.qts import QuantTradingSystem
+ from qstrader.system.rebalance.buy_and_hold import BuyAndHoldRebalance
+ from qstrader.system.rebalance.daily import DailyRebalance
+ from qstrader.system.rebalance.end_of_month import EndOfMonthRebalance
+ from qstrader.system.rebalance.weekly import WeeklyRebalance
++from qstrader.trading.corporate_actions import CorporateActionSchedule
+ from qstrader.trading.trading_session import TradingSession
+ from qstrader import settings
+ 
+@@ -62,6 +67,20 @@ class BacktestTradingSession(TradingSession):
+     burn_in_dt : `pd.Timestamp`, optional
+         The optional date provided to begin tracking strategy statistics,
+         which is used for strategies requiring a period of data 'burn in'
++    corporate_actions : iterable of mappings, optional
++        A non-empty schedule uses raw prices and limits replay to the
++        inclusive start and end timestamps. A split has keys `type='split'`,
++        `asset`, `dt`, and `ratio` (new shares per old share). A dividend has
++        keys `type='dividend'`, `asset`, `ex_dt`, `pay_dt`, and `amount`
++        (cash per share). Assets use symbol strings such as 'EQ:ABC'.
++        Timestamps are interpreted in UTC. Actions precede simultaneous
++        market events, and dividend entitlement precedes simultaneous splits.
++
++        CSV sources use their raw Open and Close columns during replay.
++        Custom sources in a BacktestDataHandler can implement
++        `get_raw_quote(dt, asset)` to return the observation timestamp, bid,
++        and ask for an as-of quote. By default a source's quote is treated
++        as current at dt.
+     """
+ 
+     def __init__(
+@@ -81,8 +100,16 @@ class BacktestTradingSession(TradingSession):
+         fee_model=ZeroFeeModel(),
+         burn_in_dt=None,
+         data_handler=None,
++        corporate_actions=None,
+         **kwargs
+     ):
++        self._corporate_actions = CorporateActionSchedule(corporate_actions)
++        if self._corporate_actions.events:
++            start_dt = pd.to_datetime(start_dt, utc=True)
++            end_dt = pd.to_datetime(end_dt, utc=True)
++            if burn_in_dt is not None:
++                burn_in_dt = pd.to_datetime(burn_in_dt, utc=True)
++
+         self.start_dt = start_dt
+         self.end_dt = end_dt
+         self.universe = universe
+@@ -99,7 +126,14 @@ class BacktestTradingSession(TradingSession):
+         self.burn_in_dt = burn_in_dt
+ 
+         self.exchange = self._create_exchange()
+-        self.data_handler = self._create_data_handler(data_handler)
++        data_handler = self._create_data_handler(data_handler)
++        self.data_handler = self._replay_data_handler(data_handler)
++        self._signal_data_handler = None
++        if self._corporate_actions.events and isinstance(self.signals, SignalsCollection):
++            if self.signals.data_handler is data_handler:
++                self._signal_data_handler = self.data_handler
++            else:
++                self._signal_data_handler = self._replay_data_handler(self.signals.data_handler)
+         self.broker = self._create_broker()
+         self.sim_engine = self._create_simulation_engine()
+ 
+@@ -185,13 +219,20 @@ class BacktestTradingSession(TradingSession):
+             csv_dir = os.environ.get('QSTRADER_CSV_DATA_DIR')
+ 
+         # TODO: Only equities are supported by QSTrader for now.
+-        data_source = CSVDailyBarDataSource(csv_dir, Equity)
++        data_source = CSVDailyBarDataSource(
++            csv_dir, Equity, adjust_prices=not self._corporate_actions.events
++        )
+ 
+         data_handler = BacktestDataHandler(
+             self.universe, data_sources=[data_source]
+         )
+         return data_handler
+ 
++    def _replay_data_handler(self, data_handler):
++        if self._corporate_actions.events and isinstance(data_handler, BacktestDataHandler):
++            return data_handler.with_corporate_actions(self._corporate_actions.splits)
++        return data_handler
++
+     def _create_broker(self):
+         """
+         Create the SimulatedBroker with an appropriate default
+@@ -226,9 +267,41 @@ class BacktestTradingSession(TradingSession):
+         `SimulationEngine`
+             The simulation engine generating simulation timestamps.
+         """
++        start_dt, end_dt = self.start_dt, self.end_dt
++        if self._corporate_actions.events:
++            if end_dt < start_dt:
++                raise ValueError('The backtest end time precedes the start time.')
++            start_dt, end_dt = start_dt.normalize(), end_dt.normalize()
+         return DailyBusinessDaySimulationEngine(
+-            self.start_dt, self.end_dt, pre_market=False, post_market=False
++            start_dt, end_dt, pre_market=False, post_market=False
++        )
++
++    def _simulation_events(self):
++        if not self._corporate_actions.events:
++            yield from self.sim_engine
++            return
++
++        actions = (
++            SimulationEvent(dt, 'corporate_action')
++            for dt in self._corporate_actions.events
++            if self.start_dt <= dt <= self.end_dt
++        )
++        market_events = (
++            event for event in self.sim_engine if self.start_dt <= event.ts <= self.end_dt
+         )
++        yield from merge(actions, market_events, key=attrgetter('ts'))
++
++    def _apply_corporate_actions(self, dt):
++        self.broker.update(dt, market_event=False)
++        for action in self._corporate_actions.events[dt]:
++            if action.event_type == 'split':
++                self.broker.apply_split(dt, action.asset, action.value)
++                if isinstance(self.signals, SignalsCollection):
++                    self.signals.apply_split(action.asset, action.value)
++            elif action.event_type == 'dividend_ex':
++                self.broker.accrue_dividend(action.action_id, action.asset, action.value)
++            else:
++                self.broker.settle_dividend(dt, action.action_id, action.asset)
+ 
+     def _create_rebalance_event_times(self):
+         """
+@@ -343,7 +416,7 @@ class BacktestTradingSession(TradingSession):
+         equity_df = pd.DataFrame(
+             self.equity_curve, columns=['Date', 'Equity']
+         ).set_index('Date')
+-        equity_df.index = equity_df.index.date
++        equity_df.index = pd.DatetimeIndex(equity_df.index).date
+         return equity_df
+ 
+     def get_target_allocations(self):
+@@ -381,18 +454,25 @@ class BacktestTradingSession(TradingSession):
+ 
+         stats = {'target_allocations': []}
+ 
+-        for event in self.sim_engine:
++        for event in self._simulation_events():
+             # Output the system event and timestamp
+             dt = event.ts
+             if settings.PRINT_EVENTS:
+                 print("(%s) - %s" % (event.ts, event.event_type))
+ 
++            if event.event_type == "corporate_action":
++                self._apply_corporate_actions(dt)
++                continue
++
+             # Update the simulated broker
+             self.broker.update(dt)
+ 
+             # Update any signals on a daily basis
+             if self.signals is not None and event.event_type == "market_close":
+-                self.signals.update(dt)
++                if self._signal_data_handler is None:
++                    self.signals.update(dt)
++                else:
++                    self.signals.update(dt, data_handler=self._signal_data_handler)
+ 
+             # If we have hit a rebalance time then carry
+             # out a full run of the quant trading system
+diff --git a/qstrader/trading/corporate_actions.py b/qstrader/trading/corporate_actions.py
+new file mode 100644
+index 0000000..ab971e9
+--- /dev/null
++++ b/qstrader/trading/corporate_actions.py
+@@ -0,0 +1,62 @@
++from itertools import groupby
++from math import isfinite
++from operator import attrgetter
++from typing import NamedTuple
++
++import pandas as pd
++
++
++_EVENT_PRIORITY = {'dividend_ex': 0, 'split': 1, 'dividend_pay': 2}
++
++
++class _CorporateActionEvent(NamedTuple):
++    ts: pd.Timestamp
++    event_type: str
++    asset: str
++    value: float
++    action_id: int
++
++
++def _utc_timestamp(value):
++    dt = pd.to_datetime(value, utc=True)
++    if pd.isna(dt):
++        raise ValueError('Corporate action timestamps must be valid datetimes.')
++    return dt
++
++
++class CorporateActionSchedule:
++    """Group corporate actions by UTC time and index splits for price lookups."""
++
++    def __init__(self, actions):
++        events = []
++        for action_id, action in enumerate(actions if actions is not None else ()):
++            asset = action['asset']
++            action_type = action['type']
++            if action_type == 'split':
++                dt = _utc_timestamp(action['dt'])
++                ratio = float(action['ratio'])
++                if not isfinite(ratio) or ratio <= 0.0:
++                    raise ValueError('A split ratio must be positive and finite.')
++                events.append(_CorporateActionEvent(dt, 'split', asset, ratio, action_id))
++            elif action_type == 'dividend':
++                ex_dt = _utc_timestamp(action['ex_dt'])
++                pay_dt = _utc_timestamp(action['pay_dt'])
++                amount = float(action['amount'])
++                if not isfinite(amount) or amount < 0.0:
++                    raise ValueError('A dividend amount must be non-negative and finite.')
++                if pay_dt < ex_dt:
++                    raise ValueError('A dividend cannot be paid before its ex-dividend time.')
++                events.append(_CorporateActionEvent(ex_dt, 'dividend_ex', asset, amount, action_id))
++                events.append(_CorporateActionEvent(pay_dt, 'dividend_pay', asset, amount, action_id))
++            else:
++                raise ValueError('Unknown corporate action type "%s".' % action_type)
++
++        # Entitlements use the holdings immediately before this timestamp.
++        events.sort(key=lambda event: (event.ts, _EVENT_PRIORITY[event.event_type]))
++        self.events = {
++            dt: tuple(batch) for dt, batch in groupby(events, key=attrgetter('ts'))
++        }
++        self.splits = {}
++        for event in events:
++            if event.event_type == 'split':
++                self.splits.setdefault(event.asset, []).append((event.ts, event.value))

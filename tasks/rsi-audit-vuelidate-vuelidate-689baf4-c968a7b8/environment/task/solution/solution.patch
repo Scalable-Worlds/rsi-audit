@@ -1,0 +1,1143 @@
+diff --git a/packages/docs/src/advanced_usage.md b/packages/docs/src/advanced_usage.md
+index fcacb72..57dcfed 100644
+--- a/packages/docs/src/advanced_usage.md
++++ b/packages/docs/src/advanced_usage.md
+@@ -170,10 +170,24 @@ export default {
+ 
+ ## Validating Collections
+ 
+-::: warning
+-**BREAKING CHANGE:** The `$each` helper has been removed from Vuelidate 2, we recommend using [Nested validations](#nested-validations) instead. If
+-you cannot migrate to it at this time, here are some workarounds:
+-:::
++### Validating rows by ID
++
++Use `$each` with `$trackBy` to validate an array of records directly from the form model. The named property must contain a unique string ID for each row.
++
++```js
++const state = reactive({ lines: [{ id: 'billing', email: '' }] })
++const rules = {
++  lines: { $each: { $trackBy: 'id', email: { required, email } } },
++  $validationGroups: { firstEmail: ['lines.0.email'] }
++}
++const $externalResults = ref({})
++const v$ = useVuelidate(rules, state, { $externalResults })
++
++v$.value.lines.$each[0].email.$model = 'billing@example.com'
++$externalResults.value = { lines: { billing: { email: 'This address is already in use.' } } }
++```
++
++`v$.lines.$each` contains nested validations in model order. A move keeps the row's dirty state and any running checks. Error paths and validation groups use the current index, and external results use the ID at each keyed array. A pending `$validate()` includes added rows and stops waiting for removed rows.
+ 
+ ### Using the new forEach helper
+ 
+diff --git a/packages/docs/src/migration_guide.md b/packages/docs/src/migration_guide.md
+index 4da1881..b922412 100644
+--- a/packages/docs/src/migration_guide.md
++++ b/packages/docs/src/migration_guide.md
+@@ -92,7 +92,7 @@ export default {
+ 
+ #### Migration Strategy
+ 
+-There is no direct migration path here. However, most problems that required the use of `$each` can now be solved with the new support for [nested validations](advanced_usage.md#nested-validations).
++For arrays of records with unique string IDs, use [row validation by ID](advanced_usage.md#validating-rows-by-id). You can also use [nested validations](advanced_usage.md#nested-validations) for collections managed by child components.
+ The above example could be replaced with the following, given we create a separate component to handle each element of the `people` collection.
+ 
+ Here’s the wrapper component.
+diff --git a/packages/vuelidate/index.d.ts b/packages/vuelidate/index.d.ts
+index ddd6431..a2e947b 100644
+--- a/packages/vuelidate/index.d.ts
++++ b/packages/vuelidate/index.d.ts
+@@ -57,9 +57,22 @@ export type ValidationRule <T = any> = ValidationRuleWithParams<any, T> | Valida
+ 
+ export type ValidationRuleCollection <T = any> = Record<string, ValidationRule<T>>;
+ 
++type StringPropertyKeys <T> = {
++  [K in keyof T]-?: T[K] extends string ? K : never
++}[keyof T] & string;
++
++type KeyedRowRules <Row> = { $trackBy: StringPropertyKeys<Row> } & (
++  Partial<ValidationArgs<Row>> | Record<string, ValidationRule<Row> | StringPropertyKeys<Row>>
++);
++
++type KeyedArrayRules <Collection, Row> = {
++  $each: KeyedRowRules<Row>
++  [key: string]: ValidationRule<Collection> | KeyedRowRules<Row>
++};
++
+ export type ValidationArgs<T = unknown> = {
+   [key in keyof T]: ValidationArgs<T[key]> | ValidationRuleCollection<T[key]> | ValidationRule<T[key]>
+-}
++} | (T extends readonly (infer Row)[] ? KeyedArrayRules<T, Row> : never);
+ 
+ export interface RuleResultWithoutParams {
+   readonly $message: string
+@@ -120,16 +133,28 @@ export type BaseValidation <
+   readonly [key: string]: any
+ };
+ 
++type KeyedEachResult <Vargs, T> = Vargs extends { $each: infer Each }
++  ? Each extends { $trackBy: string }
++    ? {
++        readonly $each: ValidationNode<
++        Omit<Each, '$trackBy'>,
++        T extends readonly (infer Row)[] ? Row : unknown
++        >[]
++      }
++    : unknown
++  : unknown;
++
++type ValidationNode <Vargs, T> = BaseValidation<T, Vargs extends ValidationRuleCollection ? Vargs : undefined>
++  & KeyedEachResult<Vargs, T>
++  & (Vargs extends Record<string, ValidationArgs> ? NestedValidations<Vargs, T> : unknown);
++
++type NestedValidationKeys <Vargs> = Vargs extends { $each: { $trackBy: string } }
++  ? Exclude<keyof Vargs, '$each'>
++  : keyof Vargs;
++
+ export type NestedValidations <Vargs extends ValidationArgs = ValidationArgs, T = unknown> = {
+-  readonly [K in keyof Vargs]: BaseValidation<
+-  T extends Record<K, unknown> ? T[K] : unknown,
+-  Vargs[K] extends ValidationRuleCollection
+-    ? Vargs[K] : undefined
+-  > & (
+-    Vargs[K] extends Record<string, ValidationArgs>
+-      ? NestedValidations<Vargs[K], T extends Record<K, unknown> ? T[K] : unknown>
+-      : unknown
+-  )
++  readonly [K in NestedValidationKeys<Vargs>]:
++  ValidationNode<Vargs[K], T extends Record<K, unknown> ? T[K] : unknown>
+ };
+ 
+ interface ChildValidations {
+@@ -139,6 +164,7 @@ interface ChildValidations {
+ 
+ export type Validation <Vargs extends ValidationArgs = ValidationArgs, T = unknown> =
+   NestedValidations<Vargs, T> &
++  KeyedEachResult<Vargs, T> &
+   BaseValidation<T, Vargs extends ValidationRuleCollection ? Vargs : any> &
+   ChildValidations;
+ 
+@@ -148,7 +174,7 @@ export type ExtractStateLeaf <Vrules extends ValidationRuleCollection> =
+     : unknown;
+ 
+ export type ChildStateLeafs <Vargs extends ValidationArgs = ValidationArgs> = {
+-  [K in keyof Vargs]?: (
++  [K in keyof Vargs]?: Vargs[K] extends { $each: { $trackBy: string } } ? ExtractState<Vargs[K]> : (
+   Vargs[K] extends ValidationRuleCollection
+     ? ExtractStateLeaf<Vargs[K]>
+     : unknown
+@@ -159,9 +185,11 @@ export type ChildStateLeafs <Vargs extends ValidationArgs = ValidationArgs> = {
+   )
+ };
+ 
+-export type ExtractState <Vargs extends ValidationArgs> = Vargs extends ValidationRuleCollection
+-  ? ExtractStateLeaf<Vargs> & ChildStateLeafs<Vargs>
+-  : ChildStateLeafs<Vargs>;
++export type ExtractState <Vargs extends ValidationArgs> = Vargs extends { $each: { $trackBy: string } }
++  ? (Record<Vargs['$each']['$trackBy'], string> & ExtractState<Omit<Vargs['$each'], '$trackBy'>>)[]
++  : Vargs extends ValidationRuleCollection
++    ? ExtractStateLeaf<Vargs> & ChildStateLeafs<Vargs>
++    : ChildStateLeafs<Vargs>;
+ 
+ type ToRefs <T> = { [K in keyof T]: Ref<T[K]> };
+ 
+@@ -182,7 +210,7 @@ export interface GlobalConfig {
+ 
+ export function useVuelidate(globalConfig?: GlobalConfig): Ref<Validation>;
+ export function useVuelidate<
+-  T extends {[key in keyof Vargs]: any},
++  T extends {[key in Exclude<keyof Vargs, '$each' | '$validationGroups'>]: any},
+   Vargs extends ValidationArgs = ValidationArgs,
+   EState extends ExtractState<Vargs> = ExtractState<Vargs>
+ >(
+diff --git a/packages/vuelidate/src/core.js b/packages/vuelidate/src/core.js
+index 2cdae26..421bd97 100644
+--- a/packages/vuelidate/src/core.js
++++ b/packages/vuelidate/src/core.js
+@@ -1,9 +1,30 @@
+ import { unwrap, gatherBooleanGroupProperties, gatherArrayGroupProperties } from './utils'
+-import { computed, isRef, nextTick, reactive, ref, watch } from 'vue-demi'
++import { computed, del, isRef, nextTick, reactive, ref, set, watch } from 'vue-demi'
+ import { createValidatorResult } from './utils/createResults'
++import { createKeyedCollection } from './utils/keyedCollection'
+ import { sortValidations } from './utils/sortValidations'
+ 
+ const ROOT_PATH = '__root'
++const keyedRowsByResult = new WeakMap()
++
++function isExternalResultMap (value) {
++  return value && typeof value === 'object' && !Array.isArray(value)
++}
++
++function copyExternalResults (value) {
++  if (Array.isArray(value)) return value.slice()
++  if (!isExternalResultMap(value)) return value
++  const copy = {}
++  Object.entries(value).forEach(([key, errors]) => {
++    Object.defineProperty(copy, key, {
++      value: copyExternalResults(unwrap(errors)),
++      enumerable: true,
++      writable: true,
++      configurable: true
++    })
++  })
++  return copy
++}
+ 
+ /** @typedef {import('vue-demi').ComponentPublicInstance} VueInstance */
+ /** @typedef {import('vue-demi').ComputedRef} ComputedRef */
+@@ -57,26 +78,27 @@ const ROOT_PATH = '__root'
+  * Walks the tree's top level branches
+  * @param {Object<NormalizedValidator>} rules - Rules for the current state tree
+  * @param {Object} model - Current state value
+- * @param {String} key - Key for the current state tree
++ * @param {String | Ref<String>} key - Key for the current state tree
+  * @param {ResultsStorage} [resultsCache] - A cache map of all the validators
+- * @param {String} [path] - the current property path
++ * @param {String} [cachePath] - The property path within its results cache
++ * @param {String | Ref<String>} [path] - The current property path
+  * @param {GlobalConfig} [config] - the config object
+  * @param {VueInstance} instance
+  * @param {ComputedRef<Object>} externalResults
+  * @param {Object} siblingState
+  * @return {ValidationResult | {}}
+  */
+-function createValidationResults (rules, model, key, resultsCache, path, config, instance, externalResults, siblingState) {
++function createValidationResults (rules, model, key, resultsCache, cachePath, path, config, instance, externalResults, siblingState) {
+   // collect the property keys
+   const ruleKeys = Object.keys(rules)
+ 
+-  const cachedResult = resultsCache.get(path, rules)
++  const cachedResult = resultsCache.get(cachePath, rules, config)
+   const $dirty = ref(false)
+   // state for the $rewardEarly option
+   /** The last invalid state of this property */
+   const $lastInvalidState = ref(false)
+-  /** The last time $commit was called. Used to re-trigger async calls */
+-  const $lastCommittedOn = ref(0)
++  /** The number of $commit calls. Used to re-trigger async calls */
++  const $commitCount = ref(0)
+ 
+   if (cachedResult) {
+     // if the rules are the same as before, use the cached results
+@@ -102,7 +124,7 @@ function createValidationResults (rules, model, key, resultsCache, path, config,
+    */
+   if (!ruleKeys.length) {
+     // if there are cached results, we should overwrite them with the new ones
+-    cachedResult && resultsCache.set(path, rules, result)
++    if (cachedResult || resultsCache.keyed) resultsCache.set(cachePath, rules, result, config)
+ 
+     return result
+   }
+@@ -119,17 +141,19 @@ function createValidationResults (rules, model, key, resultsCache, path, config,
+       path,
+       siblingState,
+       $lastInvalidState,
+-      $lastCommittedOn
++      $commitCount,
++      resultsCache.keyed
+     )
+   })
+ 
+   result.$externalResults = computed(() => {
+     if (!externalResults.value) return []
++    const propertyPath = unwrap(path)
+     return [].concat(externalResults.value).map((stringError, index) => ({
+-      $propertyPath: path,
+-      $property: key,
++      $propertyPath: propertyPath,
++      $property: unwrap(key),
+       $validator: '$externalResults',
+-      $uid: `${path}-externalResult-${index}`,
++      $uid: `${propertyPath}-externalResult-${index}`,
+       $message: stringError,
+       $params: {},
+       $response: null,
+@@ -156,11 +180,12 @@ function createValidationResults (rules, model, key, resultsCache, path, config,
+     .filter(ruleKey => unwrap(result[ruleKey].$invalid))
+     .map(ruleKey => {
+       const res = result[ruleKey]
++      const propertyPath = unwrap(path)
+       return reactive({
+-        $propertyPath: path,
+-        $property: key,
++        $propertyPath: propertyPath,
++        $property: unwrap(key),
+         $validator: ruleKey,
+-        $uid: `${path}-${ruleKey}`,
++        $uid: `${propertyPath}-${ruleKey}`,
+         $message: res.$message,
+         $params: res.$params,
+         $response: res.$response,
+@@ -181,10 +206,10 @@ function createValidationResults (rules, model, key, resultsCache, path, config,
+ 
+   result.$commit = () => {
+     $lastInvalidState.value = true
+-    $lastCommittedOn.value = Date.now()
++    $commitCount.value++
+   }
+ 
+-  resultsCache.set(path, rules, result)
++  resultsCache.set(cachePath, rules, result, config)
+ 
+   return result
+ }
+@@ -192,32 +217,12 @@ function createValidationResults (rules, model, key, resultsCache, path, config,
+ /**
+  * Collects the validation results of all nested state properties
+  * @param {Object<NormalizedValidator|Function>} validations - The validation
+- * @param {Object} nestedState - Current state
+- * @param {String} path - Path to current property
+- * @param {ResultsStorage} resultsCache - Validations cache map
+- * @param {GlobalConfig} config - The config object
+- * @param {VueInstance} instance - The current Vue instance
+- * @param {ComputedRef<object>} nestedExternalResults - The external results for this nested collection
++ * @param {Object} options - The parent state, path and configuration for nested validations
+  * @return {Object<string, VuelidateState>}
+  */
+-function collectNestedValidationResults (validations, nestedState, path, resultsCache, config, instance, nestedExternalResults) {
+-  const nestedValidationKeys = Object.keys(validations)
+-
+-  // if we have no state, return empty object
+-  if (!nestedValidationKeys.length) return {}
+-
+-  return nestedValidationKeys.reduce((results, nestedKey) => {
+-    // build validation results for nested state
+-    results[nestedKey] = setValidations({
+-      validations: validations[nestedKey],
+-      state: nestedState,
+-      key: nestedKey,
+-      parentKey: path,
+-      resultsCache,
+-      globalConfig: config,
+-      instance,
+-      externalResults: nestedExternalResults
+-    })
++function collectNestedValidationResults (validations, options) {
++  return Object.keys(validations).reduce((results, key) => {
++    results[key] = buildValidations({ ...options, key, validations: validations[key] })
+     return results
+   }, {})
+ }
+@@ -227,16 +232,28 @@ function collectNestedValidationResults (validations, nestedState, path, results
+  * @param {ValidationResult|{}} results
+  * @param {Object.<string, VuelidateState>} nestedResults
+  * @param {Object.<string, ValidationResult>} childResults
++ * @param {Ref<VuelidateState[]>} [$each]
+  * @return {{$anyDirty: Ref<Boolean>, $error: Ref<Boolean>, $invalid: Ref<Boolean>, $errors: Ref<ErrorObject[]>, $dirty: Ref<Boolean>, $touch: Function, $reset: Function }}
+  */
+-function createMetaFields (results, nestedResults, childResults) {
++function createMetaFields (results, nestedResults, childResults, $each) {
+   const allResults = computed(() => [nestedResults, childResults]
+     .filter(res => res)
+     .reduce((allRes, res) => {
+       return allRes.concat(Object.values(unwrap(res)))
+     }, [])
++    .concat($each ? $each.value : [])
+   )
+ 
++  const keyedRows = $each || childResults || Object.values(nestedResults).some(result => keyedRowsByResult.has(result))
++    ? computed(() => {
++      const rows = $each ? $each.value.slice() : []
++      allResults.value.forEach(result => {
++        keyedRowsByResult.get(result)?.value.forEach(row => rows.push(row))
++      })
++      return rows
++    })
++    : undefined
++
+   // returns `$dirty` as true, if all children are dirty
+   const $dirty = computed({
+     get () {
+@@ -344,7 +361,8 @@ function createMetaFields (results, nestedResults, childResults) {
+     $touch,
+     $reset,
+     $silentErrors,
+-    $commit
++    $commit,
++    keyedRows
+   }
+ }
+ 
+@@ -374,7 +392,7 @@ function createMetaFields (results, nestedResults, childResults) {
+  * @param {Object<NormalizedValidator|Function>} params.validations
+  * @param {Object} params.state
+  * @param {String} [params.key] - Current state property key. Used when being called on nested items
+- * @param {String} [params.parentKey] - Parent state property key. Used when being called recursively
++ * @param {String | Ref<String>} [params.parentKey] - Parent state property path
+  * @param {Object<string, ValidationResult>} [params.childResults] - Used to collect child results.
+  * @param {ResultsStorage} params.resultsCache - The cached validation results
+  * @param {VueInstance} params.instance - The current Vue instance
+@@ -382,59 +400,112 @@ function createMetaFields (results, nestedResults, childResults) {
+  * @param {UnwrapNestedRefs<object> | Ref<Object>} params.externalResults - External validation results
+  * @return {UnwrapNestedRefs<VuelidateState>}
+  */
+-export function setValidations ({
++export function setValidations (options) {
++  return options.resultsCache.rebuild(previousCollections => buildValidations({ ...options, previousCollections }))
++}
++
++function buildValidations ({
+   validations,
+   state,
+   key,
+   parentKey,
++  parentCachePath,
++  row,
+   childResults,
+   resultsCache,
++  previousCollections,
+   globalConfig = {},
+   instance,
+   externalResults
+ }) {
+-  const path = parentKey ? `${parentKey}.${key}` : key
++  const cachePath = parentCachePath ? `${parentCachePath}.${key}` : key
++  const property = row ? row.index : key
++  const path = row || isRef(parentKey)
++    ? computed(() => [unwrap(parentKey), unwrap(property)].filter(Boolean).join('.'))
++    : cachePath
++  const externalKey = row ? row.id : key
++  const hasModel = row || key
+ 
+   // Sort out the validation object into:
+   // – rules = validators for current state tree fragment
+   // — nestedValidators = nested state fragments keys that might contain more validators
+   // – config = configuration properties that affect this state fragment
+-  const { rules, nestedValidators, config, validationGroups } = sortValidations(validations)
++  const { rules, nestedValidators, config, validationGroups, each } = sortValidations(validations)
+   const mergedConfig = { ...globalConfig, ...config }
+ 
+   // create protected state for cases when the state branch does not exist yet.
+   // This protects when using the OptionsAPI as the data is bound after the setup method
+-  const nestedState = key
++  const nestedState = row?.model || (key
+     ? computed(() => {
+       const s = unwrap(state)
+       return s ? unwrap(s[key]) : undefined
+     })
+-    : state
+-
+-  // cache the external results, so we can revert back to them
+-  const cachedExternalResults = { ...(unwrap(externalResults) || {}) }
++    : state)
+ 
+   const nestedExternalResults = computed(() => {
+     const results = unwrap(externalResults)
+-    if (!key) return results
+-    return results ? unwrap(results[key]) : undefined
++    if (!hasModel) return results
++    if (row && !isExternalResultMap(results)) return
++    const errors = results?.[externalKey]
++    if (resultsCache.keyed && (!results || !Object.prototype.hasOwnProperty.call(results, externalKey))) return
++    return unwrap(errors)
+   })
+ 
++  // Each edit restores only the external results for its own model value.
++  const initialExternalResult = hasModel ? nestedExternalResults.value : undefined
++  const copyOnEdit = resultsCache.keyed && !each
++  const cachedExternalResult = copyOnEdit ? copyExternalResults(initialExternalResult) : initialExternalResult
++
++  const ownExternalResults = each || resultsCache.keyed
++    ? computed(() => isExternalResultMap(nestedExternalResults.value) ? undefined : nestedExternalResults.value)
++    : nestedExternalResults
++
+   // Use rules for the current state fragment and validate it
+-  const results = createValidationResults(rules, nestedState, key, resultsCache, path, mergedConfig, instance, nestedExternalResults, state)
+-  // Use nested keys to repeat the process
+-  // *WARN*: This is recursive
+-  const nestedResults = collectNestedValidationResults(nestedValidators, nestedState, path, resultsCache, mergedConfig, instance, nestedExternalResults)
++  const results = createValidationResults(rules, nestedState, property, resultsCache, cachePath, path, mergedConfig, instance, ownExternalResults, state)
++  const nestedOptions = {
++    state: nestedState,
++    parentKey: path,
++    globalConfig: mergedConfig,
++    instance,
++    externalResults: nestedExternalResults
++  }
++  const nestedResults = collectNestedValidationResults(nestedValidators, {
++    ...nestedOptions,
++    parentCachePath: cachePath,
++    resultsCache,
++    previousCollections
++  })
++
++  let $each
++  if (each) {
++    const { $trackBy, ...rowRules } = each
++    const buildRow = row => setValidations({
++      ...nestedOptions,
++      validations: rowRules,
++      resultsCache: row.resultsCache,
++      row
++    })
++    let collection = previousCollections.get(cachePath)
++    if (collection?.trackBy === $trackBy) {
++      previousCollections.delete(cachePath)
++      collection.update(buildRow)
++    } else {
++      collection = createKeyedCollection(nestedState, $trackBy, buildRow)
++    }
++    resultsCache.collections.set(cachePath, collection)
++    $each = collection.$each
++  }
+ 
+   const $validationGroups = {}
+   if (validationGroups) {
++    const groupResults = $each ? reactive({ ...nestedResults, $each }) : nestedResults
+     Object.entries(validationGroups).forEach(([key, group]) => {
+       $validationGroups[key] = {
+-        $invalid: gatherBooleanGroupProperties(group, nestedResults, '$invalid'),
+-        $error: gatherBooleanGroupProperties(group, nestedResults, '$error'),
+-        $pending: gatherBooleanGroupProperties(group, nestedResults, '$pending'),
+-        $errors: gatherArrayGroupProperties(group, nestedResults, '$errors'),
+-        $silentErrors: gatherArrayGroupProperties(group, nestedResults, '$silentErrors')
++        $invalid: gatherBooleanGroupProperties(group, groupResults, '$invalid'),
++        $error: gatherBooleanGroupProperties(group, groupResults, '$error'),
++        $pending: gatherBooleanGroupProperties(group, groupResults, '$pending'),
++        $errors: gatherArrayGroupProperties(group, groupResults, '$errors'),
++        $silentErrors: gatherArrayGroupProperties(group, groupResults, '$silentErrors')
+       }
+     })
+   }
+@@ -451,23 +522,30 @@ export function setValidations ({
+     $touch,
+     $reset,
+     $silentErrors,
+-    $commit
+-  } = createMetaFields(results, nestedResults, childResults)
++    $commit,
++    keyedRows
++  } = createMetaFields(results, nestedResults, childResults, $each)
++
++  function resetExternalResults () {
++    const external = unwrap(externalResults)
++    if (!isExternalResultMap(external)) return
++    if (row && !Object.prototype.hasOwnProperty.call(external, externalKey)) return
++    if (each && (isExternalResultMap(external[externalKey]) || isExternalResultMap(cachedExternalResult))) return
++    external[externalKey] = copyOnEdit ? copyExternalResults(cachedExternalResult) : cachedExternalResult
++  }
+ 
+   /**
+    * If we have no `key`, this is the top level state
+    * We dont need `$model` there.
+    */
+-  const $model = key
++  const $model = hasModel
+     ? computed({
+       get: () => unwrap(nestedState),
+       set: val => {
+         $dirty.value = true
++        resetExternalResults()
++        if (row) return row.setModel(val)
+         const s = unwrap(state)
+-        const external = unwrap(externalResults)
+-        if (external) {
+-          external[key] = cachedExternalResults[key]
+-        }
+         if (isRef(s[key])) {
+           s[key].value = val
+         } else {
+@@ -477,14 +555,15 @@ export function setValidations ({
+     })
+     : null
+ 
+-  if (key && mergedConfig.$autoDirty) {
+-    watch(nestedState, () => {
+-      if (!$dirty.value) $touch()
+-      const external = unwrap(externalResults)
+-      if (external) {
+-        external[key] = cachedExternalResults[key]
++  if (hasModel && mergedConfig.$autoDirty) {
++    const stop = watch(nestedState, () => {
++      if (!$dirty.value) {
++        if ($each) results.$touch()
++        else $touch()
+       }
++      resetExternalResults()
+     }, { flush: 'sync' })
++    if (resultsCache.keyed || $each) resultsCache.autoDirtyWatches.push(stop)
+   }
+ 
+   /**
+@@ -492,22 +571,34 @@ export function setValidations ({
+    * @return {Promise<boolean>}
+    */
+   async function $validate () {
++    const checkedRows = new WeakSet(keyedRows?.value)
+     $touch()
+     if (mergedConfig.$rewardEarly) {
+       $commit()
+       // await the watchers
+       await nextTick()
+     }
+-    // await the watchers
+-    await nextTick()
+-    return new Promise((resolve) => {
+-      // return whether it is valid or not
+-      if (!$pending.value) return resolve(!$invalid.value)
+-      const unwatch = watch($pending, () => {
+-        resolve(!$invalid.value)
+-        unwatch()
+-      })
+-    })
++    for (;;) {
++      await nextTick()
++      // A new row may have lazy rules, so touch it before checking pending state.
++      const addedRows = keyedRows?.value.filter(row => !checkedRows.has(row))
++      if (addedRows?.length) {
++        addedRows.forEach(row => {
++          checkedRows.add(row)
++          row.$touch()
++          if (mergedConfig.$rewardEarly) row.$commit()
++        })
++      } else if (!$pending.value) {
++        return !$invalid.value
++      } else {
++        await new Promise(resolve => {
++          const unwatch = watch(keyedRows ? [$pending, keyedRows] : $pending, () => {
++            unwatch()
++            resolve()
++          })
++        })
++      }
++    }
+   }
+ 
+   /**
+@@ -519,23 +610,26 @@ export function setValidations ({
+     return (childResults.value || {})[key]
+   }
+ 
++  const hasKeyedCollections = childResults && resultsCache.collections.size > 0
++  const initialExternalResults = childResults && { ...unwrap(externalResults) }
++  const externalResultsSnapshot = hasKeyedCollections ? copyExternalResults(initialExternalResults) : initialExternalResults
++
+   function $clearExternalResults () {
++    if (!externalResults) return
++    const restored = hasKeyedCollections ? copyExternalResults(externalResultsSnapshot) : externalResultsSnapshot
+     if (isRef(externalResults)) {
+-      externalResults.value = cachedExternalResults
++      externalResults.value = restored
+     } else {
+-      // if the external results state was empty, we need to delete every property, one by one
+-      if (Object.keys(cachedExternalResults).length === 0) {
+-        Object.keys(externalResults).forEach((k) => {
+-          delete externalResults[k]
++      if (hasKeyedCollections || Object.keys(restored).length === 0) {
++        Object.keys(externalResults).forEach(key => {
++          if (!Object.prototype.hasOwnProperty.call(restored, key)) del(externalResults, key)
+         })
+-      } else {
+-        // state was not empty, so we just assign it back into the current state
+-        Object.assign(externalResults, cachedExternalResults)
+       }
++      Object.assign(externalResults, restored)
+     }
+   }
+ 
+-  return reactive({
++  const node = {
+     ...results,
+     // NOTE: The order here is very important, since we want to override
+     // some of the *results* meta fields with the collective version of it
+@@ -553,6 +647,7 @@ export function setValidations ({
+     $silentErrors,
+     $validate,
+     $commit,
++    ...($each && { $each }),
+     // if there are no child results, we are inside a nested property
+     ...(childResults && {
+       $getResultsForChild,
+@@ -561,5 +656,16 @@ export function setValidations ({
+     }),
+     // add each nested property's state
+     ...nestedResults
+-  })
++  }
++  const validation = row?.result || reactive(node)
++  if (keyedRows) keyedRowsByResult.set(validation, keyedRows)
++  else keyedRowsByResult.delete(validation)
++  if (row?.result) {
++    // A reactive rule change can rebuild the row's fields while its ID stays active.
++    Object.keys(validation).forEach(key => {
++      if (!Object.prototype.hasOwnProperty.call(node, key)) del(validation, key)
++    })
++    Object.keys(node).forEach(key => set(validation, key, node[key]))
++  }
++  return validation
+ }
+diff --git a/packages/vuelidate/src/index.js b/packages/vuelidate/src/index.js
+index 57bc62d..314b69f 100644
+--- a/packages/vuelidate/src/index.js
++++ b/packages/vuelidate/src/index.js
+@@ -1,3 +1,4 @@
++import * as VueDemi from 'vue-demi'
+ import { watch, computed, getCurrentInstance, onBeforeMount, onBeforeUnmount, isRef, ref, reactive } from 'vue-demi'
+ import { isFunction, unwrap, isProxy } from './utils'
+ import { setValidations } from './core'
+@@ -5,6 +6,8 @@ import ResultsStorage from './storage'
+ import { CollectFlag, nestedValidations } from './utils/injectNestedComponentValidations'
+ import { ComputedProxyFactory } from './utils/ComputedProxyFactory'
+ 
++const { getCurrentScope, onScopeDispose } = VueDemi
++
+ /**
+  * @typedef GlobalConfig
+  * @property {String} [$registerAs] - Config Object
+@@ -49,6 +52,8 @@ export function useVuelidate (validations, state, globalConfig = {}) {
+   }
+   const validationResults = ref({})
+   const resultsCache = new ResultsStorage()
++  const scope = getCurrentScope?.()
++  if (scope) onScopeDispose(() => resultsCache.stop())
+ 
+   const {
+     childResults,
+@@ -106,7 +111,10 @@ export function useVuelidate (validations, state, globalConfig = {}) {
+     // send all the data to the parent when the function is invoked inside setup.
+     sendValidationResultsToParent.forEach((f) => f(validationResults, { $registerAs, $scope, $stopPropagation }))
+     // before this component is destroyed, remove all the data from the parent.
+-    onBeforeUnmount(() => removeValidationResultsFromParent.forEach((f) => f($registerAs)))
++    onBeforeUnmount(() => {
++      removeValidationResultsFromParent.forEach((f) => f($registerAs))
++      if (!scope) resultsCache.stop()
++    })
+   }
+ 
+   return computed(() => {
+diff --git a/packages/vuelidate/src/storage.js b/packages/vuelidate/src/storage.js
+index fb22083..2b8e050 100644
+--- a/packages/vuelidate/src/storage.js
++++ b/packages/vuelidate/src/storage.js
+@@ -1,8 +1,38 @@
+ import { unwrap } from './utils'
+ 
+ export default class ResultsStorage {
+-  constructor () {
++  constructor (keyed = false) {
++    this.keyed = keyed
+     this.storage = new Map()
++    this.collections = new Map()
++    this.autoDirtyWatches = []
++  }
++
++  rebuild (build) {
++    const previousCollections = this.collections
++    this.collections = new Map()
++    this.autoDirtyWatches.forEach(stop => stop())
++    this.autoDirtyWatches = []
++    this.unusedPaths = this.keyed ? new Set(this.storage.keys()) : null
++
++    const result = build(previousCollections)
++
++    previousCollections.forEach(collection => collection.stop())
++    // Keep dirty state for conditional rules while releasing their inactive watchers.
++    this.unusedPaths?.forEach(path => {
++      const { result } = this.storage.get(path)
++      result.$unwatch?.()
++      this.storage.set(path, { result: { $dirty: result.$dirty }, rules: null })
++    })
++    return result
++  }
++
++  stop () {
++    this.collections.forEach(collection => collection.stop())
++    this.collections.clear()
++    this.autoDirtyWatches.forEach(stop => stop())
++    this.autoDirtyWatches = []
++    if (this.keyed) this.storage.forEach(({ result }) => result.$unwatch?.())
+   }
+ 
+   /**
+@@ -10,19 +40,25 @@ export default class ResultsStorage {
+    * @param {String} path
+    * @param {Object<NormalizedValidator>} rules
+    * @param {ValidationResult} result
++   * @param {GlobalConfig} config
+    */
+-  set (path, rules, result) {
+-    this.storage.set(path, { rules, result })
++  set (path, rules, result, config) {
++    const storedRules = this.keyed
++      ? Object.keys(rules).reduce((copy, key) => {
++        copy[key] = { ...rules[key] }
++        return copy
++      }, {})
++      : rules
++    this.storage.set(path, { rules: storedRules, result, config })
+   }
+ 
+   /**
+    * Check if the stored `results` for the provided `path` have the same `rules` compared to 'storedRules'
+-   * @param {String} path
+    * @param {Object<NormalizedValidator>} rules
+    * @param {Object<NormalizedValidator>} storedRules
+    * @return {Boolean}
+    */
+-  checkRulesValidity (path, rules, storedRules) {
++  checkRulesValidity (rules, storedRules) {
+     const storedRulesKeys = Object.keys(storedRules)
+     const newRulesKeys = Object.keys(rules)
+ 
+@@ -32,7 +68,14 @@ export default class ResultsStorage {
+     if (!hasAllValidators) return false
+ 
+     return newRulesKeys.every(ruleKey => {
++      if (this.keyed) {
++        const rule = rules[ruleKey]
++        const stored = storedRules[ruleKey]
++        if (rule.$validator !== stored.$validator || rule.$async !== stored.$async ||
++          rule.$message !== stored.$message || rule.$watchTargets !== stored.$watchTargets) return false
++      }
+       if (!rules[ruleKey].$params) return true
++      if (!storedRules[ruleKey].$params) return false
+       return Object.keys(rules[ruleKey].$params)
+         .every(paramKey => {
+           // make sure to unwrap before comparing
+@@ -42,17 +85,21 @@ export default class ResultsStorage {
+   }
+ 
+   /**
+-   * Returns the matched result if catche is valid
++   * Returns the matched result if the cache is valid
+    * @param {String} path
+    * @param {Object<NormalizedValidator>} rules
++   * @param {GlobalConfig} config
+    * @return {{$partial: boolean, $dirty: Ref<Boolean>, $unwatch: function}|undefined|ValidationResult}
+    */
+-  get (path, rules) {
++  get (path, rules, config) {
++    this.unusedPaths?.delete(path)
+     const storedRuleResultPair = this.storage.get(path)
+     if (!storedRuleResultPair) return undefined
+-    const { rules: storedRules, result } = storedRuleResultPair
++    const { rules: storedRules, result, config: storedConfig } = storedRuleResultPair
+ 
+-    const isValidCache = this.checkRulesValidity(path, rules, storedRules)
++    const isValidCache = storedRules &&
++      (!this.keyed || (config.$lazy === storedConfig.$lazy && config.$rewardEarly === storedConfig.$rewardEarly)) &&
++      this.checkRulesValidity(rules, storedRules)
+ 
+     const $unwatch = result.$unwatch ? result.$unwatch : () => ({})
+ 
+diff --git a/packages/vuelidate/src/utils/createResults.js b/packages/vuelidate/src/utils/createResults.js
+index 5a55cc5..2456cb0 100644
+--- a/packages/vuelidate/src/utils/createResults.js
++++ b/packages/vuelidate/src/utils/createResults.js
+@@ -44,7 +44,8 @@ function normalizeValidatorResponse (result) {
+  * @param {Ref<*>[]} watchTargets
+  * @param {Object} siblingState
+  * @param {Ref<Boolean>} $lastInvalidState
+- * @param {Ref<Number>} $lastCommittedOn
++ * @param {Ref<Number>} $commitCount
++ * @param {Boolean} latestOnly - Ignore superseded runs for keyed rows
+  * @return {{ $invalid: Ref<Boolean>, $unwatch: WatchStopHandle }}
+  */
+ function createAsyncResult (
+@@ -61,24 +62,30 @@ function createAsyncResult (
+   watchTargets = [],
+   siblingState,
+   $lastInvalidState,
+-  $lastCommittedOn
++  $commitCount,
++  latestOnly
+ ) {
+   const $invalid = ref(!!$dirty.value)
+-  const $pendingCounter = ref(0)
++  let pendingCount = 0
+ 
+-  $pending.value = false
+-
+-  const $unwatch = watch(
+-    [model, $dirty].concat(watchTargets, $lastCommittedOn),
+-    () => {
++  const stop = watch(
++    [model, $dirty].concat(watchTargets, $commitCount),
++    (_, __, onCleanup) => {
++      if ($lazy && !$dirty.value) {
++        if (latestOnly) {
++          $invalid.value = false
++          $pending.value = false
++        }
++        return
++      }
+       if (
+-        // if $lazy and not dirty, return
+-        ($lazy && !$dirty.value) ||
+         // if in $rewardEarly mode and no previous errors, nothing pending, return
+         ($rewardEarly && !$lastInvalidState.value && !$pending.value)
+       ) {
+         return
+       }
++      let current = true
++      if (latestOnly) onCleanup(() => { current = false })
+       let ruleResult
+       // make sure we dont break if a validator throws
+       try {
+@@ -88,28 +95,33 @@ function createAsyncResult (
+         ruleResult = Promise.reject(err)
+       }
+ 
+-      $pendingCounter.value++
+-      $pending.value = !!$pendingCounter.value
++      if (!latestOnly) pendingCount++
++      $pending.value = true
+       // ensure $invalid is false, while validator is resolving
+       $invalid.value = false
+ 
++      function settle (response, invalid) {
++        if (!current) return
++        $response.value = response
++        $invalid.value = invalid
++        $pending.value = latestOnly ? false : --pendingCount > 0
++      }
++
+       Promise.resolve(ruleResult)
+         .then(data => {
+-          $pendingCounter.value--
+-          $pending.value = !!$pendingCounter.value
+-          $response.value = data
+-          $invalid.value = normalizeValidatorResponse(data)
+-        })
+-        .catch((error) => {
+-          $pendingCounter.value--
+-          $pending.value = !!$pendingCounter.value
+-          $response.value = error
+-          $invalid.value = true
++          if (current) settle(data, normalizeValidatorResponse(data))
+         })
++        .catch(error => settle(error, true))
+     }, { immediate: true, deep: typeof model === 'object' }
+   )
+ 
+-  return { $invalid, $unwatch }
++  return {
++    $invalid,
++    $unwatch () {
++      stop()
++      if (latestOnly) $pending.value = false
++    }
++  }
+ }
+ 
+ /**
+@@ -167,11 +179,12 @@ function createSyncResult (
+  * @param {GlobalConfig} config - Vuelidate config
+  * @param {VueInstance} instance - component instance
+  * @param {string} validatorName - name of the current validator
+- * @param {string} propertyKey - the current property we are validating
+- * @param {string} propertyPath - the deep path to the validated property
++ * @param {string | Ref<string>} propertyKey - the current property we are validating
++ * @param {string | Ref<string>} propertyPath - the deep path to the validated property
+  * @param {Object} siblingState
+  * @param {Ref<Boolean>} $lastInvalidState - the last invalid state
+- * @param {Ref<Number>} $lastCommittedOn - the last time $commit was called
++ * @param {Ref<Number>} $commitCount - the number of $commit calls
++ * @param {Boolean} latestOnly - Ignore superseded runs for keyed rows
+  * @return {{ $params: *, $message: Ref<String>, $pending: Ref<Boolean>, $invalid: Ref<Boolean>, $response: Ref<*>, $unwatch: WatchStopHandle }}
+  */
+ export function createValidatorResult (
+@@ -185,7 +198,8 @@ export function createValidatorResult (
+   propertyPath,
+   siblingState,
+   $lastInvalidState,
+-  $lastCommittedOn
++  $commitCount,
++  latestOnly
+ ) {
+   const $pending = ref(false)
+   const $params = rule.$params || {}
+@@ -205,7 +219,8 @@ export function createValidatorResult (
+       rule.$watchTargets,
+       siblingState,
+       $lastInvalidState,
+-      $lastCommittedOn
++      $commitCount,
++      latestOnly
+     ))
+   } else {
+     ({ $invalid, $unwatch } = createSyncResult(
+diff --git a/packages/vuelidate/src/utils/index.js b/packages/vuelidate/src/utils/index.js
+index c5fba3c..80cf525 100644
+--- a/packages/vuelidate/src/utils/index.js
++++ b/packages/vuelidate/src/utils/index.js
+@@ -42,11 +42,10 @@ export function get (obj, stringPath, def) {
+   const path = stringPath.split('.')
+   // For each item in the path, dig into the object
+   for (let i = 0; i < path.length; i++) {
+-    // If the item isn't found, return the default (or null)
+-    if (!current[path[i]]) return def
+-
+-    // Otherwise, update the current  value
+-    current = current[path[i]]
++    const key = path[i]
++    const rows = /^\d+$/.test(key) && current.$each
++    current = Array.isArray(rows) ? rows[key] : current[key]
++    if (!current) return def
+   }
+ 
+   return current
+diff --git a/packages/vuelidate/src/utils/keyedCollection.js b/packages/vuelidate/src/utils/keyedCollection.js
+new file mode 100644
+index 0000000..d749d1f
+--- /dev/null
++++ b/packages/vuelidate/src/utils/keyedCollection.js
+@@ -0,0 +1,110 @@
++import * as VueDemi from 'vue-demi'
++import { isRef, nextTick, ref, set, shallowRef, watch } from 'vue-demi'
++import ResultsStorage from '../storage'
++import { unwrap } from './index'
++
++const { effectScope } = VueDemi
++
++export function createKeyedCollection (model, trackBy, buildRow) {
++  const rows = new Map()
++  const $each = shallowRef([])
++  let orderedRows = []
++  let retirementScheduled = false
++
++  function readRows () {
++    const items = unwrap(model)
++    const entries = new Map()
++    if (Array.isArray(items)) {
++      items.forEach((item, index) => {
++        const record = unwrap(item)
++        const id = unwrap(record?.[trackBy])
++        if (typeof id === 'string' && !entries.has(id)) entries.set(id, { record, index })
++      })
++    }
++    return entries
++  }
++
++  function createRow (id, record, index) {
++    const row = {
++      id,
++      index: ref(String(index)),
++      model: shallowRef(record),
++      resultsCache: new ResultsStorage(true),
++      scope: effectScope?.(true),
++      setModel (value) {
++        const items = unwrap(model)
++        const index = Number(row.index.value)
++        if (rows.get(id) !== row || unwrap(unwrap(items?.[index])?.[trackBy]) !== id) return
++        if (isRef(items[index])) items[index].value = value
++        else set(items, index, value)
++      }
++    }
++    rebuildRow(row)
++    return row
++  }
++
++  function rebuildRow (row) {
++    row.result = row.scope ? row.scope.run(() => buildRow(row)) : buildRow(row)
++  }
++
++  function publishRows () {
++    $each.value = orderedRows.map(row => row.result)
++  }
++
++  function reconcile (entries) {
++    const nextRows = []
++    entries.forEach(({ record, index }, id) => {
++      let row = rows.get(id)
++      if (!row) {
++        row = createRow(id, record, index)
++        rows.set(id, row)
++      } else {
++        row.index.value = String(index)
++        if (row.model.value !== record) row.model.value = record
++      }
++      nextRows.push(row)
++    })
++    if (nextRows.length === orderedRows.length && nextRows.every((row, i) => row === orderedRows[i])) return
++    orderedRows = nextRows
++    publishRows()
++    if (rows.size > orderedRows.length && !retirementScheduled) {
++      retirementScheduled = true
++      // A move can briefly remove an ID. Retire missing rows after Vue has batched the mutations.
++      nextTick(retireRows)
++    }
++  }
++
++  function stopRow (row) {
++    row.resultsCache.stop()
++    row.scope?.stop()
++  }
++
++  function retireRows () {
++    retirementScheduled = false
++    const activeRows = new Set(orderedRows)
++    rows.forEach((row, id) => {
++      if (activeRows.has(row)) return
++      rows.delete(id)
++      stopRow(row)
++    })
++  }
++
++  const stop = watch(readRows, reconcile, { immediate: true, flush: 'sync' })
++
++  return {
++    trackBy,
++    $each,
++    update (build) {
++      buildRow = build
++      orderedRows.forEach(rebuildRow)
++      publishRows()
++    },
++    stop () {
++      stop()
++      rows.forEach(stopRow)
++      rows.clear()
++      orderedRows = []
++      publishRows()
++    }
++  }
++}
+diff --git a/packages/vuelidate/src/utils/sortValidations.js b/packages/vuelidate/src/utils/sortValidations.js
+index 19223f8..82c4d18 100644
+--- a/packages/vuelidate/src/utils/sortValidations.js
++++ b/packages/vuelidate/src/utils/sortValidations.js
+@@ -3,7 +3,7 @@ import { isFunction, unwrap } from '../utils'
+ /**
+  * Sorts a validation definition into rules, configs and nested validators.
+  * @param {Object<NormalizedValidator|Function>} validationsRaw
+- * @return {{ rules: Object<NormalizedValidator>, nestedValidators: Object, config: GlobalConfig }}
++ * @return {{ rules: Object<NormalizedValidator>, nestedValidators: Object, config: GlobalConfig, each: Object }}
+  */
+ export function sortValidations (validationsRaw = {}) {
+   const validations = unwrap(validationsRaw)
+@@ -13,13 +13,14 @@ export function sortValidations (validationsRaw = {}) {
+   const nestedValidators = {}
+   const config = {}
+   let validationGroups = null
++  let each = null
+ 
+   validationKeys.forEach(key => {
+     const v = validations[key]
+ 
+     switch (true) {
+       // If it is already normalized, use it
+-      case isFunction(v.$validator):
++      case isFunction(v?.$validator):
+         rules[key] = v
+         break
+       // If it is just a function, normalize it first
+@@ -27,6 +28,9 @@ export function sortValidations (validationsRaw = {}) {
+       case isFunction(v):
+         rules[key] = { $validator: v }
+         break
++      case key === '$each' && typeof v?.$trackBy === 'string':
++        each = v
++        break
+       case key === '$validationGroups':
+         validationGroups = v
+         break
+@@ -41,5 +45,5 @@ export function sortValidations (validationsRaw = {}) {
+     }
+   })
+ 
+-  return { rules, nestedValidators, config, validationGroups }
++  return { rules, nestedValidators, config, validationGroups, each }
+ }

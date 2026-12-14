@@ -1,0 +1,921 @@
+diff --git a/tests/terminalcells/inline_style_test.go b/tests/terminalcells/inline_style_test.go
+new file mode 100644
+index 0000000..6867b32
+--- /dev/null
++++ b/tests/terminalcells/inline_style_test.go
+@@ -0,0 +1,915 @@
++package terminalcells_test
++
++import (
++	"bytes"
++	"fmt"
++	"slices"
++	"strconv"
++	"strings"
++	"testing"
++	"unicode/utf8"
++
++	"github.com/fatih/color"
++	"github.com/olekukonko/tablewriter"
++	"github.com/olekukonko/tablewriter/renderer"
++	"github.com/olekukonko/tablewriter/tw"
++)
++
++const (
++	guideURL   = "https://example.test/guide"
++	statusURL  = "https://example.test/status"
++	reportsURL = "https://example.test/reports"
++	red        = "palette 1"
++	green      = "palette 2"
++	blue       = "palette 4"
++	magenta    = "palette 5"
++	cyan       = "palette 6"
++)
++
++func TestInlineLayoutInCamelCaseHeader(t *testing.T) {
++	c := rowCase(blueprint, batch, 16, tw.WrapNormal, "June", "June")
++	c.header = []cell{{"shipDate", "ship" + sgr("31") + "Date" + sgr("0")}, plainCell("Window")}
++	c.options = []tablewriter.Option{tablewriter.WithHeaderAutoFormat(tw.On)}
++	checkLayout(t, c, "SHIP DATE")
++}
++
++func TestInlineLinkFollowsFormattedHeader(t *testing.T) {
++	c := rowCase(ocean, stream, 16, tw.WrapNormal, "api", "api")
++	c.header = []cell{{"service_health", "service_" + linked(statusURL, "health")}, plainCell("Zone")}
++	c.options = []tablewriter.Option{tablewriter.WithHeaderAutoFormat(tw.On)}
++	checkState(t, c, span{text: "HEALTH", link: statusURL})
++}
++
++func TestInlineLinkIncludesSourceSpaceInFormattedHeader(t *testing.T) {
++	const label = "release notes"
++	c := rowCase(colorized, batch, 16, tw.WrapNone, "v2", "v2")
++	c.header = []cell{{label, linked(guideURL, label)}, plainCell("Build")}
++	c.options = []tablewriter.Option{
++		tablewriter.WithHeaderAutoFormat(tw.On),
++		tablewriter.WithHeaderAutoWrap(tw.WrapNone),
++	}
++	checkState(t, c, span{text: "RELEASE NOTES", link: guideURL})
++}
++
++func TestInlineLayoutAtTrimmedCellEdges(t *testing.T) {
++	c := rowCase(colorized, batch, 0, tw.WrapNone, "   ready  ", sgr("31")+"   ready  "+sgr("0"))
++	checkLayout(t, c, "ready")
++}
++
++func TestInlineLayoutFromStreamingWidthSample(t *testing.T) {
++	c := rowCase(blueprint, stream, 0, tw.WrapTruncate, "    seed    ", linked(guideURL, "    seed    "))
++	c.rows = append(c.rows, []cell{plainCell("followup-value"), plainCell("next")})
++	checkLayout(t, c, "seed")
++}
++
++func TestInlineLayoutOfAutoHiddenEmptyColumn(t *testing.T) {
++	c := rowCase(blueprint, batch, 0, tw.WrapNone, "", sgr("31")+sgr("0"))
++	c.header = []cell{plainCell("Optional"), plainCell("Result")}
++	c.options = []tablewriter.Option{tablewriter.WithAutoHide(tw.On)}
++	checkLayout(t, c, "RESULT")
++}
++
++func TestInlineLayoutAfterTrimmedFinalNewline(t *testing.T) {
++	c := rowCase(ocean, batch, 12, tw.WrapNone, "signal\n", linked(statusURL, "signal\n"))
++	checkLayout(t, c, "signal")
++}
++
++func TestInlineLayoutWithStyleBetweenWords(t *testing.T) {
++	c := rowCase(blueprint, stream, 9, tw.WrapNormal, "plan   done", "plan "+sgr("31")+"  done"+sgr("0"))
++	checkLayout(t, c, "plan done")
++}
++
++func TestInlineLayoutOfMergedEqualCellText(t *testing.T) {
++	c := rowCase(colorized, batch, 0, tw.WrapNormal, "same", sgr("31")+"same"+sgr("0"))
++	c.rows[0][1] = cell{"same", linked(guideURL, "same")}
++	c.options = []tablewriter.Option{tablewriter.WithRowMergeMode(tw.MergeHorizontal)}
++	checkLayout(t, c, "same")
++}
++
++func TestInlineLayoutOfMergedCellsAfterStyledLabel(t *testing.T) {
++	c := rowCase(blueprint, batch, 0, tw.WrapNone, "total", "to"+sgr("31")+"tal"+sgr("0"))
++	c.rows[0] = []cell{c.rows[0][0], plainCell("pending"), plainCell("pending")}
++	c.options = []tablewriter.Option{
++		tablewriter.WithRowMergeMode(tw.MergeHorizontal),
++		tablewriter.WithRowAlignment(tw.AlignNone),
++	}
++	got, baseline := renderPair(t, c)
++	if strings.Count(baseline.text, "pending") != 1 {
++		t.Fatalf("expected the two pending cells to merge in the plain table, got %q", baseline.text)
++	}
++	requireSameLayout(t, got, baseline)
++}
++
++func TestInlineWrapKeepsZWJEmojiWhole(t *testing.T) {
++	const cluster = "👩‍💻"
++	checkWholeWrap(t, rowCase(blueprint, batch, 4, tw.WrapBreak, "A"+cluster+"XYZ",
++		sgr("31")+"A"+cluster+"XYZ"+sgr("0")), cluster)
++}
++
++func TestInlineWrapKeepsFlagWhole(t *testing.T) {
++	const cluster = "🇳🇿"
++	checkWholeWrap(t, rowCase(ocean, stream, 4, tw.WrapBreak, "x"+cluster+"tail",
++		"x"+linked(guideURL, cluster+"tail")), cluster)
++}
++
++func TestInlineWrapKeepsCombiningAccentWithBase(t *testing.T) {
++	const cluster = "e\u0301"
++	checkWholeWrap(t, rowCase(colorized, batch, 3, tw.WrapBreak, "a"+cluster+"xyz",
++		"a"+sgr("31")+cluster+sgr("0")+"xyz"), cluster)
++}
++
++func TestInlineWrapKeepsEmojiModifierWithBase(t *testing.T) {
++	const cluster = "👍🏽"
++	checkWholeWrap(t, rowCase(ocean, batch, 4, tw.WrapBreak, "A"+cluster+"XYZ",
++		"A"+linked(statusURL, cluster)+"XYZ"), cluster)
++}
++
++func TestInlineWrapKeepsIndicConjunctWhole(t *testing.T) {
++	const cluster = "क्ष"
++	checkWholeWrap(t, rowCase(colorized, stream, 4, tw.WrapBreak, "x"+cluster+"tail",
++		"x"+sgr("4")+cluster+"tail"+sgr("0")), cluster)
++}
++
++func TestInlineWrapDoesNotSplitGraphemeAtLinkBoundary(t *testing.T) {
++	const cluster = "👩‍🔧"
++	checkWholeWrap(t, rowCase(blueprint, stream, 4, tw.WrapBreak, "x"+cluster+"tail",
++		"x👩"+linked(guideURL, "‍🔧")+"tail"), cluster)
++}
++
++func TestInlineClipKeepsZWJEmojiWhole(t *testing.T) {
++	const cluster = "👩‍💻"
++	checkWholeClip(t, rowCase(ocean, batch, 4, tw.WrapTruncate, "A"+cluster+"long",
++		linked(guideURL, "A"+cluster+"long")), cluster)
++}
++
++func TestInlineClipKeepsTerminalClippedFlagWhole(t *testing.T) {
++	const cluster = "🇨🇦"
++	checkWholeClip(t, rowCase(blueprint, stream, 3, tw.WrapNone, "A"+cluster+"long",
++		"A"+sgr("31")+cluster+"long"+sgr("0")), cluster)
++}
++
++func TestInlineStylesStillApplyAfterClippingAContinuation(t *testing.T) {
++	c := rowCase(colorized, stream, 5, tw.WrapTruncate, "first\nbuildarchive",
++		sgr("31;4")+"first\nbuildarchive"+sgr("0"))
++	got, baseline := renderPair(t, c)
++	requireSameLayout(t, got, baseline)
++	lines := firstColumn(baseline.text)
++	if len(lines) != 2 {
++		t.Fatalf("expected two physical lines for the plain cell, got %q", lines)
++	}
++	prefix, clipped := strings.CutSuffix(lines[1], tw.CharEllipsis)
++	if !clipped || prefix == "" || !strings.HasPrefix("buildarchive", prefix) {
++		t.Fatalf("expected a surviving prefix before the ellipsis in %q", lines[1])
++	}
++	checkSpans(t, got, baseline, span{text: prefix, ink: ink{fg: red, flags: underline}})
++}
++
++func TestInlineClipDoesNotSplitGraphemeAtSGRBoundary(t *testing.T) {
++	const cluster = "👩‍🔧"
++	checkWholeClip(t, rowCase(colorized, batch, 3, tw.WrapNone, "A"+cluster+"long",
++		"A👩"+sgr("31")+"‍🔧long"+sgr("0")), cluster)
++}
++
++func TestInlineClipKeepsHangulSyllableWhole(t *testing.T) {
++	const cluster = "각"
++	checkWholeClip(t, rowCase(ocean, stream, 4, tw.WrapTruncate, "A"+cluster+"long",
++		linked(statusURL, "A"+cluster+"long")), cluster)
++}
++
++func TestInlineStyleAndLinkOnWrappedEmoji(t *testing.T) {
++	c := rowCase(colorized, stream, 5, tw.WrapNormal, "open 👩‍💻 guide",
++		sgr("31")+linked(guideURL, "open 👩‍💻 guide")+sgr("0"))
++	got, baseline := renderPair(t, c)
++	if !strings.Contains(baseline.text, "open") || strings.Contains(baseline.text, "open 👩‍💻") {
++		t.Fatalf("the plain fixture did not wrap before the emoji in %q", baseline.text)
++	}
++	checkSpans(t, got, baseline, span{text: "👩‍💻", ink: ink{fg: red}, link: guideURL})
++}
++
++func TestInlineSGRAcrossExplicitNewline(t *testing.T) {
++	c := rowCase(colorized, batch, 10, tw.WrapNormal, "queued\nrunning",
++		sgr("32;3")+"queued\nrunning"+sgr("0"))
++	checkState(t, c, span{text: "running", ink: ink{fg: green, flags: italic}})
++}
++
++func TestInlineDecorationScopeAcrossExplicitNewline(t *testing.T) {
++	c := rowCase(ocean, stream, 10, tw.WrapNormal, "build\noutput",
++		linked(reportsURL, sgr("31;42")+"build\n"+sgr("39")+"output"+sgr("0")))
++	checkOwnership(t, c, span{text: "build", ink: ink{fg: red, bg: green}, link: reportsURL},
++		span{text: "output", ink: ink{bg: green}, link: reportsURL})
++}
++
++func TestInlineLinkScopeAcrossEmptyExplicitLine(t *testing.T) {
++	c := rowCase(blueprint, stream, 10, tw.WrapNormal, "start\n\nfinish",
++		linked(guideURL, "start\n\nfinish"))
++	c.options = []tablewriter.Option{tablewriter.WithTrimLine(tw.Off)}
++	checkOwnership(t, c, span{text: "start", link: guideURL}, span{text: "finish", link: guideURL})
++}
++
++func TestInlineStyleStartsBeforeAndEndsWithinContinuation(t *testing.T) {
++	c := rowCase(colorized, batch, 12, tw.WrapNormal, "phase\nstop done",
++		"ph"+sgr("31;4")+"ase\nstop"+sgr("0")+" done")
++	checkOwnership(t, c, span{text: "ase", ink: ink{fg: red, flags: underline}},
++		span{text: "stop", ink: ink{fg: red, flags: underline}})
++}
++
++func TestInlineStyleOfRepeatedWrappedLabels(t *testing.T) {
++	c := rowCase(colorized, stream, 5, tw.WrapNormal, "ready ready ready",
++		sgr("31")+"ready ready "+sgr("32")+"ready"+sgr("0"))
++	checkState(t, c, span{text: "ready", ink: ink{fg: red}},
++		span{text: "ready", occurrence: 1, ink: ink{fg: red}},
++		span{text: "ready", occurrence: 2, ink: ink{fg: green}})
++}
++
++func TestInlineLinkReplacementAtExplicitLineBoundary(t *testing.T) {
++	c := rowCase(blueprint, batch, 10, tw.WrapNormal, "manual\nstatus",
++		osc8("", guideURL, st)+"manual\n"+osc8("", statusURL, st)+"status"+osc8("", "", st))
++	checkOwnership(t, c, span{text: "manual", link: guideURL}, span{text: "status", link: statusURL})
++}
++
++func TestInlineLinkTargetAcrossWordWrap(t *testing.T) {
++	const target = "https://example.test/report?view=summary;job=17"
++	c := rowCase(ocean, batch, 6, tw.WrapNormal, "check report",
++		osc8("id=job17", target, "\a")+"check "+sgr("4")+"report"+sgr("0")+osc8("", "", "\a"))
++	checkOwnership(t, c, span{text: "check", link: target}, span{text: "report", ink: ink{flags: underline}, link: target})
++}
++
++func TestInlineLinkInFooterPrintedByClose(t *testing.T) {
++	c := rowCase(ocean, stream, 10, tw.WrapNormal, "compiled", "compiled")
++	c.footer = []cell{{"full\nreport", linked(reportsURL, "full\nreport")}, plainCell("done")}
++	checkOwnership(t, c, span{text: "full", link: reportsURL}, span{text: "report", link: reportsURL})
++}
++
++func TestInlineDecorationInAppendAfterWidthDiscovery(t *testing.T) {
++	c := rowCase(blueprint, stream, 0, tw.WrapNormal, "sample", "sample")
++	c.rows = append(c.rows, []cell{{"job\nlogs", sgr("31") + linked(reportsURL, "job\nlogs") + sgr("0")}, plainCell("later")})
++	checkOwnership(t, c, span{text: "job", ink: ink{fg: red}, link: reportsURL},
++		span{text: "logs", ink: ink{fg: red}, link: reportsURL})
++}
++
++func TestInlineLinkStaysOnItsOwnRowWithEqualLabels(t *testing.T) {
++	c := rowCase(ocean, stream, 8, tw.WrapNormal, "details", linked(guideURL, "details"))
++	c.rows = append(c.rows, []cell{{"details", osc8("", statusURL, st) + "details"}, plainCell("next")})
++	checkOwnership(t, c, span{text: "details", link: guideURL}, span{text: "details", occurrence: 1, link: statusURL})
++}
++
++func TestInlineRGBForegroundSurvivesWrapping(t *testing.T) {
++	c := rowCase(colorized, batch, 5, tw.WrapNormal, "build ready",
++		sgr("38;2;22;4;49")+"build ready"+sgr("0"))
++	checkState(t, c, span{text: "ready", ink: ink{fg: "rgb 22,4,49"}})
++}
++
++func TestInlineIndexedBackgroundSurvivesHardBreak(t *testing.T) {
++	c := rowCase(colorized, stream, 10, tw.WrapNormal, "stage\ndeploy",
++		sgr("48:5:202")+"stage\ndeploy"+sgr("0"))
++	checkState(t, c, span{text: "deploy", ink: ink{bg: "palette 202"}})
++}
++
++func TestInlineForegroundResetRestoresOnlyForeground(t *testing.T) {
++	c := rowCase(colorized, batch, 20, tw.WrapNone, "open again",
++		sgr("31;42;4")+"open "+sgr("39")+"again"+sgr("0"))
++	checkCellReset(t, c, "again", ink{bg: green, flags: underline})
++}
++
++func TestInlineBackgroundResetRestoresOnlyBackground(t *testing.T) {
++	c := rowCase(colorized, stream, 20, tw.WrapNone, "bad good",
++		sgr("31;42;3")+"bad "+sgr("49")+"good"+sgr("0"))
++	checkCellReset(t, c, "good", ink{fg: red, flags: italic})
++}
++
++func TestInlineIntensityResetRestoresBoldCellTint(t *testing.T) {
++	c := rowCase(colorized, batch, 20, tw.WrapNone, "dim normal",
++		sgr("2;31")+"dim "+sgr("22")+"normal"+sgr("0"))
++	checkCellReset(t, c, "normal", ink{fg: red})
++}
++
++func TestInlineItalicResetRestoresItalicFooterTint(t *testing.T) {
++	c := rowCase(colorized, stream, 18, tw.WrapNone, "build", "build")
++	c.footer = []cell{{"summary done", sgr("31") + "summary " + sgr("23") + "done" + sgr("0")}, plainCell("ok")}
++	got, baseline := renderPair(t, c)
++	checkTint(t, baseline, "done", 0, ink{fg: magenta, bg: blue, flags: italic})
++	checkSpans(t, got, baseline, span{text: "done", ink: ink{fg: red}})
++}
++
++func TestInlineUnderlineResetRestoresUnderlinedHeaderTint(t *testing.T) {
++	c := rowCase(colorized, batch, 17, tw.WrapNone, "build", "build")
++	c.header = []cell{{"audit logs", sgr("31;4") + "audit " + sgr("24") + "logs" + sgr("0")}, plainCell("Type")}
++	c.options = []tablewriter.Option{tablewriter.WithHeaderAutoFormat(tw.Off)}
++	got, baseline := renderPair(t, c)
++	checkTint(t, baseline, "logs", 0, ink{fg: cyan, bg: blue, flags: underline})
++	checkSpans(t, got, baseline, span{text: "logs", ink: ink{fg: red}})
++}
++
++func TestInlineFullResetRestoresTintWithoutClosingLink(t *testing.T) {
++	c := rowCase(colorized, batch, 16, tw.WrapNone, "alert read",
++		linked(guideURL, sgr("31;42;3;4")+"alert "+sgr("0")+"read"))
++	got, baseline := renderPair(t, c)
++	checkTint(t, baseline, "read", 0, rowTint)
++	checkSpans(t, got, baseline, span{text: "read", link: guideURL})
++}
++
++func TestInlineEmptySGRParameterResetsTintBeforeColor(t *testing.T) {
++	c := rowCase(colorized, stream, 16, tw.WrapNone, "alert read",
++		sgr("31;42;4")+"alert "+sgr(";32")+"read"+sgr("0"))
++	checkCellReset(t, c, "read", ink{fg: green})
++}
++
++func TestInlineResetUsesEachColumnsOwnTint(t *testing.T) {
++	c := rowCase(colorized, stream, 13, tw.WrapNone, "a done", sgr("31;42")+"a "+sgr("0")+"done")
++	c.rows[0][1] = cell{"b done", sgr("31;42") + "b " + sgr("0") + "done"}
++	got, baseline := renderPair(t, c)
++	checkTint(t, baseline, "done", 0, rowTint)
++	checkTint(t, baseline, "done", 1, ink{fg: magenta, bg: green})
++	checkSpans(t, got, baseline, span{text: "done"}, span{text: "done", occurrence: 1})
++}
++
++func TestInlineSelectiveResetAtStartOfExplicitLine(t *testing.T) {
++	c := rowCase(colorized, stream, 12, tw.WrapNormal, "before\nafter",
++		sgr("31;42;4")+"before\n"+sgr("39")+"after"+sgr("0"))
++	checkCellReset(t, c, "after", ink{bg: green, flags: underline})
++}
++
++func TestInlineColorDoesNotTintRightPadding(t *testing.T) {
++	c := rowCase(blueprint, batch, 10, tw.WrapNone, "hot", sgr("31;42")+"hot")
++	checkGenerated(t, c, ' ')
++}
++
++func TestInlineLinkDoesNotIncludeAlignmentPadding(t *testing.T) {
++	c := rowCase(colorized, batch, 14, tw.WrapNone, "status", osc8("", statusURL, st)+"status")
++	c.options = []tablewriter.Option{tablewriter.WithRowAlignment(tw.AlignCenter)}
++	checkGenerated(t, c, ' ')
++}
++
++func TestInlineLinkDoesNotIncludeWrappedDivider(t *testing.T) {
++	c := rowCase(blueprint, stream, 5, tw.WrapNormal, "open 👩‍💻 guide",
++		sgr("31")+linked(guideURL, "open 👩‍💻 guide")+sgr("0"))
++	checkGenerated(t, c, '│')
++}
++
++func TestInlineLinkCloseDoesNotClearContinuingColor(t *testing.T) {
++	c := rowCase(colorized, stream, 12, tw.WrapNormal, "open\nlogs done",
++		sgr("31")+linked(reportsURL, "open\nlogs")+" done"+sgr("0"))
++	checkState(t, c, span{text: "done", ink: ink{fg: red}})
++}
++
++func TestInlineClippedLinkDoesNotIncludeEllipsis(t *testing.T) {
++	c := rowCase(ocean, stream, 5, tw.WrapTruncate, "buildreport", linked(reportsURL, "buildreport"))
++	checkGenerated(t, c, '…')
++}
++
++func TestInlineEllipsisKeepsItsCellTint(t *testing.T) {
++	c := rowCase(colorized, batch, 5, tw.WrapTruncate, "warning", sgr("31;42;4")+"warning"+sgr("0"))
++	checkGenerated(t, c, '…')
++}
++
++func TestInlineForcedBreakMarkerKeepsItsUsualStyle(t *testing.T) {
++	c := rowCase(blueprint, batch, 5, tw.WrapBreak, "abcdefghijk", sgr("31")+linked(guideURL, "abcdefghijk")+sgr("0"))
++	checkGenerated(t, c, '↩')
++}
++
++func TestInlineLinkFromClippedFooterDoesNotReachBottomBorder(t *testing.T) {
++	c := rowCase(ocean, stream, 5, tw.WrapNormal, "build", "build")
++	c.footer = []cell{{"fullreport", linked(reportsURL, "fullreport")}, plainCell("done")}
++	c.options = []tablewriter.Option{tablewriter.WithFooterAutoWrap(tw.WrapTruncate)}
++	checkGenerated(t, c, '┘')
++}
++
++type rendererKind int
++
++const (
++	blueprint rendererKind = iota
++	colorized
++	ocean
++)
++
++type mode bool
++
++const (
++	batch  mode = false
++	stream mode = true
++)
++
++type cell struct {
++	plain, decorated string
++}
++
++func plainCell(text string) cell { return cell{text, text} }
++
++type scenario struct {
++	renderer       rendererKind
++	mode           mode
++	width, wrap    int
++	header, footer []cell
++	rows           [][]cell
++	options        []tablewriter.Option
++}
++
++func rowCase(r rendererKind, m mode, width, wrap int, plain, decorated string) scenario {
++	return scenario{
++		renderer: r, mode: m, width: width, wrap: wrap,
++		rows: [][]cell{{{plain, decorated}, plainCell("ok")}},
++	}
++}
++
++var rowTint = ink{fg: cyan, bg: blue, flags: bold}
++
++func render(t *testing.T, c scenario, decorated bool) string {
++	t.Helper()
++	var buf bytes.Buffer
++	var r tw.Renderer
++	switch c.renderer {
++	case blueprint:
++		r = renderer.NewBlueprint()
++	case ocean:
++		r = renderer.NewOcean()
++	case colorized:
++		r = renderer.NewColorized(renderer.ColorizedConfig{
++			Header: renderer.Tint{FG: renderer.Colors{color.FgCyan, color.Underline}, BG: renderer.Colors{color.BgBlue}},
++			Column: renderer.Tint{
++				FG: renderer.Colors{color.FgCyan, color.Bold}, BG: renderer.Colors{color.BgBlue},
++				Columns: []renderer.Tint{
++					{FG: renderer.Colors{color.FgCyan, color.Bold}, BG: renderer.Colors{color.BgBlue}},
++					{FG: renderer.Colors{color.FgMagenta}, BG: renderer.Colors{color.BgGreen}},
++				},
++			},
++			Footer: renderer.Tint{FG: renderer.Colors{color.FgMagenta, color.Italic}, BG: renderer.Colors{color.BgBlue}},
++		})
++	}
++	options := []tablewriter.Option{
++		tablewriter.WithRenderer(r),
++		tablewriter.WithRowAutoWrap(c.wrap),
++		tablewriter.WithTrimSpace(tw.On),
++		tablewriter.WithTrimTab(tw.On),
++	}
++	if c.width > 0 {
++		// The public column widths include the default one space of padding on each side.
++		widths := tw.NewMapper[int, int]().Set(0, c.width+2).Set(1, 8)
++		options = append(options, tablewriter.WithColumnWidths(widths))
++	}
++	if c.mode == stream {
++		options = append(options, tablewriter.WithStreaming(tw.StreamConfig{Enable: true}))
++	}
++	table := tablewriter.NewTable(&buf, append(options, c.options...)...)
++	if c.mode == stream {
++		if err := table.Start(); err != nil {
++			t.Fatalf("Start failed with %v", err)
++		}
++	}
++	values := func(cells []cell) []string {
++		row := make([]string, len(cells))
++		for i, cell := range cells {
++			row[i] = cell.plain
++			if decorated {
++				row[i] = cell.decorated
++			}
++		}
++		return row
++	}
++	if len(c.header) > 0 {
++		table.Header(values(c.header))
++	}
++	for _, row := range c.rows {
++		if err := table.Append(values(row)); err != nil {
++			t.Fatalf("Append failed with %v", err)
++		}
++	}
++	if len(c.footer) > 0 {
++		table.Footer(values(c.footer))
++	}
++	if c.mode == stream {
++		if err := table.Close(); err != nil {
++			t.Fatalf("Close failed with %v", err)
++		}
++	} else if err := table.Render(); err != nil {
++		t.Fatalf("Render failed with %v", err)
++	}
++	return buf.String()
++}
++
++func renderPair(t *testing.T, c scenario) (screen, screen) {
++	t.Helper()
++	if c.renderer == colorized {
++		// Test buffers have no TTY. Enable the configured tints explicitly.
++		t.Setenv("NO_COLOR", "")
++		original := color.NoColor
++		color.NoColor = false
++		t.Cleanup(func() { color.NoColor = original })
++	}
++	return readScreen(t, render(t, c, true)), readScreen(t, render(t, c, false))
++}
++
++func checkLayout(t *testing.T, c scenario, expectedPlainText string) {
++	t.Helper()
++	got, baseline := renderPair(t, c)
++	if !strings.Contains(baseline.text, expectedPlainText) {
++		t.Fatalf("plain fixture is missing %q in %q", expectedPlainText, baseline.text)
++	}
++	requireSameLayout(t, got, baseline)
++}
++
++func requireSameLayout(t *testing.T, got, baseline screen) {
++	t.Helper()
++	if got.text != baseline.text {
++		t.Fatalf("visible decorated layout\n%s\ndiffers from the plain layout\n%s", got.text, baseline.text)
++	}
++}
++
++func firstColumn(text string) []string {
++	var cells []string
++	for _, line := range strings.Split(text, "\n") {
++		if afterBorder, ok := strings.CutPrefix(line, "│"); ok {
++			if value, _, ok := strings.Cut(afterBorder, "│"); ok {
++				cells = append(cells, strings.TrimSpace(value))
++			}
++		}
++	}
++	return cells
++}
++
++func checkWholeWrap(t *testing.T, c scenario, cluster string) {
++	t.Helper()
++	got, baseline := renderPair(t, c)
++	requireSameLayout(t, got, baseline)
++	lines := firstColumn(got.text)
++	if len(lines) < 2 {
++		t.Fatalf("expected multiple wrapped cell lines, got %q", lines)
++	}
++	var joined strings.Builder
++	for _, line := range lines {
++		joined.WriteString(strings.TrimSuffix(line, tw.CharBreak))
++	}
++	if want := c.rows[0][0].plain; joined.String() != want {
++		t.Fatalf("wrapped cell contains %q, want the complete source text %q", lines, want)
++	}
++	for _, line := range lines {
++		if strings.Contains(line, cluster) {
++			return
++		}
++	}
++	t.Fatalf("wrapping split the grapheme %q across %q", cluster, lines)
++}
++
++func checkWholeClip(t *testing.T, c scenario, cluster string) {
++	t.Helper()
++	got, baseline := renderPair(t, c)
++	requireSameLayout(t, got, baseline)
++	lines := firstColumn(got.text)
++	if len(lines) != 1 {
++		t.Fatalf("expected one clipped cell line, got %q", lines)
++	}
++	text := strings.TrimSuffix(lines[0], tw.CharEllipsis)
++	source := c.rows[0][0].plain
++	left, _, _ := strings.Cut(source, cluster)
++	if !strings.HasPrefix(source, text) || !strings.HasPrefix(text, left) || text == source {
++		t.Fatalf("clipped cell %q must contain a shortened prefix of %q starting with %q", text, source, left)
++	}
++	if len(text) > len(left) && len(text) < len(left)+len(cluster) {
++		t.Fatalf("clipping split the grapheme %q in %q", cluster, text)
++	}
++}
++
++type span struct {
++	text       string
++	occurrence int
++	ink        ink
++	link       string
++}
++
++func locate(t *testing.T, text, target string, occurrence int) int {
++	t.Helper()
++	start := 0
++	for i := 0; i <= occurrence; i++ {
++		found := strings.Index(text[start:], target)
++		if found == -1 {
++			t.Fatalf("cannot find occurrence %d of %q in %q", occurrence+1, target, text)
++		}
++		start += found + len(target)
++	}
++	return start - len(target)
++}
++
++func overlay(base state, s span) state {
++	if s.ink.fg != "" {
++		base.fg = s.ink.fg
++	}
++	if s.ink.bg != "" {
++		base.bg = s.ink.bg
++	}
++	base.flags |= s.ink.flags
++	base.link = s.link
++	return base
++}
++
++func checkState(t *testing.T, c scenario, spans ...span) {
++	t.Helper()
++	got, baseline := renderPair(t, c)
++	checkSpans(t, got, baseline, spans...)
++}
++
++func checkSpans(t *testing.T, got, baseline screen, spans ...span) {
++	t.Helper()
++	for _, s := range spans {
++		a := locate(t, got.text, s.text, s.occurrence)
++		b := locate(t, baseline.text, s.text, s.occurrence)
++		for i := range s.text {
++			checkAt(t, got, a+i, overlay(baseline.states[b+i], s))
++		}
++	}
++}
++
++func checkCellReset(t *testing.T, c scenario, text string, overrides ink) {
++	t.Helper()
++	got, baseline := renderPair(t, c)
++	checkTint(t, baseline, text, 0, rowTint)
++	checkSpans(t, got, baseline, span{text: text, ink: overrides})
++}
++
++func checkTint(t *testing.T, baseline screen, target string, occurrence int, want ink) {
++	t.Helper()
++	i := locate(t, baseline.text, target, occurrence)
++	checkAt(t, baseline, i, state{ink: want})
++}
++
++func checkOwnership(t *testing.T, c scenario, spans ...span) {
++	t.Helper()
++	got, baseline := renderPair(t, c)
++	requireSameLayout(t, got, baseline)
++	want := slices.Clone(baseline.states)
++	for _, s := range spans {
++		start := locate(t, baseline.text, s.text, s.occurrence)
++		for i := range s.text {
++			want[start+i] = overlay(want[start+i], s)
++		}
++	}
++	for i, r := range got.text {
++		if r != '\n' && r != '\r' {
++			checkAt(t, got, i, want[i])
++		}
++	}
++}
++
++func checkGenerated(t *testing.T, c scenario, glyph rune) {
++	t.Helper()
++	got, baseline := renderPair(t, c)
++	requireSameLayout(t, got, baseline)
++	if !strings.ContainsRune(baseline.text, glyph) {
++		t.Fatalf("plain fixture did not produce %q in %q", glyph, baseline.text)
++	}
++	for i, r := range got.text {
++		if r == glyph {
++			checkAt(t, got, i, baseline.states[i])
++		}
++	}
++}
++
++func checkAt(t *testing.T, got screen, i int, want state) {
++	t.Helper()
++	if actual := got.states[i]; actual != want {
++		lineStart := strings.LastIndexByte(got.text[:i], '\n') + 1
++		line, _, _ := strings.Cut(got.text[lineStart:], "\n")
++		r, _ := utf8.DecodeRuneInString(got.text[i:])
++		t.Fatalf("terminal state at %q in %q is %+v, want %+v", r, line, actual, want)
++	}
++}
++
++// The screen reader models the effect of terminal controls on visible runes.
++// It recognizes ECMA-48 SGR, xterm's indexed and direct color forms, and OSC 8.
++// State persists across line breaks just as it does in a terminal.
++type attributes uint16
++
++const (
++	bold attributes = 1 << iota
++	faint
++	italic
++	underline
++	doubleUnderline
++	blink
++	inverse
++	conceal
++	strike
++)
++
++type ink struct {
++	fg, bg string
++	flags  attributes
++}
++
++type state struct {
++	ink
++	link string
++}
++
++type screen struct {
++	text   string
++	states []state // indexed by visible byte offset, with the same state for every byte of a rune
++}
++
++const st = "\x1b\\"
++
++func sgr(params string) string { return "\x1b[" + params + "m" }
++
++func osc8(params, uri, terminator string) string {
++	return "\x1b]8;" + params + ";" + uri + terminator
++}
++
++func linked(uri, text string) string {
++	return osc8("", uri, st) + text + osc8("", "", st)
++}
++
++func readScreen(t *testing.T, raw string) screen {
++	t.Helper()
++	var visible strings.Builder
++	var active state
++	var states []state
++	for len(raw) > 0 {
++		switch {
++		case strings.HasPrefix(raw, "\x1b["), raw[0] == 0x9b:
++			params := raw[1:]
++			if raw[0] == '\x1b' {
++				params = raw[2:]
++			}
++			end := strings.IndexFunc(params, func(r rune) bool { return r >= 0x40 && r <= 0x7e })
++			if end < 0 || params[end] != 'm' {
++				t.Fatalf("invalid or unexpected CSI in terminal output near %.72q", raw)
++			}
++			if err := active.ink.apply(params[:end]); err != nil {
++				t.Fatalf("invalid SGR %q in terminal output (%v)", params[:end], err)
++			}
++			raw = params[end+1:]
++		case strings.HasPrefix(raw, "\x1b]"), raw[0] == 0x9d:
++			body := raw[1:]
++			if raw[0] == '\x1b' {
++				body = raw[2:]
++			}
++			end := strings.IndexAny(body, "\a\x1b")
++			if i := strings.IndexByte(body, 0x9c); i >= 0 && (end < 0 || i < end) {
++				end = i
++			}
++			if end < 0 {
++				t.Fatalf("unterminated OSC in terminal output near %.72q", raw)
++			}
++			next := end + 1
++			if body[end] == '\x1b' {
++				if !strings.HasPrefix(body[end:], st) {
++					t.Fatalf("invalid OSC terminator in terminal output near %.72q", raw)
++				}
++				next++
++			}
++			command, args, _ := strings.Cut(body[:end], ";")
++			if command == "8" {
++				_, uri, ok := strings.Cut(args, ";")
++				if !ok {
++					t.Fatalf("invalid OSC 8 link in terminal output %q", body[:end])
++				}
++				active.link = uri
++			}
++			raw = body[next:]
++		default:
++			r, size := utf8.DecodeRuneInString(raw)
++			if (r == utf8.RuneError && size == 1) || r == '\x1b' || r == '\a' {
++				t.Fatalf("invalid visible rune or escape in terminal output near %.72q", raw)
++			}
++			visible.WriteString(raw[:size])
++			for i := 0; i < size; i++ {
++				states = append(states, active)
++			}
++			raw = raw[size:]
++		}
++	}
++	return screen{visible.String(), states}
++}
++
++func (s *ink) apply(params string) error {
++	for fields := strings.Split(params, ";"); len(fields) > 0; {
++		field := fields[0]
++		fields = fields[1:]
++		primary, subparams, colon := strings.Cut(field, ":")
++		if primary == "" {
++			primary = "0"
++		}
++		code, err := strconv.Atoi(primary)
++		if err != nil {
++			return err
++		}
++		switch {
++		case code == 38 || code == 48:
++			var colorFields []string
++			if colon {
++				colorFields = strings.Split(subparams, ":")
++			} else {
++				if len(fields) == 0 {
++					return fmt.Errorf("missing color mode")
++				}
++				mode, err := strconv.Atoi(fields[0])
++				if err != nil {
++					return err
++				}
++				var n int
++				switch mode {
++				case 2:
++					n = 4
++				case 5:
++					n = 2
++				default:
++					return fmt.Errorf("unknown color mode %d", mode)
++				}
++				if len(fields) < n {
++					return fmt.Errorf("incomplete color")
++				}
++				colorFields, fields = fields[:n], fields[n:]
++			}
++			value, err := readColor(colorFields)
++			if err != nil {
++				return err
++			}
++			if code == 38 {
++				s.fg = value
++			} else {
++				s.bg = value
++			}
++		case code >= 30 && code <= 37:
++			s.fg = palette(code - 30)
++		case code == 39:
++			s.fg = ""
++		case code >= 40 && code <= 47:
++			s.bg = palette(code - 40)
++		case code == 49:
++			s.bg = ""
++		case code >= 90 && code <= 97:
++			s.fg = palette(code - 90 + 8)
++		case code >= 100 && code <= 107:
++			s.bg = palette(code - 100 + 8)
++		default:
++			s.applyAttributes(code, subparams)
++		}
++	}
++	return nil
++}
++
++func (s *ink) applyAttributes(code int, subparams string) {
++	switch code {
++	case 0:
++		*s = ink{}
++	case 1:
++		s.flags |= bold
++	case 2:
++		s.flags |= faint
++	case 3:
++		s.flags |= italic
++	case 4, 21:
++		s.flags &^= underline | doubleUnderline
++		switch {
++		case code == 21 || subparams == "2":
++			s.flags |= doubleUnderline
++		case subparams != "0":
++			s.flags |= underline
++		}
++	case 5, 6:
++		s.flags |= blink
++	case 7:
++		s.flags |= inverse
++	case 8:
++		s.flags |= conceal
++	case 9:
++		s.flags |= strike
++	case 22:
++		s.flags &^= bold | faint
++	case 23:
++		s.flags &^= italic
++	case 24:
++		s.flags &^= underline | doubleUnderline
++	case 25:
++		s.flags &^= blink
++	case 27:
++		s.flags &^= inverse
++	case 28:
++		s.flags &^= conceal
++	case 29:
++		s.flags &^= strike
++	}
++}
++
++func palette(index int) string { return "palette " + strconv.Itoa(index) }
++
++func readColor(fields []string) (string, error) {
++	mode, err := strconv.Atoi(fields[0])
++	if err != nil {
++		return "", err
++	}
++	if mode == 5 && len(fields) == 2 {
++		index, err := strconv.Atoi(fields[1])
++		return palette(index), err
++	}
++	if mode == 2 && (len(fields) == 4 || len(fields) == 5) {
++		var rgb [3]int
++		for i, field := range fields[len(fields)-3:] {
++			value, err := strconv.Atoi(field)
++			if err != nil {
++				return "", err
++			}
++			rgb[i] = value
++		}
++		return fmt.Sprintf("rgb %d,%d,%d", rgb[0], rgb[1], rgb[2]), nil
++	}
++	return "", fmt.Errorf("invalid color %q", fields)
++}

@@ -1,0 +1,1955 @@
+diff --git a/encoder/golangtest/cli_and_dashboard_test.go b/encoder/golangtest/cli_and_dashboard_test.go
+new file mode 100644
+index 0000000..9291848
+--- /dev/null
++++ b/encoder/golangtest/cli_and_dashboard_test.go
+@@ -0,0 +1,190 @@
++package golangtest_test
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/K-Phoen/grabana/dashboard"
++	"github.com/K-Phoen/grabana/row"
++	"github.com/K-Phoen/grabana/text"
++	"github.com/stretchr/testify/require"
++)
++
++func TestCLIConvertGoRenderedExampleDashboard(t *testing.T) {
++	renderedJSON := runCLIRender(t, filepath.Join("examples", "dashboard.yaml"))
++
++	jsonPath := filepath.Join(t.TempDir(), "rendered_dashboard.json")
++	require.NoError(t, os.WriteFile(jsonPath, renderedJSON, 0o600))
++
++	goSrc := runCLIConvertGo(t, jsonPath, "--input")
++	actualJSON := compileAndEvalDashboardJSON(t, goSrc)
++	assertBoardJSONEquivalent(t, renderedJSON, actualJSON)
++}
++
++func TestCLIConvertGoRenderedLogsExample(t *testing.T) {
++	renderedJSON := runCLIRender(t, filepath.Join("examples", "logs-panel.yaml"))
++
++	jsonPath := filepath.Join(t.TempDir(), "rendered_logs.json")
++	require.NoError(t, os.WriteFile(jsonPath, renderedJSON, 0o600))
++
++	goSrc := runCLIConvertGo(t, jsonPath, "--input")
++	actualJSON := compileAndEvalDashboardJSON(t, goSrc)
++	assertBoardJSONEquivalent(t, renderedJSON, actualJSON)
++}
++
++func TestCLIConvertGoRenderedStatExample(t *testing.T) {
++	renderedJSON := runCLIRender(t, filepath.Join("examples", "stat-panel.yaml"))
++
++	jsonPath := filepath.Join(t.TempDir(), "rendered_stat.json")
++	require.NoError(t, os.WriteFile(jsonPath, renderedJSON, 0o600))
++
++	goSrc := runCLIConvertGo(t, jsonPath, "--input")
++	actualJSON := compileAndEvalDashboardJSON(t, goSrc)
++	assertBoardJSONEquivalent(t, renderedJSON, actualJSON)
++}
++
++func TestCLIConvertGoShortFlagCollapsedRowFixture(t *testing.T) {
++	repoRoot := findRepoRoot(t)
++	fixturePath := filepath.Join(repoRoot, "decoder", "testdata", "single_collapsed_row.json")
++
++	expectedJSON, err := os.ReadFile(fixturePath)
++	require.NoError(t, err)
++
++	goSrc := runCLIConvertGo(t, fixturePath, "-i")
++	actualJSON := compileAndEvalDashboardJSON(t, goSrc)
++	assertBoardJSONEquivalent(t, expectedJSON, actualJSON)
++}
++
++func TestDashboardMetadataAndReadOnlyDefaults(t *testing.T) {
++	b, err := dashboard.New(
++		"Service SLO Overview",
++		dashboard.ID(42),
++		dashboard.UID("slo-overview-uid"),
++		dashboard.Slug("service-slo-overview"),
++		dashboard.ReadOnly(),
++		dashboard.DefaultTooltip(),
++		dashboard.AutoRefresh("30s"),
++		dashboard.Tags([]string{"slo", "production"}),
++		dashboard.Time("now-12h", "now-5m"),
++		dashboard.Timezone(dashboard.UTC),
++		dashboard.Row(
++			"Summary",
++			row.WithText("Header", text.Markdown("SLO summary")),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestDashboardCustomIANATimezone(t *testing.T) {
++	b, err := dashboard.New(
++		"Regional Operations",
++		dashboard.Timezone(dashboard.TimezoneOption("America/New_York")),
++		dashboard.Row(
++			"Region",
++			row.WithText("Notice", text.HTML("<p>Eastern time</p>")),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestDashboardExplicitEmptyTagsSlice(t *testing.T) {
++	b, err := dashboard.New(
++		"Untagged Dashboard",
++		dashboard.Editable(),
++		dashboard.SharedCrossHair(),
++		dashboard.Tags([]string{}),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestDashboardExplicitEmptyTimeRange(t *testing.T) {
++	b, err := dashboard.New(
++		"Unbounded Time Dashboard",
++		dashboard.Time("", ""),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestDashboardExternalLinksOptions(t *testing.T) {
++	b, err := dashboard.New(
++		"Linked Runbooks",
++		dashboard.ExternalLinks(
++			dashboard.ExternalLink{
++				Title:                 "Primary Runbook",
++				Description:           "Incident response runbook",
++				URL:                   "https://runbooks.example.com/primary",
++				Icon:                  dashboard.IconDoc,
++				IncludeTimeRange:      true,
++				IncludeVariableValues: true,
++				OpenInNewTab:          true,
++			},
++			dashboard.ExternalLink{
++				Title: "Status Page",
++				URL:   "https://status.example.com",
++				Icon:  dashboard.IconCloud,
++			},
++			dashboard.ExternalLink{
++				Title: "Default External Icon",
++				URL:   "https://docs.example.com",
++			},
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestDashboardLinksAndTagAnnotationsInterleaved(t *testing.T) {
++	b, err := dashboard.New(
++		"Annotated Fleet Overview",
++		dashboard.DashboardLinks(
++			dashboard.DashboardLink{
++				Title:                 "Kubernetes Dashboards",
++				Tags:                  []string{"k8s", "infra"},
++				AsDropdown:            true,
++				IncludeTimeRange:      true,
++				IncludeVariableValues: true,
++				OpenInNewTab:          true,
++			},
++		),
++		dashboard.ExternalLinks(
++			dashboard.ExternalLink{
++				Title:        "Alerting Console",
++				Description:  "On-call console",
++				URL:          "https://alerts.example.com",
++				Icon:         dashboard.IconBolt,
++				OpenInNewTab: true,
++			},
++		),
++		dashboard.DashboardLinks(
++			dashboard.DashboardLink{
++				Title: "Service Peers",
++				Tags:  []string{"peer"},
++			},
++		),
++		dashboard.TagsAnnotation(dashboard.TagAnnotation{
++			Name:       "Releases",
++			Datasource: "-- Grafana --",
++			IconColor:  "#5794F2",
++			Tags:       []string{"release", "canary"},
++		}),
++		dashboard.TagsAnnotation(dashboard.TagAnnotation{
++			Name:       "Incidents",
++			Datasource: "events-db",
++			IconColor:  "#E02F44",
++			Tags:       []string{"sev1"},
++		}),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
+diff --git a/encoder/golangtest/grid_and_fixtures_test.go b/encoder/golangtest/grid_and_fixtures_test.go
+new file mode 100644
+index 0000000..c9116ea
+--- /dev/null
++++ b/encoder/golangtest/grid_and_fixtures_test.go
+@@ -0,0 +1,266 @@
++package golangtest_test
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/K-Phoen/grabana/dashboard"
++	"github.com/K-Phoen/grabana/gauge"
++	"github.com/K-Phoen/grabana/graph"
++	"github.com/K-Phoen/grabana/logs"
++	"github.com/K-Phoen/grabana/row"
++	"github.com/K-Phoen/grabana/stat"
++	"github.com/K-Phoen/grabana/table"
++	"github.com/K-Phoen/grabana/target/loki"
++	"github.com/K-Phoen/grabana/text"
++	"github.com/K-Phoen/grabana/timeseries"
++	"github.com/K-Phoen/grabana/variable/custom"
++	"github.com/stretchr/testify/require"
++)
++
++func TestGridPanelsUngroupedDefaultOverviewRow(t *testing.T) {
++	expected, err := dashboard.New(
++		"Ungrouped Grid Dashboard",
++		dashboard.Row(
++			"Overview",
++			row.WithTimeSeries(
++				"Full Width Traffic",
++				timeseries.Span(12),
++				timeseries.DataSource("Prometheus"),
++				timeseries.WithPrometheusTarget("sum(rate(http_requests_total[5m]))"),
++			),
++			row.WithStat(
++				"Left Stat",
++				stat.Span(4),
++				stat.DataSource("Prometheus"),
++				stat.WithPrometheusTarget("up"),
++			),
++			row.WithGauge(
++				"Right Gauge",
++				gauge.Span(8),
++				gauge.DataSource("Prometheus"),
++				gauge.WithPrometheusTarget("process_cpu_seconds_total"),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	expectedJSON, err := expected.MarshalJSON()
++	require.NoError(t, err)
++
++	gridMap := boardToGrafanaGridMap(t, expected, []gridRowSpec{
++		{ungroupedTop: true},
++	})
++	inputGridJSON, err := json.Marshal(gridMap)
++	require.NoError(t, err)
++
++	goSrc := encodeBoardJSONToGolang(t, inputGridJSON)
++	actualJSON := compileAndEvalDashboardJSON(t, goSrc)
++	assertBoardJSONEquivalent(t, expectedJSON, actualJSON)
++}
++
++func TestGridPanelsLeadingUngroupedBeforeNamedRows(t *testing.T) {
++	expected, err := dashboard.New(
++		"Mixed Overview and Named Grid Rows",
++		dashboard.VariableAsCustom(
++			"zone",
++			custom.Values(custom.ValuesMap{"Zone A": "zone-a", "Zone B": "zone-b"}),
++			custom.Default("zone-a"),
++		),
++		dashboard.Row(
++			"Overview",
++			row.WithText("Top Summary", text.Span(12), text.Markdown("Cluster health summary")),
++		),
++		dashboard.Row(
++			"Zone Metrics",
++			row.RepeatFor("zone"),
++			row.WithTimeSeries(
++				"Zone RPS",
++				timeseries.Span(6),
++				timeseries.DataSource("Prometheus"),
++				timeseries.WithPrometheusTarget("sum(rate(rps{zone=\"$zone\"}[5m]))"),
++			),
++			row.WithTable(
++				"Zone Instances",
++				table.Span(6),
++				table.DataSource("Prometheus"),
++				table.WithPrometheusTarget("up{zone=\"$zone\"}"),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	expectedJSON, err := expected.MarshalJSON()
++	require.NoError(t, err)
++
++	gridMap := boardToGrafanaGridMap(t, expected, []gridRowSpec{
++		{ungroupedTop: true},
++		{ungroupedTop: false},
++	})
++	inputGridJSON, err := json.Marshal(gridMap)
++	require.NoError(t, err)
++
++	goSrc := encodeBoardJSONToGolang(t, inputGridJSON)
++	actualJSON := compileAndEvalDashboardJSON(t, goSrc)
++	assertBoardJSONEquivalent(t, expectedJSON, actualJSON)
++}
++
++func TestGridPanelsCollapsedRowNestedMembership(t *testing.T) {
++	expected, err := dashboard.New(
++		"Collapsed and Expanded Grid Rows",
++		dashboard.Row(
++			"Collapsed Diagnostics",
++			row.Collapse(),
++			row.WithLogs(
++				"Nested Error Logs",
++				logs.Span(6),
++				logs.DataSource("loki-prod"),
++				logs.WithLokiTarget(`{level="error"}`, loki.Ref("A")),
++			),
++			row.WithStat(
++				"Nested Restart Count",
++				stat.Span(6),
++				stat.DataSource("Prometheus"),
++				stat.WithPrometheusTarget("sum(kube_pod_container_status_restarts_total)"),
++			),
++		),
++		dashboard.Row(
++			"Expanded Live Traffic",
++			row.WithGraph(
++				"Live Connections",
++				graph.Span(12),
++				graph.DataSource("Prometheus"),
++				graph.WithPrometheusTarget("sum(active_connections)"),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	expectedJSON, err := expected.MarshalJSON()
++	require.NoError(t, err)
++
++	gridMap := boardToGrafanaGridMap(t, expected, []gridRowSpec{
++		{ungroupedTop: false},
++		{ungroupedTop: false},
++	})
++	inputGridJSON, err := json.Marshal(gridMap)
++	require.NoError(t, err)
++
++	goSrc := encodeBoardJSONToGolang(t, inputGridJSON)
++	actualJSON := compileAndEvalDashboardJSON(t, goSrc)
++	assertBoardJSONEquivalent(t, expectedJSON, actualJSON)
++}
++
++func TestGridPanelsOddWidthFractionalSpanConversion(t *testing.T) {
++	expected, err := dashboard.New(
++		"Odd Grid Widths",
++		dashboard.Row(
++			"Expanded Fractional Widths",
++			row.WithStat(
++				"Three TwentyFourths",
++				stat.Span(1.5),
++				stat.DataSource("Prometheus"),
++				stat.WithPrometheusTarget("up"),
++			),
++			row.WithTimeSeries(
++				"Nine TwentyFourths",
++				timeseries.Span(4.5),
++				timeseries.DataSource("Prometheus"),
++				timeseries.WithPrometheusTarget("rate(http_requests_total[5m])"),
++			),
++			row.WithGauge(
++				"Twelve TwentyFourths",
++				gauge.Span(6),
++				gauge.DataSource("Prometheus"),
++				gauge.WithPrometheusTarget("memory_usage_ratio"),
++			),
++		),
++		dashboard.Row(
++			"Collapsed Fractional Widths",
++			row.Collapse(),
++			row.WithText("Seven Point Five Span", text.Span(7.5), text.Markdown(" Odd width inside collapsed row ")),
++			row.WithText("Four Point Five Span", text.Span(4.5), text.HTML("<b>Companion</b>")),
++		),
++	)
++	require.NoError(t, err)
++
++	expectedJSON, err := expected.MarshalJSON()
++	require.NoError(t, err)
++
++	gridMap := boardToGrafanaGridMap(t, expected, []gridRowSpec{
++		{ungroupedTop: false},
++		{ungroupedTop: false},
++	})
++	inputGridJSON, err := json.Marshal(gridMap)
++	require.NoError(t, err)
++
++	goSrc := encodeBoardJSONToGolang(t, inputGridJSON)
++	actualJSON := compileAndEvalDashboardJSON(t, goSrc)
++	assertBoardJSONEquivalent(t, expectedJSON, actualJSON)
++}
++
++func TestGridPanelsViaCLIConvertGo(t *testing.T) {
++	expected, err := dashboard.New(
++		"CLI Grid Dashboard",
++		dashboard.Tags([]string{"grid", "cli"}),
++		dashboard.Row(
++			"Overview",
++			row.WithStat(
++				"Uptime",
++				stat.Span(6),
++				stat.DataSource("Prometheus"),
++				stat.WithPrometheusTarget("avg(up)"),
++			),
++		),
++		dashboard.Row(
++			"Collapsed Backend",
++			row.Collapse(),
++			row.WithTimeSeries(
++				"Backend Latency",
++				timeseries.Span(12),
++				timeseries.DataSource("Prometheus"),
++				timeseries.WithPrometheusTarget("rate(backend_latency_seconds_sum[5m])"),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	expectedJSON, err := expected.MarshalJSON()
++	require.NoError(t, err)
++
++	gridMap := boardToGrafanaGridMap(t, expected, []gridRowSpec{
++		{ungroupedTop: true},
++		{ungroupedTop: false},
++	})
++	inputGridJSON, err := json.Marshal(gridMap)
++	require.NoError(t, err)
++
++	jsonPath := filepath.Join(t.TempDir(), "grid_dashboard.json")
++	require.NoError(t, os.WriteFile(jsonPath, inputGridJSON, 0o600))
++
++	goSrc := runCLIConvertGo(t, jsonPath, "--input")
++	actualJSON := compileAndEvalDashboardJSON(t, goSrc)
++	assertBoardJSONEquivalent(t, expectedJSON, actualJSON)
++}
++
++func TestFixtureDecoderGeneralOptions(t *testing.T) {
++	roundTripJSONFixtureViaEncoder(t, filepath.Join("decoder", "testdata", "general_options.json"))
++}
++
++func TestFixtureDecoderVariablesMultiple(t *testing.T) {
++	roundTripJSONFixtureViaEncoder(t, filepath.Join("decoder", "testdata", "variables_multiple.json"))
++}
++
++func TestFixtureDecoderStackdriverGraphPanel(t *testing.T) {
++	roundTripJSONFixtureViaEncoder(t, filepath.Join("decoder", "testdata", "graph_panel_stackdriver_target.json"))
++}
++
++func TestFixtureDecoderSingleStatPanel(t *testing.T) {
++	roundTripJSONFixtureViaEncoder(t, filepath.Join("decoder", "testdata", "singlestat_panel.json"))
++}
++
++func TestFixtureDecoderTablePanel(t *testing.T) {
++	roundTripJSONFixtureViaEncoder(t, filepath.Join("decoder", "testdata", "table_panel.json"))
++}
+diff --git a/encoder/golangtest/harness_test.go b/encoder/golangtest/harness_test.go
+new file mode 100644
+index 0000000..b20d777
+--- /dev/null
++++ b/encoder/golangtest/harness_test.go
+@@ -0,0 +1,562 @@
++package golangtest_test
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"go/ast"
++	"go/parser"
++	"go/token"
++	"math"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"sort"
++	"strconv"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/K-Phoen/grabana/dashboard"
++	"github.com/K-Phoen/grabana/encoder"
++	"github.com/K-Phoen/sdk"
++	"github.com/stretchr/testify/require"
++	"go.uber.org/zap"
++)
++
++const (
++	dashboardImportPath = "github.com/K-Phoen/grabana/dashboard"
++	captureFuncName     = "__grabanaTestCaptureDashboardNew"
++)
++
++var (
++	cliOnce     sync.Once
++	cliBinDir   string
++	cliBinPath  string
++	cliBuildErr error
++)
++
++func TestMain(m *testing.M) {
++	code := m.Run()
++	if cliBinDir != "" {
++		_ = os.RemoveAll(cliBinDir)
++	}
++	os.Exit(code)
++}
++
++func findRepoRoot(t *testing.T) string {
++	t.Helper()
++
++	dir, err := os.Getwd()
++	require.NoError(t, err)
++
++	for {
++		gomodPath := filepath.Join(dir, "go.mod")
++		data, readErr := os.ReadFile(gomodPath)
++		if readErr == nil && strings.Contains(string(data), "module github.com/K-Phoen/grabana") {
++			return dir
++		}
++
++		parent := filepath.Dir(dir)
++		if parent == dir {
++			t.Fatalf("could not locate repository root containing go.mod from %s", dir)
++		}
++		dir = parent
++	}
++}
++
++func offlineGoEnv() []string {
++	env := make([]string, 0, len(os.Environ())+2)
++	for _, kv := range os.Environ() {
++		if strings.HasPrefix(kv, "GOPROXY=") || strings.HasPrefix(kv, "GOSUMDB=") {
++			continue
++		}
++		env = append(env, kv)
++	}
++	env = append(env, "GOPROXY=off", "GOSUMDB=off")
++	return env
++}
++
++func grabanaBinary(t *testing.T) string {
++	t.Helper()
++	repoRoot := findRepoRoot(t)
++
++	cliOnce.Do(func() {
++		cliBinDir, cliBuildErr = os.MkdirTemp("", "grabana-test-cli-*")
++		if cliBuildErr != nil {
++			return
++		}
++		cliBinPath = filepath.Join(cliBinDir, "grabana")
++		cmd := exec.Command("go", "build", "-o", cliBinPath, "./cmd/cli")
++		cmd.Dir = repoRoot
++		cmd.Env = offlineGoEnv()
++		out, err := cmd.CombinedOutput()
++		if err != nil {
++			cliBuildErr = fmt.Errorf("building ./cmd/cli failed: %w\n%s", err, string(out))
++		}
++	})
++
++	require.NoError(t, cliBuildErr)
++	return cliBinPath
++}
++
++func runCLIRender(t *testing.T, yamlRelPath string) []byte {
++	t.Helper()
++	repoRoot := findRepoRoot(t)
++	bin := grabanaBinary(t)
++
++	var stdout, stderr bytes.Buffer
++	cmd := exec.Command(bin, "render", "--input", filepath.Join(repoRoot, yamlRelPath))
++	cmd.Dir = repoRoot
++	cmd.Env = offlineGoEnv()
++	cmd.Stdout = &stdout
++	cmd.Stderr = &stderr
++
++	err := cmd.Run()
++	require.NoErrorf(t, err, "grabana render failed on %s: %s", yamlRelPath, stderr.String())
++
++	rendered := bytes.TrimSpace(stdout.Bytes())
++	require.NotEmpty(t, rendered, "grabana render produced empty output")
++	require.True(t, json.Valid(rendered), "grabana render output is not valid JSON")
++	return rendered
++}
++
++func runCLIConvertGo(t *testing.T, jsonFilePath string, inputFlag string) string {
++	t.Helper()
++	repoRoot := findRepoRoot(t)
++	bin := grabanaBinary(t)
++
++	var stdout, stderr bytes.Buffer
++	cmd := exec.Command(bin, "convert-go", inputFlag, jsonFilePath)
++	cmd.Dir = repoRoot
++	cmd.Env = offlineGoEnv()
++	cmd.Stdout = &stdout
++	cmd.Stderr = &stderr
++
++	err := cmd.Run()
++	require.NoErrorf(t, err, "grabana convert-go %s %s failed: %s", inputFlag, jsonFilePath, stderr.String())
++
++	goSrc := stdout.String()
++	require.NotEmpty(t, strings.TrimSpace(goSrc), "grabana convert-go produced empty stdout")
++	return goSrc
++}
++
++func encodeBoardJSONToGolang(t *testing.T, rawJSON []byte) string {
++	t.Helper()
++
++	var board sdk.Board
++	require.NoError(t, json.Unmarshal(rawJSON, &board), "failed to unmarshal input JSON into sdk.Board")
++
++	var (
++		goSrc     string
++		encodeErr error
++		panicked  interface{}
++	)
++	func() {
++		defer func() {
++			if r := recover(); r != nil {
++				panicked = r
++			}
++		}()
++		goSrc, encodeErr = encoder.ToGolang(zap.NewNop(), board)
++	}()
++
++	if panicked != nil {
++		t.Fatalf("encoder.ToGolang panicked: %v", panicked)
++	}
++	require.NoError(t, encodeErr, "encoder.ToGolang returned an error")
++	require.NotEmpty(t, strings.TrimSpace(goSrc), "encoder.ToGolang returned empty source")
++	return goSrc
++}
++
++func roundTripBuilderViaEncoder(t *testing.T, b dashboard.Builder) {
++	t.Helper()
++
++	expectedJSON, err := b.MarshalJSON()
++	require.NoError(t, err)
++
++	goSrc := encodeBoardJSONToGolang(t, expectedJSON)
++	actualJSON := compileAndEvalDashboardJSON(t, goSrc)
++	assertBoardJSONEquivalent(t, expectedJSON, actualJSON)
++}
++
++func roundTripJSONFixtureViaEncoder(t *testing.T, fixtureRelPath string) {
++	t.Helper()
++	repoRoot := findRepoRoot(t)
++
++	expectedJSON, err := os.ReadFile(filepath.Join(repoRoot, fixtureRelPath))
++	require.NoError(t, err)
++
++	goSrc := encodeBoardJSONToGolang(t, expectedJSON)
++	actualJSON := compileAndEvalDashboardJSON(t, goSrc)
++	assertBoardJSONEquivalent(t, expectedJSON, actualJSON)
++}
++
++func compileAndEvalDashboardJSON(t *testing.T, goSrc string) []byte {
++	t.Helper()
++	repoRoot := findRepoRoot(t)
++	workDir := t.TempDir()
++
++	// 1. Compile the generated file strictly as emitted.
++	generatedPath := filepath.Join(workDir, "generated.go")
++	require.NoError(t, os.WriteFile(generatedPath, []byte(goSrc), 0o600))
++
++	standaloneBin := filepath.Join(workDir, "standalone_bin")
++	buildCmd := exec.Command("go", "build", "-o", standaloneBin, generatedPath)
++	buildCmd.Dir = repoRoot
++	buildCmd.Env = offlineGoEnv()
++	if buildOut, err := buildCmd.CombinedOutput(); err != nil {
++		t.Fatalf("emitted Go file failed standalone 'go build': %v\ncompiler output:\n%s\nemitted source:\n%s", err, string(buildOut), goSrc)
++	}
++
++	// 2. Instrument the dashboard.New(...) call expression via go/parser so we capture
++	// the built dashboard.Builder's MarshalJSON() without assuming variable names,
++	// formatting, helper layout, or stdout behavior.
++	instrumentedSrc := instrumentDashboardNewCall(t, goSrc)
++	instrumentedPath := filepath.Join(workDir, "instrumented.go")
++	require.NoError(t, os.WriteFile(instrumentedPath, []byte(instrumentedSrc), 0o600))
++
++	captureHelperSrc := `package main
++
++import (
++	"os"
++
++	"github.com/K-Phoen/grabana/dashboard"
++)
++
++func ` + captureFuncName + `(b dashboard.Builder, err error) (dashboard.Builder, error) {
++	outPath := os.Getenv("GRABANA_TEST_CAPTURE_JSON")
++	errPath := os.Getenv("GRABANA_TEST_CAPTURE_ERR")
++	if outPath != "" {
++		if err != nil {
++			_ = os.WriteFile(errPath, []byte("dashboard.New returned error: "+err.Error()), 0o600)
++			os.Exit(2)
++		}
++		raw, mErr := b.MarshalJSON()
++		if mErr != nil {
++			_ = os.WriteFile(errPath, []byte("MarshalJSON returned error: "+mErr.Error()), 0o600)
++			os.Exit(3)
++		}
++		if wErr := os.WriteFile(outPath, raw, 0o600); wErr != nil {
++			_ = os.WriteFile(errPath, []byte("writing captured JSON failed: "+wErr.Error()), 0o600)
++			os.Exit(4)
++		}
++		os.Exit(0)
++	}
++	return b, err
++}
++`
++	captureHelperPath := filepath.Join(workDir, "capture_helper.go")
++	require.NoError(t, os.WriteFile(captureHelperPath, []byte(captureHelperSrc), 0o600))
++
++	evalBin := filepath.Join(workDir, "eval_bin")
++	evalBuildCmd := exec.Command("go", "build", "-o", evalBin, instrumentedPath, captureHelperPath)
++	evalBuildCmd.Dir = repoRoot
++	evalBuildCmd.Env = offlineGoEnv()
++	if evalBuildOut, err := evalBuildCmd.CombinedOutput(); err != nil {
++		t.Fatalf("instrumented evaluation binary failed 'go build': %v\n%s", err, string(evalBuildOut))
++	}
++
++	outJSONPath := filepath.Join(workDir, "captured_board.json")
++	errFilePath := filepath.Join(workDir, "captured_err.txt")
++
++	runCmd := exec.Command(evalBin)
++	runCmd.Dir = workDir
++	runCmd.Env = append(offlineGoEnv(),
++		"GRABANA_TEST_CAPTURE_JSON="+outJSONPath,
++		"GRABANA_TEST_CAPTURE_ERR="+errFilePath,
++	)
++	runOut, runErr := runCmd.CombinedOutput()
++	if errBytes, readErr := os.ReadFile(errFilePath); readErr == nil && len(errBytes) > 0 {
++		t.Fatalf("evaluating dashboard.New failed: %s", string(errBytes))
++	}
++	require.NoErrorf(t, runErr, "running generated main failed: %s", string(runOut))
++
++	capturedJSON, err := os.ReadFile(outJSONPath)
++	require.NoError(t, err, "generated main exited without invoking dashboard.New")
++	require.NotEmpty(t, capturedJSON, "captured dashboard.New JSON is empty")
++	return capturedJSON
++}
++
++func instrumentDashboardNewCall(t *testing.T, goSrc string) string {
++	t.Helper()
++
++	fset := token.NewFileSet()
++	fileAST, err := parser.ParseFile(fset, "generated.go", goSrc, 0)
++	require.NoError(t, err, "failed to parse emitted Go source")
++	require.Equal(t, "main", fileAST.Name.Name, "emitted Go file must declare package main")
++
++	qualifiers := map[string]bool{}
++	dotImported := false
++	for _, imp := range fileAST.Imports {
++		impPath, unqErr := strconv.Unquote(imp.Path.Value)
++		if unqErr != nil || impPath != dashboardImportPath {
++			continue
++		}
++		if imp.Name == nil {
++			qualifiers["dashboard"] = true
++		} else if imp.Name.Name == "." {
++			dotImported = true
++		} else if imp.Name.Name != "_" {
++			qualifiers[imp.Name.Name] = true
++		}
++	}
++
++	type span struct {
++		start int
++		end   int
++	}
++	var spans []span
++
++	ast.Inspect(fileAST, func(n ast.Node) bool {
++		call, ok := n.(*ast.CallExpr)
++		if !ok {
++			return true
++		}
++		switch fn := call.Fun.(type) {
++		case *ast.SelectorExpr:
++			pkgIdent, isIdent := fn.X.(*ast.Ident)
++			if isIdent && qualifiers[pkgIdent.Name] && fn.Sel.Name == "New" {
++				spans = append(spans, span{
++					start: fset.Position(call.Pos()).Offset,
++					end:   fset.Position(call.End()).Offset,
++				})
++				return false
++			}
++		case *ast.Ident:
++			if dotImported && fn.Name == "New" {
++				spans = append(spans, span{
++					start: fset.Position(call.Pos()).Offset,
++					end:   fset.Position(call.End()).Offset,
++				})
++				return false
++			}
++		}
++		return true
++	})
++
++	require.NotEmpty(t, spans, "emitted Go file does not invoke github.com/K-Phoen/grabana/dashboard.New")
++
++	sort.Slice(spans, func(i, j int) bool {
++		return spans[i].start > spans[j].start
++	})
++
++	out := goSrc
++	for _, sp := range spans {
++		out = out[:sp.start] + captureFuncName + "(" + out[sp.start:sp.end] + ")" + out[sp.end:]
++	}
++	return out
++}
++
++func assertBoardJSONEquivalent(t *testing.T, expectedJSON []byte, actualJSON []byte) {
++	t.Helper()
++
++	expectedNorm := normalizeBoardJSON(t, expectedJSON, false)
++	actualNorm := normalizeBoardJSON(t, actualJSON, true)
++
++	require.Equal(t, expectedNorm, actualNorm)
++}
++
++func normalizeBoardJSON(t *testing.T, rawJSON []byte, checkActualInvariants bool) map[string]interface{} {
++	t.Helper()
++
++	var board map[string]interface{}
++	require.NoError(t, json.Unmarshal(rawJSON, &board))
++
++	if checkActualInvariants {
++		require.Nil(t, board["panels"], "marshaled Grabana dashboard should normalize layout into rows (panels must be nil)")
++	}
++
++	seenIDs := map[float64]bool{}
++	if rows, ok := board["rows"].([]interface{}); ok {
++		for _, rawRow := range rows {
++			rowMap, isMap := rawRow.(map[string]interface{})
++			if !isMap {
++				continue
++			}
++			panels, hasPanels := rowMap["panels"].([]interface{})
++			if !hasPanels {
++				continue
++			}
++			for _, rawPanel := range panels {
++				panelMap, isPanelMap := rawPanel.(map[string]interface{})
++				if !isPanelMap {
++					continue
++				}
++				if checkActualInvariants {
++					idVal, isNum := panelMap["id"].(float64)
++					require.True(t, isNum && idVal > 0, "each built panel must have a positive id")
++					require.Falsef(t, seenIDs[idVal], "duplicate panel id %v in built dashboard", idVal)
++					seenIDs[idVal] = true
++				}
++				panelMap["id"] = float64(0)
++
++				// In Grafana and Grabana (see encoder/golang/timeseries.go and timeseries.New),
++				// default unstacked timeseries panels may serialize custom.stacking.mode as
++				// either "" (when Stack is omitted) or "none" (when Stack(Unstacked) is called).
++				if panelType, _ := panelMap["type"].(string); panelType == "timeseries" {
++					if fc, ok := panelMap["fieldConfig"].(map[string]interface{}); ok {
++						if defs, ok := fc["defaults"].(map[string]interface{}); ok {
++							if customCfg, ok := defs["custom"].(map[string]interface{}); ok {
++								if stacking, ok := customCfg["stacking"].(map[string]interface{}); ok {
++									if mode, _ := stacking["mode"].(string); mode == "none" {
++										stacking["mode"] = ""
++									}
++								}
++							}
++						}
++					}
++				}
++			}
++		}
++	}
++
++	if templating, ok := board["templating"].(map[string]interface{}); ok {
++		if list, ok := templating["list"].([]interface{}); ok {
++			for _, rawVar := range list {
++				varMap, isMap := rawVar.(map[string]interface{})
++				if !isMap {
++					continue
++				}
++				varType, _ := varMap["type"].(string)
++				if varType != "constant" && varType != "custom" {
++					continue
++				}
++				opts, hasOpts := varMap["options"].([]interface{})
++				if !hasOpts {
++					continue
++				}
++				sort.Slice(opts, func(i, j int) bool {
++					oi, _ := opts[i].(map[string]interface{})
++					oj, _ := opts[j].(map[string]interface{})
++					ti, _ := oi["text"].(string)
++					tj, _ := oj["text"].(string)
++					if ti != tj {
++						return ti < tj
++					}
++					vi, _ := oi["value"].(string)
++					vj, _ := oj["value"].(string)
++					return vi < vj
++				})
++			}
++		}
++	}
++
++	return board
++}
++
++func float64Ptr(v float64) *float64 {
++	return &v
++}
++
++// gridRowSpec describes how a row from an expected dashboard.Builder should be
++// materialized into Grafana's 24-column top-level "panels" grid JSON.
++type gridRowSpec struct {
++	// ungroupedTop omits the "row" panel header so panels appear directly at top level
++	// before any row header (which normalizes into Grabana's "Overview" row).
++	ungroupedTop bool
++}
++
++func boardToGrafanaGridMap(t *testing.T, b dashboard.Builder, specs []gridRowSpec) map[string]interface{} {
++	t.Helper()
++
++	rawExpected, err := b.MarshalJSON()
++	require.NoError(t, err)
++
++	var boardMap map[string]interface{}
++	require.NoError(t, json.Unmarshal(rawExpected, &boardMap))
++
++	rawRows, _ := boardMap["rows"].([]interface{})
++	require.Equal(t, len(rawRows), len(specs), "gridRowSpec count must match expected row count")
++
++	var gridPanels []interface{}
++	nextID := 1
++	curY := 0
++
++	packDataPanels := func(rawPanels []interface{}, startY int) ([]interface{}, int) {
++		var packed []interface{}
++		x := 0
++		y := startY
++		for _, rp := range rawPanels {
++			pm := rp.(map[string]interface{})
++			spanVal, _ := pm["span"].(float64)
++			if spanVal <= 0 {
++				spanVal = 6
++			}
++			w := int(math.Round(spanVal * 2))
++			if x+w > 24 && x > 0 {
++				x = 0
++				y += 8
++			}
++			pm["id"] = float64(nextID)
++			nextID++
++			pm["span"] = float64(0)
++			pm["gridPos"] = map[string]interface{}{
++				"h": float64(8),
++				"w": float64(w),
++				"x": float64(x),
++				"y": float64(y),
++			}
++			packed = append(packed, pm)
++			x += w
++			if x >= 24 {
++				x = 0
++				y += 8
++			}
++		}
++		if x > 0 {
++			y += 8
++		}
++		return packed, y
++	}
++
++	for i, rawRow := range rawRows {
++		rm := rawRow.(map[string]interface{})
++		spec := specs[i]
++		rowPanels, _ := rm["panels"].([]interface{})
++		collapsed, _ := rm["collapse"].(bool)
++		title, _ := rm["title"].(string)
++
++		if spec.ungroupedTop {
++			require.Equal(t, 0, i, "ungroupedTop is only valid for the leading Overview row")
++			packed, newY := packDataPanels(rowPanels, curY)
++			gridPanels = append(gridPanels, packed...)
++			curY = newY
++			continue
++		}
++
++		rowHeader := map[string]interface{}{
++			"id":        float64(nextID),
++			"type":      "row",
++			"title":     title,
++			"collapsed": collapsed,
++			"gridPos": map[string]interface{}{
++				"h": float64(1),
++				"w": float64(24),
++				"x": float64(0),
++				"y": float64(curY),
++			},
++			"panels": []interface{}{},
++		}
++		nextID++
++		if rep, ok := rm["repeat"].(string); ok && rep != "" {
++			rowHeader["repeat"] = rep
++		}
++		curY++
++
++		packed, newY := packDataPanels(rowPanels, curY)
++		curY = newY
++
++		if collapsed {
++			rowHeader["panels"] = packed
++			gridPanels = append(gridPanels, rowHeader)
++		} else {
++			gridPanels = append(gridPanels, rowHeader)
++			gridPanels = append(gridPanels, packed...)
++		}
++	}
++
++	boardMap["rows"] = nil
++	boardMap["panels"] = gridPanels
++	return boardMap
++}
+diff --git a/encoder/golangtest/panels_test.go b/encoder/golangtest/panels_test.go
+new file mode 100644
+index 0000000..2b3b8ec
+--- /dev/null
++++ b/encoder/golangtest/panels_test.go
+@@ -0,0 +1,550 @@
++package golangtest_test
++
++import (
++	"testing"
++
++	"github.com/K-Phoen/grabana/axis"
++	"github.com/K-Phoen/grabana/dashboard"
++	"github.com/K-Phoen/grabana/gauge"
++	"github.com/K-Phoen/grabana/graph"
++	"github.com/K-Phoen/grabana/graph/series"
++	"github.com/K-Phoen/grabana/heatmap"
++	heatmapaxis "github.com/K-Phoen/grabana/heatmap/axis"
++	"github.com/K-Phoen/grabana/links"
++	"github.com/K-Phoen/grabana/logs"
++	"github.com/K-Phoen/grabana/row"
++	"github.com/K-Phoen/grabana/scheme"
++	"github.com/K-Phoen/grabana/singlestat"
++	"github.com/K-Phoen/grabana/stat"
++	"github.com/K-Phoen/grabana/table"
++	"github.com/K-Phoen/grabana/target/prometheus"
++	"github.com/K-Phoen/grabana/text"
++	"github.com/K-Phoen/grabana/timeseries"
++	tsaxis "github.com/K-Phoen/grabana/timeseries/axis"
++	"github.com/K-Phoen/grabana/timeseries/fields"
++	"github.com/K-Phoen/grabana/timeseries/threshold"
++	"github.com/K-Phoen/sdk"
++	"github.com/stretchr/testify/require"
++)
++
++func TestPanelCommonLinksRepeatAndHeightFromJSON(t *testing.T) {
++	b, err := dashboard.New(
++		"Common Panel Properties",
++		dashboard.Row(
++			"Repeated Panels",
++			row.WithTimeSeries(
++				"Per-Instance CPU",
++				timeseries.Span(4.5),
++				timeseries.Height("320px"),
++				timeseries.Description("CPU usage per instance"),
++				timeseries.Transparent(),
++				timeseries.DataSource("prometheus-cluster"),
++				timeseries.Repeat("instance"),
++				timeseries.RepeatDirection(sdk.RepeatDirectionHorizontal),
++				timeseries.Links(
++					links.New("Host Drilldown", "https://grafana.example.com/d/host?var-instance=$instance", links.OpenBlank()),
++					links.New("Local Docs", "/docs/cpu"),
++				),
++				timeseries.WithPrometheusTarget("rate(process_cpu_seconds_total{instance=\"$instance\"}[5m])"),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestPanelRowOptionsHideTitleRepeatAndCollapse(t *testing.T) {
++	b, err := dashboard.New(
++		"Row Configuration Modes",
++		dashboard.Row(
++			"Hidden Header Row",
++			row.HideTitle(),
++			row.WithText("Banner", text.Markdown("Top-level notice")),
++		),
++		dashboard.Row(
++			"Per-Namespace Details",
++			row.RepeatFor("namespace"),
++			row.Collapse(),
++			row.WithStat(
++				"Pod Count",
++				stat.DataSource("Prometheus"),
++				stat.WithPrometheusTarget("count(kube_pod_info{namespace=\"$namespace\"})"),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestPanelGraphDrawModesLegendAndSeriesOverrides(t *testing.T) {
++	b, err := dashboard.New(
++		"Graph Overrides and Legend",
++		dashboard.Row(
++			"Graphs",
++			row.WithGraph(
++				"Latency Comparison",
++				graph.DataSource("Prometheus"),
++				graph.Draw(graph.Bars, graph.Points),
++				graph.Legend(
++					graph.AsTable,
++					graph.ToTheRight,
++					graph.Min,
++					graph.Max,
++					graph.Avg,
++					graph.Current,
++					graph.Total,
++				),
++				graph.Null(graph.Connected),
++				graph.Staircase(),
++				graph.SeriesOverride(
++					series.Alias("/.*errors.*/"),
++					series.Color("#E02F44"),
++					series.Dashes(true),
++					series.Lines(false),
++					series.Fill(0),
++					series.LineWidth(0),
++				),
++				graph.WithPrometheusTarget("http_requests_total"),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestPanelGraphAxesAndExplicitZeroVisuals(t *testing.T) {
++	b, err := dashboard.New(
++		"Graph Zero Visuals and Axes",
++		dashboard.Row(
++			"Graphs",
++			row.WithGraph(
++				"Memory vs Throughput",
++				graph.DataSource("Prometheus"),
++				graph.Draw(graph.Points),
++				graph.Fill(0),
++				graph.LineWidth(0),
++				graph.PointRadius(0),
++				graph.Legend(graph.Hide),
++				graph.LeftYAxis(
++					axis.Unit("bytes"),
++					axis.LogBase(2),
++					axis.Min(0),
++					axis.Max(4096),
++					axis.Label("Bytes"),
++				),
++				graph.RightYAxis(
++					axis.Unit("reqps"),
++					axis.Label("RPS"),
++				),
++				graph.XAxis(axis.Hide()),
++				graph.WithPrometheusTarget("process_resident_memory_bytes"),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestPanelGraphAxisExplicitEmptyUnit(t *testing.T) {
++	b, err := dashboard.New(
++		"Graph Empty Axis Unit",
++		dashboard.Row(
++			"Graphs",
++			row.WithGraph(
++				"Dimensionless Ratio",
++				graph.DataSource("Prometheus"),
++				graph.LeftYAxis(
++					axis.Unit(""),
++					axis.Label("Ratio"),
++				),
++				graph.WithPrometheusTarget("up"),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestPanelTimeSeriesDrawStylesStackingAndLegend(t *testing.T) {
++	b, err := dashboard.New(
++		"TimeSeries Styles and Legend",
++		dashboard.Row(
++			"Series",
++			row.WithTimeSeries(
++				"Stacked Bars",
++				timeseries.DataSource("Prometheus"),
++				timeseries.Bars(timeseries.AlignBefore),
++				timeseries.GradientMode(timeseries.Hue),
++				timeseries.Tooltip(timeseries.AllSeries),
++				timeseries.Stack(timeseries.PercentStack),
++				timeseries.Legend(
++					timeseries.AsTable,
++					timeseries.ToTheRight,
++					timeseries.First,
++					timeseries.LastNonNull,
++					timeseries.Count,
++					timeseries.Range,
++				),
++				timeseries.WithPrometheusTarget("rate(http_requests_total[5m])"),
++			),
++			row.WithTimeSeries(
++				"Unstacked Points Hidden Legend",
++				timeseries.DataSource("Prometheus"),
++				timeseries.Points(),
++				timeseries.GradientMode(timeseries.NoGradient),
++				timeseries.Tooltip(timeseries.NoSeries),
++				timeseries.Stack(timeseries.Unstacked),
++				timeseries.Legend(timeseries.Hide),
++				timeseries.WithPrometheusTarget("go_goroutines"),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestPanelTimeSeriesExplicitZeroVisualsAndAxisBounds(t *testing.T) {
++	b, err := dashboard.New(
++		"TimeSeries Explicit Zero Settings",
++		dashboard.Row(
++			"Series",
++			row.WithTimeSeries(
++				"Zero Opacity Zero Width",
++				timeseries.DataSource("Prometheus"),
++				timeseries.Lines(timeseries.StepAfter),
++				timeseries.FillOpacity(0),
++				timeseries.PointSize(0),
++				timeseries.LineWidth(0),
++				timeseries.Axis(
++					tsaxis.Decimals(0),
++					tsaxis.Min(0),
++					tsaxis.Max(100),
++					tsaxis.SoftMin(0),
++					tsaxis.SoftMax(80),
++					tsaxis.Placement(tsaxis.Left),
++					tsaxis.Scale(tsaxis.Log10),
++				),
++				timeseries.WithPrometheusTarget("cpu_usage_percent"),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestPanelTimeSeriesComposedAxisThresholdsColorAndOverrides(t *testing.T) {
++	b, err := dashboard.New(
++		"Composed TimeSeries Configuration",
++		dashboard.Row(
++			"SLO Latency",
++			row.WithTimeSeries(
++				"API Latency & Error Budget",
++				timeseries.DataSource("Prometheus"),
++				timeseries.ColorScheme(scheme.GreenYellowRed(scheme.Max)),
++				timeseries.Axis(
++					tsaxis.Unit("ms"),
++					tsaxis.Label("Duration"),
++					tsaxis.Placement(tsaxis.Right),
++					tsaxis.Scale(tsaxis.Log2),
++				),
++				timeseries.Thresholds(
++					threshold.Style(threshold.Both),
++					threshold.ValueMode(threshold.Percentage),
++					threshold.BaseColor("blue"),
++					threshold.Steps(
++						threshold.Step{Color: "yellow", Value: 0},
++						threshold.Step{Color: "red", Value: 90},
++					),
++				),
++				timeseries.FieldOverride(
++					fields.ByName("errors"),
++					fields.Unit("short"),
++					fields.FillOpacity(0),
++					fields.FixedColorScheme("#FF0000"),
++					fields.NegativeY(),
++					fields.AxisPlacement(tsaxis.Left),
++					fields.Stack(fields.NormalStack),
++				),
++				timeseries.FieldOverride(
++					fields.ByQuery("B"),
++					fields.Stack(fields.PercentStack),
++				),
++				timeseries.FieldOverride(
++					fields.ByRegex("/^p99_.*/"),
++					fields.FillOpacity(40),
++				),
++				timeseries.FieldOverride(
++					fields.ByType(fields.FieldTypeTime),
++					fields.AxisPlacement(tsaxis.Hidden),
++				),
++				timeseries.WithPrometheusTarget("histogram_quantile(0.99, sum(rate(req_bucket[5m])) by (le))", prometheus.Ref("A")),
++				timeseries.WithPrometheusTarget("sum(rate(req_errors_total[5m]))", prometheus.Ref("B")),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestPanelStatModesThresholdsAndColorScheme(t *testing.T) {
++	b, err := dashboard.New(
++		"Stat Panel Configuration",
++		dashboard.Row(
++			"Stats",
++			row.WithStat(
++				"Availability",
++				stat.DataSource("Prometheus"),
++				stat.ColorScheme(scheme.SingleColor("purple")),
++				stat.Text(stat.TextNone),
++				stat.Orientation(stat.OrientationAuto),
++				stat.ColorNone(),
++				stat.ValueType(stat.FirstNonNull),
++				stat.Decimals(0),
++				stat.SparkLine(),
++				stat.SparkLineYMin(0),
++				stat.SparkLineYMax(100),
++				stat.NoValue(""),
++				stat.RelativeThresholds([]stat.ThresholdStep{
++					{Color: "green", Value: nil},
++					{Color: "yellow", Value: float64Ptr(0)},
++					{Color: "red", Value: float64Ptr(99.9)},
++				}),
++				stat.WithPrometheusTarget("avg(up) * 100"),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestPanelGaugeOrientationThresholdsAndEmptyNoValue(t *testing.T) {
++	b, err := dashboard.New(
++		"Gauge Panel Configuration",
++		dashboard.Row(
++			"Gauges",
++			row.WithGauge(
++				"Saturation",
++				gauge.DataSource("Prometheus"),
++				gauge.ColorScheme(scheme.BluePurple(scheme.Min)),
++				gauge.Orientation(gauge.OrientationAuto),
++				gauge.ValueType(gauge.Avg),
++				gauge.Unit("percentunit"),
++				gauge.Decimals(0),
++				gauge.NoValue(""),
++				gauge.ValueFontSize(36),
++				gauge.TitleFontSize(16),
++				gauge.RelativeThresholds([]gauge.ThresholdStep{
++					{Color: "green", Value: nil},
++					{Color: "orange", Value: float64Ptr(0)},
++					{Color: "red", Value: float64Ptr(85.5)},
++				}),
++				gauge.WithPrometheusTarget("node_load1 / count(node_cpu_seconds_total{mode=\"idle\"})"),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestPanelSingleStatSparklineColorsAndRangeMappings(t *testing.T) {
++	b, err := dashboard.New(
++		"SingleStat Range Mappings",
++		dashboard.Row(
++			"Legacy Stats",
++			row.WithSingleStat(
++				"Queue Lag",
++				singlestat.DataSource("Prometheus"),
++				singlestat.Unit("s"),
++				singlestat.Decimals(2),
++				singlestat.ValueType(singlestat.Delta),
++				singlestat.ValueFontSize("110%"),
++				singlestat.Prefix("~"),
++				singlestat.PrefixFontSize("80%"),
++				singlestat.Postfix(" lag"),
++				singlestat.PostfixFontSize("75%"),
++				singlestat.ColorValue(),
++				singlestat.ColorBackground(),
++				singlestat.Thresholds([2]string{"5", "20"}),
++				singlestat.Colors([3]string{"#11aa22", "#ddaa00", "#cc1100"}),
++				singlestat.FullSparkLine(),
++				singlestat.SparkLineColor("#0055ff"),
++				singlestat.SparkLineFillColor("rgba(0, 85, 255, 0.2)"),
++				singlestat.SparkLineYMin(0),
++				singlestat.SparkLineYMax(60),
++				singlestat.RangesToText([]singlestat.RangeMap{
++					{From: "0", To: "5", Text: "Healthy"},
++					{From: "5", To: "100", Text: "Delayed"},
++				}),
++				singlestat.WithPrometheusTarget("queue_oldest_message_age_seconds"),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestPanelSingleStatExplicitEmptyFontSizeAndValueMaps(t *testing.T) {
++	b, err := dashboard.New(
++		"SingleStat Empty Font and ValueMaps",
++		dashboard.Row(
++			"Legacy Stats",
++			row.WithSingleStat(
++				"Status Code",
++				singlestat.DataSource("Prometheus"),
++				singlestat.ValueFontSize(""),
++				singlestat.Prefix(""),
++				singlestat.Postfix(""),
++				singlestat.ValuesToText([]singlestat.ValueMap{
++					{Value: "0", Text: "DOWN"},
++					{Value: "1", Text: "UP"},
++				}),
++				singlestat.WithPrometheusTarget("up"),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestPanelTableTransformsAggregationsAndHiddenColumnsOrder(t *testing.T) {
++	b, err := dashboard.New(
++		"Table Transforms and Hidden Columns",
++		dashboard.Row(
++			"Tables",
++			row.WithTable(
++				"Aggregated Metrics",
++				table.DataSource("Prometheus"),
++				table.HideColumn("Time"),
++				table.HideColumn("instance"),
++				table.HideColumn("__name__"),
++				table.AsTimeSeriesAggregations([]table.Aggregation{
++					{Label: "Average", Type: table.AVG},
++					{Label: "Samples", Type: table.Count},
++					{Label: "Latest", Type: table.Current},
++					{Label: "Minimum", Type: table.Min},
++					{Label: "Maximum", Type: table.Max},
++				}),
++				table.WithPrometheusTarget("http_request_duration_seconds"),
++			),
++			row.WithTable(
++				"Columns View",
++				table.TimeSeriesToColumns(),
++				table.WithPrometheusTarget("up"),
++			),
++			row.WithTable(
++				"JSON View",
++				table.AsJSON(),
++				table.WithPrometheusTarget("up"),
++			),
++			row.WithTable(
++				"Table View",
++				table.AsTable(),
++				table.WithPrometheusTarget("up"),
++			),
++			row.WithTable(
++				"Annotations View",
++				table.AsAnnotations(),
++				table.WithPrometheusTarget("up"),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestPanelLogsOptionsAscendingOrderAndDeduplication(t *testing.T) {
++	b, err := dashboard.New(
++		"Logs Visualization Settings",
++		dashboard.Row(
++			"Logs",
++			row.WithLogs(
++				"Application Stream",
++				logs.DataSource("loki-main"),
++				logs.Time(),
++				logs.UniqueLabels(),
++				logs.CommonLabels(),
++				logs.WrapLines(),
++				logs.PrettifyJSON(),
++				logs.HideLogDetails(),
++				logs.Order(logs.Asc),
++				logs.Deduplication(logs.Signature),
++				logs.WithLokiTarget(`{app="gateway"}`),
++			),
++			row.WithLogs(
++				"Explicit Deduplication None",
++				logs.DataSource("loki-main"),
++				logs.Deduplication(logs.None),
++				logs.WithLokiTarget(`{app="worker"}`),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestPanelHeatmapReversedDefaultsAndAxisBounds(t *testing.T) {
++	b, err := dashboard.New(
++		"Heatmap Visualization Settings",
++		dashboard.Row(
++			"Heatmaps",
++			row.WithHeatmap(
++				"Latency Distribution",
++				heatmap.DataSource("Prometheus"),
++				heatmap.DataFormat(heatmap.TimeSeries),
++				heatmap.ShowZeroBuckets(),
++				heatmap.NoHighlightCards(),
++				heatmap.ReverseYBuckets(),
++				heatmap.HideTooltip(),
++				heatmap.HideTooltipHistogram(),
++				heatmap.TooltipDecimals(2),
++				heatmap.HideXAxis(),
++				heatmap.Legend(heatmap.Hide),
++				heatmap.YAxis(
++					heatmapaxis.Unit("ms"),
++					heatmapaxis.Decimals(0),
++					heatmapaxis.Min(0),
++					heatmapaxis.Max(500),
++				),
++				heatmap.WithPrometheusTarget("rate(latency_bucket[5m])", prometheus.Format(prometheus.FormatHeatmap)),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestPanelHeatmapYAxisExplicitEmptyUnit(t *testing.T) {
++	b, err := dashboard.New(
++		"Heatmap Empty Axis Unit",
++		dashboard.Row(
++			"Heatmaps",
++			row.WithHeatmap(
++				"Raw Bucket Counts",
++				heatmap.DataSource("Prometheus"),
++				heatmap.YAxis(
++					heatmapaxis.Unit(""),
++					heatmapaxis.Decimals(1),
++				),
++				heatmap.WithPrometheusTarget("rate(raw_bucket[5m])", prometheus.Format(prometheus.FormatHeatmap)),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
+diff --git a/encoder/golangtest/variables_and_targets_test.go b/encoder/golangtest/variables_and_targets_test.go
+new file mode 100644
+index 0000000..17fd8b3
+--- /dev/null
++++ b/encoder/golangtest/variables_and_targets_test.go
+@@ -0,0 +1,357 @@
++package golangtest_test
++
++import (
++	"testing"
++
++	"github.com/K-Phoen/grabana/dashboard"
++	"github.com/K-Phoen/grabana/gauge"
++	"github.com/K-Phoen/grabana/graph"
++	"github.com/K-Phoen/grabana/logs"
++	"github.com/K-Phoen/grabana/row"
++	"github.com/K-Phoen/grabana/stat"
++	"github.com/K-Phoen/grabana/table"
++	"github.com/K-Phoen/grabana/target/graphite"
++	"github.com/K-Phoen/grabana/target/influxdb"
++	"github.com/K-Phoen/grabana/target/loki"
++	"github.com/K-Phoen/grabana/target/prometheus"
++	"github.com/K-Phoen/grabana/target/stackdriver"
++	"github.com/K-Phoen/grabana/timeseries"
++	"github.com/K-Phoen/grabana/variable/constant"
++	"github.com/K-Phoen/grabana/variable/custom"
++	"github.com/K-Phoen/grabana/variable/datasource"
++	"github.com/K-Phoen/grabana/variable/interval"
++	"github.com/K-Phoen/grabana/variable/query"
++	vartext "github.com/K-Phoen/grabana/variable/text"
++	"github.com/stretchr/testify/require"
++)
++
++func TestVariableIntervalSortingDefaultAndHide(t *testing.T) {
++	b, err := dashboard.New(
++		"Interval Variables",
++		dashboard.VariableAsInterval(
++			"scrape_step",
++			interval.Label("Scrape Step"),
++			interval.Values([]string{"5m", "30s", "1m", "1h"}),
++			interval.Default("1m"),
++			interval.HideLabel(),
++		),
++		dashboard.VariableAsInterval(
++			"hidden_window",
++			interval.Values([]string{"10m", "30m"}),
++			interval.Default("10m"),
++			interval.Hide(),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestVariableConstLabelMappingAndDefaultOrder(t *testing.T) {
++	b, err := dashboard.New(
++		"Constant Variables",
++		dashboard.VariableAsConst(
++			"quantile",
++			constant.Label("Target Quantile"),
++			constant.Values(constant.ValuesMap{
++				"Median (p50)": "0.50",
++				"Tail (p95)":   "0.95",
++				"Max (p99)":    "0.99",
++			}),
++			constant.Default("0.95"),
++		),
++		dashboard.VariableAsConst(
++			"secret_port",
++			constant.Values(constant.ValuesMap{"HTTPS": "8443"}),
++			constant.Default("8443"),
++			constant.Hide(),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestVariableCustomIncludeAllDefaultAllAndMultiple(t *testing.T) {
++	b, err := dashboard.New(
++		"Custom Variables",
++		dashboard.VariableAsCustom(
++			"region",
++			custom.Label("Cloud Region"),
++			custom.Values(custom.ValuesMap{
++				"US East": "us-east-1",
++				"EU West": "eu-west-1",
++				"AP":      "ap-south-1",
++			}),
++			custom.IncludeAll(),
++			custom.DefaultAll(),
++			custom.AllValue(".*"),
++			custom.Multiple(),
++		),
++		dashboard.VariableAsCustom(
++			"tier",
++			custom.Values(custom.ValuesMap{
++				"Gold":   "tier-1",
++				"Silver": "tier-2",
++			}),
++			custom.Default("tier-1"),
++			custom.HideLabel(),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestVariableQueryRefreshNeverAndSortOrders(t *testing.T) {
++	b, err := dashboard.New(
++		"Query Variables",
++		dashboard.VariableAsQuery(
++			"namespace",
++			query.Label("Namespace"),
++			query.DataSource("prometheus-main"),
++			query.Request("label_values(kube_pod_info, namespace)"),
++			query.Regex("/^prod-.*/"),
++			query.Refresh(query.Never),
++			query.Sort(query.NumericalDesc),
++			query.IncludeAll(),
++			query.DefaultAll(),
++			query.AllValue("all_ns"),
++			query.Multiple(),
++		),
++		dashboard.VariableAsQuery(
++			"pod",
++			query.DataSource("prometheus-main"),
++			query.Request("label_values(kube_pod_info{namespace=~\"$namespace\"}, pod)"),
++			query.Refresh(query.TimeChange),
++			query.Sort(query.AlphabeticalNoCaseAsc),
++			query.Hide(),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestVariableDatasourceAndTextboxOptions(t *testing.T) {
++	b, err := dashboard.New(
++		"Datasource and Textbox Variables",
++		dashboard.VariableAsDatasource(
++			"prom_ds",
++			datasource.Label("Prometheus Cluster"),
++			datasource.Type("prometheus"),
++			datasource.Regex("/^cluster-.*/"),
++			datasource.IncludeAll(),
++			datasource.Multiple(),
++			datasource.HideLabel(),
++		),
++		dashboard.VariableAsText(
++			"search_filter",
++			vartext.Label("Log Filter"),
++		),
++		dashboard.VariableAsText(
++			"internal_token",
++			vartext.Hide(),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestVariableExplicitEmptyLabelOverridesDefaultName(t *testing.T) {
++	b, err := dashboard.New(
++		"Unlabeled Variables",
++		dashboard.VariableAsQuery(
++			"env",
++			query.Label(""),
++			query.DataSource("Prometheus"),
++			query.Request("label_values(up, env)"),
++		),
++		dashboard.VariableAsInterval(
++			"window",
++			interval.Label(""),
++			interval.Values([]string{"1m", "5m"}),
++		),
++		dashboard.VariableAsConst(
++			"dc",
++			constant.Label(""),
++			constant.Values(constant.ValuesMap{"Primary": "dc1"}),
++		),
++		dashboard.VariableAsCustom(
++			"mode",
++			custom.Label(""),
++			custom.Values(custom.ValuesMap{"Fast": "fast"}),
++		),
++		dashboard.VariableAsDatasource(
++			"ds",
++			datasource.Label(""),
++			datasource.Type("loki"),
++		),
++		dashboard.VariableAsText(
++			" needle",
++			vartext.Label(""),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestTargetPrometheusInstantFormatAndIntervalFactor(t *testing.T) {
++	b, err := dashboard.New(
++		"Prometheus Target Options",
++		dashboard.Row(
++			"Metrics",
++			row.WithTimeSeries(
++				"Bucket Heatmap Query",
++				timeseries.DataSource("prometheus-prod"),
++				timeseries.WithPrometheusTarget(
++					"sum(rate(http_request_duration_seconds_bucket[5m])) by (le)",
++					prometheus.Ref("B"),
++					prometheus.Legend("{{le}}"),
++					prometheus.Format(prometheus.FormatHeatmap),
++					prometheus.IntervalFactor(3),
++					prometheus.Instant(),
++					prometheus.Hide(),
++				),
++			),
++			row.WithTable(
++				"Instant Table Query",
++				table.DataSource("prometheus-prod"),
++				table.WithPrometheusTarget(
++					"up == 0",
++					prometheus.Ref("C"),
++					prometheus.Format(prometheus.FormatTable),
++					prometheus.Instant(),
++				),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestTargetGraphiteAndInfluxDBWithRefAndHide(t *testing.T) {
++	b, err := dashboard.New(
++		"Graphite and InfluxDB Targets",
++		dashboard.Row(
++			"Storage",
++			row.WithTimeSeries(
++				"Graphite Throughput",
++				timeseries.DataSource("graphite-main"),
++				timeseries.WithGraphiteTarget(
++					"summarize(stats.timers.api.count, '1min', 'sum')",
++					graphite.Ref("G1"),
++				),
++				timeseries.WithGraphiteTarget(
++					"stats.timers.api.p99",
++					graphite.Ref("G2"),
++					graphite.Hide(),
++				),
++			),
++			row.WithStat(
++				"Influx Queue Depth",
++				stat.DataSource("influx-main"),
++				stat.WithInfluxDBTarget(
++					"SELECT mean(\"depth\") FROM \"queue\" WHERE $timeFilter GROUP BY time($__interval)",
++					influxdb.Ref("I1"),
++					influxdb.Hide(),
++				),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestTargetStackdriverMetricKindsAndFilters(t *testing.T) {
++	b, err := dashboard.New(
++		"Stackdriver Targets",
++		dashboard.Row(
++			"GCP Monitoring",
++			row.WithGraph(
++				"PubSub Backlog",
++				graph.DataSource("gcp-stackdriver"),
++				graph.WithStackdriverTarget(
++					stackdriver.Gauge(
++						"pubsub.googleapis.com/subscription/num_undelivered_messages",
++						stackdriver.Project("prod-gcp-project"),
++						stackdriver.Ref("S1"),
++						stackdriver.Legend("{{resource.label.subscription_id}}"),
++						stackdriver.Aggregation(stackdriver.ReducePercentile99),
++						stackdriver.Alignment(stackdriver.AlignMean, stackdriver.AlignmentGrafanaAuto),
++						stackdriver.GroupBys("resource.label.subscription_id", "metric.label.delivery_type"),
++						stackdriver.Filter(
++							stackdriver.Eq("resource.type", "pubsub_subscription"),
++							stackdriver.Neq("resource.label.project_id", "sandbox"),
++							stackdriver.Matches("resource.label.subscription_id", "^prod-.*"),
++							stackdriver.NotMatches("metric.label.state", "dead.*"),
++						),
++					),
++				),
++			),
++			row.WithGauge(
++				"API Request Count",
++				gauge.DataSource("gcp-stackdriver"),
++				gauge.WithStackdriverTarget(
++					stackdriver.Cumulative(
++						"serviceruntime.googleapis.com/api/request_count",
++						stackdriver.Ref("S2"),
++						stackdriver.Hide(),
++						stackdriver.Aggregation(stackdriver.ReduceSum),
++						stackdriver.Alignment(stackdriver.AlignRate, "60s"),
++						stackdriver.Preprocessor(stackdriver.PreprocessRate),
++					),
++				),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestTargetLogsLokiRefOnCustomNamedDatasource(t *testing.T) {
++	b, err := dashboard.New(
++		"Archive Logs",
++		dashboard.Row(
++			"Audit Trail",
++			row.WithLogs(
++				"Checkout Audit Stream",
++				logs.DataSource("central-audit-archive"),
++				logs.WithLokiTarget(
++					`{service="checkout", env="prod"} |= "payment"`,
++					loki.Ref("L2"),
++					loki.Legend("{{pod}} - {{level}}"),
++				),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}
++
++func TestTargetTimeSeriesLokiOnCustomDatasource(t *testing.T) {
++	b, err := dashboard.New(
++		"Log Derived Metrics",
++		dashboard.Row(
++			"Rates",
++			row.WithTimeSeries(
++				"Error Log Rate",
++				timeseries.DataSource("promtail-ingester"),
++				timeseries.WithLokiTarget(
++					`sum(rate({level="error"}[5m])) by (service)`,
++					loki.Legend("{{service}}"),
++					loki.Hide(),
++				),
++			),
++		),
++	)
++	require.NoError(t, err)
++
++	roundTripBuilderViaEncoder(t, b)
++}

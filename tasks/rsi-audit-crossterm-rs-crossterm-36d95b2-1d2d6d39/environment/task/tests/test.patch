@@ -1,0 +1,1251 @@
+diff --git a/tests/terminal_session.rs b/tests/terminal_session.rs
+new file mode 100644
+index 0000000..6b2ea6f
+--- /dev/null
++++ b/tests/terminal_session.rs
+@@ -0,0 +1,197 @@
++#![cfg(any(target_os = "linux", target_os = "macos"))]
++
++#[macro_use]
++mod terminal_session_support;
++
++#[cfg(not(test))]
++use {
++    crossterm::{
++        cursor::{Hide, MoveTo, Show},
++        execute, queue,
++        style::Print,
++        terminal::TerminalSession,
++    },
++    std::{fs, fs::OpenOptions, io::Write, os::unix::net::UnixStream, process},
++    terminal_session_support::Pty,
++};
++
++#[cfg(not(test))]
++fn attach(pty: &Pty) -> TerminalSession {
++    TerminalSession::new(pty.slave.try_clone().unwrap()).expect("attach a read/write PTY")
++}
++
++session_cases! {
++    fn rejects_read_write_regular_file() {
++        let path = format!("regular-file-{}", process::id());
++        let file = OpenOptions::new().create_new(true).read(true).write(true).open(&path).unwrap();
++        fs::remove_file(path).unwrap();
++        assert!(TerminalSession::new(file).is_err(), "a regular file was accepted as a TTY");
++    }
++
++    fn rejects_read_write_nonterminal_device() {
++        let file = OpenOptions::new().read(true).write(true).open("/dev/null").unwrap();
++        assert!(TerminalSession::new(file).is_err(), "/dev/null was accepted as a TTY");
++    }
++
++    fn rejects_duplex_socket() {
++        use std::os::unix::io::OwnedFd;
++
++        let (socket, _peer) = UnixStream::pair().unwrap();
++        let fd: OwnedFd = socket.into();
++        assert!(TerminalSession::new(fd.into()).is_err(), "a duplex socket was accepted as a TTY");
++    }
++
++    fn rejects_read_only_tty() {
++        let pty = Pty::new();
++        assert!(TerminalSession::new(pty.open_slave(true, false)).is_err(), "a read-only TTY was accepted");
++    }
++
++    fn rejects_write_only_tty() {
++        let pty = Pty::new();
++        assert!(TerminalSession::new(pty.open_slave(false, true)).is_err(), "a write-only TTY was accepted");
++    }
++
++    fn execute_writes_to_attached_terminal() {
++        let pty = Pty::new();
++        let mut session = attach(&pty);
++        execute!(session, MoveTo(7, 3), Print("ready")).unwrap();
++        pty.expect_output(b"\x1b[4;8Hready");
++    }
++
++    fn queued_commands_reach_terminal_after_flush() {
++        let pty = Pty::new();
++        let mut session = attach(&pty);
++        queue!(session, Hide, Print("queued"), Show).unwrap();
++        session.flush().unwrap();
++        pty.expect_output(b"\x1b[?25lqueued\x1b[?25h");
++    }
++
++    fn execute_flushes_earlier_queued_commands_in_order() {
++        let pty = Pty::new();
++        let mut session = attach(&pty);
++        queue!(session, Print("first:")).unwrap();
++        execute!(session, Print("second")).unwrap();
++        pty.expect_output(b"first:second");
++    }
++
++    fn interleaved_commands_stay_with_their_own_sessions() {
++        let left = Pty::new();
++        let right = Pty::new();
++        let mut left_session = attach(&left);
++        let mut right_session = attach(&right);
++        queue!(left_session, MoveTo(4, 2)).unwrap();
++        execute!(right_session, Hide, Print("right")).unwrap();
++        execute!(left_session, Print("left")).unwrap();
++        left.expect_output(b"\x1b[3;5Hleft");
++        right.expect_output(b"\x1b[?25lright");
++    }
++
++    fn size_reads_cells_from_each_attached_terminal() {
++        let left = Pty::new();
++        let right = Pty::new();
++        left.resize(91, 32, 0, 0);
++        right.resize(114, 37, 0, 0);
++        assert_eq!(attach(&left).size().unwrap(), (91, 32));
++        assert_eq!(attach(&right).size().unwrap(), (114, 37));
++    }
++
++    fn window_size_reports_kernel_geometry() {
++        let pty = Pty::new();
++        pty.resize(111, 36, 915, 644);
++        let size = attach(&pty).window_size().unwrap();
++        assert_eq!((size.columns, size.rows, size.width, size.height), pty.geometry());
++    }
++
++    fn size_observes_changes_on_an_open_session() {
++        let pty = Pty::new();
++        let mut session = attach(&pty);
++        assert_eq!(session.size().unwrap(), (80, 24));
++        pty.resize(103, 39, 0, 0);
++        assert_eq!(session.size().unwrap(), (103, 39));
++    }
++
++    fn enable_raw_changes_attached_terminal_settings() {
++        let pty = Pty::new();
++        let mut session = attach(&pty);
++        session.enable_raw_mode().unwrap();
++        let mode = pty.mode();
++        assert_eq!(mode.local & (libc::ICANON | libc::ECHO | libc::ISIG), 0);
++        assert_eq!(mode.input & libc::ICRNL, 0);
++        assert_eq!(mode.output & libc::OPOST, 0);
++    }
++
++    fn raw_mode_status_is_local_to_the_session() {
++        let left = Pty::new();
++        let right = Pty::new();
++        let mut left_session = attach(&left);
++        let mut right_session = attach(&right);
++        right_session.disable_raw_mode().unwrap();
++        left_session.enable_raw_mode().unwrap();
++        assert!(left_session.is_raw_mode_enabled().unwrap(), "enabled session reports cooked mode");
++        assert!(!right_session.is_raw_mode_enabled().unwrap(), "peer reports raw mode");
++        left_session.disable_raw_mode().unwrap();
++        assert!(!left_session.is_raw_mode_enabled().unwrap(), "disabled session still reports raw mode");
++    }
++
++    fn disable_raw_restores_saved_settings() {
++        let pty = Pty::new();
++        pty.change_mode(|mode| mode.c_iflag &= !libc::ICRNL);
++        let mut session = attach(&pty);
++        let before = pty.mode();
++        session.enable_raw_mode().unwrap();
++        session.disable_raw_mode().unwrap();
++        assert_eq!(pty.mode(), before);
++    }
++
++    fn repeated_enable_keeps_the_original_settings() {
++        let pty = Pty::new();
++        let mut session = attach(&pty);
++        let before = pty.mode();
++        session.enable_raw_mode().unwrap();
++        session.enable_raw_mode().unwrap();
++        drop(session);
++        assert_eq!(pty.mode(), before);
++    }
++
++    fn reentering_raw_saves_the_current_settings() {
++        let pty = Pty::new();
++        let mut session = attach(&pty);
++        session.enable_raw_mode().unwrap();
++        session.disable_raw_mode().unwrap();
++        pty.change_mode(|mode| mode.c_lflag &= !libc::ECHO);
++        let before_second_enable = pty.mode();
++        session.enable_raw_mode().unwrap();
++        drop(session);
++        assert_eq!(pty.mode(), before_second_enable);
++    }
++
++    fn drop_restores_only_its_terminal_while_peer_is_raw() {
++        let left = Pty::new();
++        let right = Pty::new();
++        right.change_mode(|mode| mode.c_lflag &= !libc::ECHO);
++        let mut left_session = attach(&left);
++        let mut right_session = attach(&right);
++        let left_before = left.mode();
++        let right_before = right.mode();
++        left_session.enable_raw_mode().unwrap();
++        right_session.enable_raw_mode().unwrap();
++        let right_raw = right.mode();
++        assert_eq!(right_raw.local & libc::ICANON, 0, "peer never became raw");
++        drop(left_session);
++        assert_eq!(left.mode(), left_before);
++        assert_eq!(right.mode(), right_raw);
++        drop(right_session);
++        assert_eq!(right.mode(), right_before);
++    }
++
++    fn drop_after_disable_preserves_later_settings() {
++        let pty = Pty::new();
++        let mut session = attach(&pty);
++        session.enable_raw_mode().unwrap();
++        session.disable_raw_mode().unwrap();
++        pty.change_mode(|mode| mode.c_lflag &= !libc::ECHO);
++        let after_disable = pty.mode();
++        drop(session);
++        assert_eq!(pty.mode(), after_disable);
++    }
++}
+diff --git a/tests/terminal_session_events.rs b/tests/terminal_session_events.rs
+new file mode 100644
+index 0000000..5026213
+--- /dev/null
++++ b/tests/terminal_session_events.rs
+@@ -0,0 +1,273 @@
++#![cfg(all(any(target_os = "linux", target_os = "macos"), feature = "events"))]
++
++#[macro_use]
++mod terminal_session_support;
++
++#[cfg(not(test))]
++use {
++    crossterm::{
++        event::{Event, KeyCode, KeyEvent, KeyModifiers},
++        terminal::TerminalSession,
++    },
++    std::{thread, time::Duration},
++    terminal_session_support::{Pty, IO_WATCHDOG},
++};
++
++#[cfg(all(not(test), feature = "event-stream"))]
++use {
++    futures::{executor::block_on, future::poll_fn, pin_mut, Stream, StreamExt},
++    std::{io, pin::Pin},
++    terminal_session_support::IntoEventStream,
++};
++
++#[cfg(not(test))]
++fn attach(pty: &Pty, raw: bool) -> TerminalSession {
++    let mut session = TerminalSession::new(pty.slave.try_clone().unwrap()).unwrap();
++    if raw {
++        session.enable_raw_mode().unwrap();
++    }
++    session
++}
++
++#[cfg(not(test))]
++fn key(code: KeyCode) -> Event {
++    Event::Key(code.into())
++}
++
++#[cfg(not(test))]
++fn read_ready(session: &mut TerminalSession) -> Event {
++    assert!(
++        session.poll(IO_WATCHDOG).unwrap(),
++        "expected an event from the attached TTY"
++    );
++    session.read().unwrap()
++}
++
++#[cfg(all(not(test), feature = "event-stream"))]
++async fn wake_after<S>(mut stream: Pin<&mut S>, trigger: impl FnOnce()) -> Event
++where
++    S: Stream<Item = io::Result<Event>>,
++{
++    let mut trigger = Some(trigger);
++    poll_fn(|cx| {
++        let current = stream.as_mut().poll_next(cx);
++        if let Some(trigger) = trigger.take() {
++            assert!(
++                current.is_pending(),
++                "the idle stream must be waiting for input"
++            );
++            trigger();
++        }
++        current
++    })
++    .await
++    .expect("stream ended while the TTY was open")
++    .unwrap()
++}
++
++session_cases! {
++    fn read_routes_input_between_sessions() {
++        let left = Pty::new();
++        let right = Pty::new();
++        let mut left_session = attach(&left, true);
++        let mut right_session = attach(&right, true);
++        left.send(b"a");
++        right.send(b"z");
++        assert_eq!(right_session.read().unwrap(), key(KeyCode::Char('z')));
++        assert_eq!(left_session.read().unwrap(), key(KeyCode::Char('a')));
++    }
++
++    fn poll_does_not_report_peer_input() {
++        let left = Pty::new();
++        let right = Pty::new();
++        let mut left_session = attach(&left, true);
++        let mut right_session = attach(&right, true);
++        right.send(b"r");
++        assert!(right_session.poll(IO_WATCHDOG).unwrap(), "right key did not arrive");
++        assert!(!left_session.poll(Duration::ZERO).unwrap(), "polled a key from the other TTY");
++        assert_eq!(right_session.read().unwrap(), key(KeyCode::Char('r')));
++    }
++
++    fn polling_keeps_the_next_event_available_to_read() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, true);
++        pty.send(b"pq");
++        assert!(session.poll(IO_WATCHDOG).unwrap(), "first key did not arrive");
++        assert!(session.poll(Duration::ZERO).unwrap(), "poll consumed the first key");
++        assert_eq!(session.read().unwrap(), key(KeyCode::Char('p')));
++        assert_eq!(read_ready(&mut session), key(KeyCode::Char('q')));
++        assert!(!session.poll(Duration::ZERO).unwrap(), "reported a duplicate key");
++    }
++
++    #[cfg(target_os = "linux")]
++    fn poll_times_out_with_partial_input_on_a_blocking_tty() {
++        let pty = Pty::new();
++        pty.change_mode(|mode| {
++            unsafe { libc::cfmakeraw(mode) };
++            // Linux can report the first byte as readable while a blocking read
++            // for two or more bytes waits for the inter-byte timer or a second byte.
++            mode.c_cc[libc::VMIN] = 2;
++            mode.c_cc[libc::VTIME] = u8::MAX;
++        });
++        pty.send(&[0xc3]);
++        pty.wait_for_input();
++        let mut session = attach(&pty, false);
++
++        thread::scope(|scope| {
++            let (returned, completion) = std::sync::mpsc::channel();
++            let pty = &pty;
++            let release = scope.spawn(move || {
++                let finished = completion.recv_timeout(IO_WATCHDOG);
++                // Release a blocked read on failure as well, so the test can report it.
++                pty.send(&[0xb1]);
++                finished
++            });
++
++            let available = session.poll(Duration::from_millis(100));
++            let _ = returned.send(());
++            release.join().unwrap().expect("poll blocked waiting for the rest of the character");
++            assert!(!available.unwrap(), "poll reported a key for an incomplete UTF-8 character");
++        });
++    }
++
++    fn read_decodes_mixed_terminal_input_in_order() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, true);
++        pty.send("ñ\x1b[D\x1b[O".as_bytes());
++        let events = [read_ready(&mut session), read_ready(&mut session), read_ready(&mut session)];
++        assert_eq!(events, [key(KeyCode::Char('ñ')), key(KeyCode::Left), Event::FocusLost]);
++    }
++
++    #[cfg(feature = "bracketed-paste")]
++    fn bracketed_paste_arrives_as_one_event() {
++        use crossterm::{event::EnableBracketedPaste, execute};
++
++        let pty = Pty::new();
++        let mut session = attach(&pty, true);
++        execute!(session, EnableBracketedPaste).unwrap();
++        pty.expect_output(b"\x1b[?2004h");
++        pty.send(b"\x1b[200~first\nsecond\x1b[201~");
++        assert_eq!(read_ready(&mut session), Event::Paste("first\nsecond".into()));
++    }
++
++    fn line_feed_decoding_respects_the_attached_terminal_mode() {
++        let cooked = Pty::new();
++        let raw = Pty::new();
++        let mut cooked_session = attach(&cooked, false);
++        let mut raw_session = attach(&raw, true);
++        cooked.send(b"\r");
++        raw.send(b"\n");
++        let ctrl_j = Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
++        assert_eq!(read_ready(&mut cooked_session), key(KeyCode::Enter));
++        assert_eq!(read_ready(&mut raw_session), ctrl_j);
++    }
++
++    fn read_recognizes_translated_return_on_a_noncanonical_terminal() {
++        let pty = Pty::new();
++        pty.change_mode(|mode| {
++            // A host can turn off line buffering without turning off Return translation.
++            mode.c_lflag &= !(libc::ICANON | libc::ECHO);
++            mode.c_iflag = (mode.c_iflag & !libc::IGNCR) | libc::ICRNL;
++            mode.c_cc[libc::VMIN] = 1;
++            mode.c_cc[libc::VTIME] = 0;
++        });
++        let mut session = attach(&pty, false);
++        pty.send(b"\r");
++        assert_eq!(read_ready(&mut session), key(KeyCode::Enter));
++    }
++
++    fn poll_reports_resize_without_key_input() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, false);
++        session.poll(Duration::ZERO).unwrap();
++        pty.resize(102, 41, 0, 0);
++        assert_eq!(read_ready(&mut session), Event::Resize(102, 41));
++    }
++
++    fn read_on_peer_does_not_block_resize() {
++        let waiting = Pty::new();
++        let resizing = Pty::new();
++        let mut resizing_session = attach(&resizing, false);
++        resizing_session.poll(Duration::ZERO).unwrap();
++
++        // Buffer the first byte of ñ in the kernel before starting its reader.
++        // Once the byte is consumed, the reader still needs the second byte to produce an event.
++        waiting.change_mode(|mode| {
++            unsafe { libc::cfmakeraw(mode) };
++            mode.c_cc[libc::VMIN] = 1;
++            mode.c_cc[libc::VTIME] = 0;
++        });
++        waiting.send(&[0xc3]);
++        waiting.wait_for_input();
++        thread::scope(|scope| {
++            let reader = scope.spawn(|| {
++                let mut session = attach(&waiting, false);
++                let event = session.read().unwrap();
++                let extra = session.poll(Duration::ZERO).unwrap();
++                (event, extra)
++            });
++
++            waiting.wait_until_input_is_consumed();
++            resizing.resize(96, 33, 0, 0);
++            let event = read_ready(&mut resizing_session);
++            waiting.send(&[0xb1]);
++            assert_eq!(event, Event::Resize(96, 33));
++            assert_eq!(reader.join().unwrap(), (key(KeyCode::Char('ñ')), false));
++        });
++    }
++
++    #[cfg(feature = "event-stream")]
++    fn an_idle_stream_wakes_for_input_on_its_terminal() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, true);
++        let stream = session.event_stream().into_event_stream();
++        pin_mut!(stream);
++        let event = block_on(wake_after(stream.as_mut(), || pty.send(b"s")));
++        assert_eq!(event, key(KeyCode::Char('s')));
++    }
++
++    #[cfg(feature = "event-stream")]
++    fn an_idle_stream_wakes_for_resize_without_input() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, false);
++        let stream = session.event_stream().into_event_stream();
++        pin_mut!(stream);
++        let event = block_on(wake_after(stream.as_mut(), || pty.resize(125, 44, 0, 0)));
++        assert_eq!(event, Event::Resize(125, 44));
++    }
++
++    #[cfg(feature = "event-stream")]
++    fn two_pending_streams_make_independent_progress() {
++        let left = Pty::new();
++        let right = Pty::new();
++        let mut left_session = attach(&left, true);
++        let mut right_session = attach(&right, true);
++        let left_stream = left_session.event_stream().into_event_stream();
++        let right_stream = right_session.event_stream().into_event_stream();
++        pin_mut!(left_stream, right_stream);
++
++        block_on(async {
++            let left_next = left_stream.next();
++            pin_mut!(left_next);
++            assert!(futures::poll!(left_next.as_mut()).is_pending());
++            let event = wake_after(right_stream.as_mut(), || right.send(b"r")).await;
++            assert_eq!(event, key(KeyCode::Char('r')));
++            left.send(b"l");
++            assert_eq!(left_next.await.unwrap().unwrap(), key(KeyCode::Char('l')));
++        });
++    }
++
++    #[cfg(feature = "event-stream")]
++    fn sequential_stream_and_read_consumers_keep_pending_input() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, true);
++        pty.send(b"st");
++        assert!(session.poll(IO_WATCHDOG).unwrap(), "typeahead was not ready");
++        {
++            let stream = session.event_stream().into_event_stream();
++            pin_mut!(stream);
++            assert_eq!(block_on(stream.next()).unwrap().unwrap(), key(KeyCode::Char('s')));
++        }
++        assert_eq!(read_ready(&mut session), key(KeyCode::Char('t')));
++    }
++}
+diff --git a/tests/terminal_session_queries.rs b/tests/terminal_session_queries.rs
+new file mode 100644
+index 0000000..86093bd
+--- /dev/null
++++ b/tests/terminal_session_queries.rs
+@@ -0,0 +1,339 @@
++#![cfg(all(any(target_os = "linux", target_os = "macos"), feature = "events"))]
++
++#[macro_use]
++mod terminal_session_support;
++
++#[cfg(not(test))]
++use {
++    crossterm::{
++        event::{Event, KeyCode},
++        terminal::TerminalSession,
++    },
++    std::{io, os::unix::net::UnixStream, thread, time::Duration},
++    terminal_session_support::{Pty, IO_WATCHDOG},
++};
++
++#[cfg(not(test))]
++const CURSOR_REQUEST: &[u8] = b"\x1b[6n";
++
++#[cfg(not(test))]
++const DEVICE_ATTRIBUTES: &[u8] = b"\x1b[?1;2c";
++
++// The free function is cursor::position. Accept a session method named position
++// or cursor_position, since a session puts the cursor and sizing methods together.
++#[cfg(not(test))]
++#[allow(dead_code)]
++trait CursorPositionMethod {
++    fn position(&mut self) -> io::Result<(u16, u16)>;
++
++    fn cursor_position(&mut self) -> io::Result<(u16, u16)> {
++        Err(io::Error::new(
++            io::ErrorKind::Unsupported,
++            "no cursor position method",
++        ))
++    }
++}
++
++#[cfg(not(test))]
++impl CursorPositionMethod for TerminalSession {
++    fn position(&mut self) -> io::Result<(u16, u16)> {
++        TerminalSession::cursor_position(self)
++    }
++}
++
++#[cfg(not(test))]
++fn attach(pty: &Pty, raw: bool) -> TerminalSession {
++    let mut session = TerminalSession::new(pty.slave.try_clone().unwrap()).unwrap();
++    if raw {
++        session.enable_raw_mode().unwrap();
++    }
++    session
++}
++
++#[cfg(not(test))]
++fn key(character: char) -> Event {
++    Event::Key(KeyCode::Char(character).into())
++}
++
++#[cfg(not(test))]
++fn buffer_input(pty: &Pty, session: &mut TerminalSession, input: &[u8]) {
++    pty.send(input);
++    assert!(
++        session.poll(IO_WATCHDOG).unwrap(),
++        "typeahead was not ready before querying"
++    );
++}
++
++#[cfg(not(test))]
++fn expect_input(session: &mut TerminalSession, expected: &[Event]) {
++    for next in expected {
++        assert!(
++            session.poll(IO_WATCHDOG).unwrap(),
++            "missing queued event {next:?}"
++        );
++        assert_eq!(&session.read().unwrap(), next);
++    }
++    assert!(
++        !session.poll(Duration::ZERO).unwrap(),
++        "unexpected event after the expected input"
++    );
++}
++
++#[cfg(not(test))]
++fn expect_keys(session: &mut TerminalSession, input: &str) {
++    expect_input(session, &input.chars().map(key).collect::<Vec<_>>());
++}
++
++#[cfg(not(test))]
++fn cursor_query(pty: &Pty, session: &mut TerminalSession, reply: &[u8]) -> io::Result<(u16, u16)> {
++    thread::scope(|scope| {
++        scope.spawn(|| {
++            pty.expect_output(CURSOR_REQUEST);
++            pty.send(reply);
++        });
++        TerminalSession::position(session)
++    })
++}
++
++#[cfg(not(test))]
++enum Attributes<'a> {
++    IfRequested(&'a [u8]),
++    Expected(&'a [u8]),
++    Withheld,
++}
++
++#[cfg(not(test))]
++fn keyboard_query(
++    pty: &Pty,
++    session: &mut TerminalSession,
++    flags_reply: &[u8],
++    attributes: Attributes<'_>,
++) -> io::Result<bool> {
++    let (done, completion) = UnixStream::pair().unwrap();
++
++    thread::scope(|scope| {
++        scope.spawn(|| {
++            pty.expect_output(b"\x1b[?u");
++            pty.send(flags_reply);
++
++            let reply = match attributes {
++                Attributes::IfRequested(reply) if pty.output_before_completion(&completion) => {
++                    reply
++                }
++                Attributes::Expected(reply) => reply,
++                _ => return,
++            };
++            pty.expect_output(b"\x1b[");
++            match pty.read_output(1)[0] {
++                b'c' => (),
++                b'0' => pty.expect_output(b"c"),
++                other => {
++                    panic!("expected a primary device attributes query, received {other:#04x}")
++                }
++            }
++            pty.send(reply);
++        });
++
++        let result = session.supports_keyboard_enhancement();
++        drop(done);
++        result
++    })
++}
++
++session_cases! {
++    fn cursor_position_uses_the_attached_terminal() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, false);
++        let position = cursor_query(&pty, &mut session, b"\x1b[5;18R").unwrap();
++        assert_eq!(position, (17, 4));
++    }
++
++    fn successful_cursor_query_restores_cooked_settings() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, false);
++        let cooked = pty.mode();
++        cursor_query(&pty, &mut session, b"\x1b[2;3R").unwrap();
++        assert_eq!(pty.mode(), cooked);
++    }
++
++    fn cursor_query_keeps_already_polled_input() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, true);
++        buffer_input(&pty, &mut session, b"pq");
++        assert_eq!(cursor_query(&pty, &mut session, b"\x1b[1;1R").unwrap(), (0, 0));
++        expect_keys(&mut session, "pq");
++    }
++
++    fn cursor_query_preserves_event_order_around_the_reply() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, true);
++        buffer_input(&pty, &mut session, b"ab");
++        let reply = b"c\x1b[D\x1b[9;7R\x1b[Od";
++        assert_eq!(cursor_query(&pty, &mut session, reply).unwrap(), (6, 8));
++        pty.send(b"e");
++        expect_input(&mut session, &[
++            key('a'), key('b'), key('c'), Event::Key(KeyCode::Left.into()),
++            Event::FocusLost, key('d'), key('e'),
++        ]);
++    }
++
++    fn unanswered_cursor_query_preserves_typeahead() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, true);
++        buffer_input(&pty, &mut session, b"ab");
++        assert!(cursor_query(&pty, &mut session, b"cd").is_err(), "query succeeded without a cursor reply");
++        pty.send(b"e");
++        expect_keys(&mut session, "abcde");
++    }
++
++    fn cursor_query_recovers_after_no_reply() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, true);
++        assert!(cursor_query(&pty, &mut session, b"").is_err(), "query succeeded without a cursor reply");
++        assert_eq!(cursor_query(&pty, &mut session, b"\x1b[7;12R").unwrap(), (11, 6));
++    }
++
++    fn cursor_queries_on_distinct_terminals_make_independent_progress() {
++        let left = Pty::new();
++        let right = Pty::new();
++        thread::scope(|scope| {
++            let first = scope.spawn(|| TerminalSession::position(&mut attach(&left, true)));
++            let second = scope.spawn(|| TerminalSession::position(&mut attach(&right, true)));
++
++            // Both requests must reach their terminals before either reply is released.
++            left.expect_output(CURSOR_REQUEST);
++            right.expect_output(CURSOR_REQUEST);
++            right.send(b"\x1b[13;6R");
++            left.send(b"\x1b[2;8R");
++            assert_eq!(second.join().unwrap().unwrap(), (5, 12));
++            assert_eq!(first.join().unwrap().unwrap(), (7, 1));
++        });
++    }
++
++    fn resize_progresses_while_peer_waits_for_cursor_reply() {
++        let querying = Pty::new();
++        let resizing = Pty::new();
++        let mut resizing_session = attach(&resizing, false);
++        resizing_session.poll(Duration::ZERO).unwrap();
++
++        thread::scope(|scope| {
++            let waiter = scope.spawn(|| {
++                let mut session = attach(&querying, true);
++                let position = TerminalSession::position(&mut session).unwrap();
++                expect_keys(&mut session, "q");
++                position
++            });
++
++            querying.expect_output(CURSOR_REQUEST);
++            resizing.resize(112, 45, 0, 0);
++            assert!(resizing_session.poll(IO_WATCHDOG).unwrap(), "no event from resized TTY");
++            let event = resizing_session.read().unwrap();
++            querying.send(b"\x1b[4;9Rq");
++            assert_eq!(event, Event::Resize(112, 45));
++            assert_eq!(waiter.join().unwrap(), (8, 3));
++        });
++    }
++
++    fn peer_input_survives_an_unanswered_query_and_session_drop() {
++        let querying = Pty::new();
++        let peer = Pty::new();
++        let mut querying_session = attach(&querying, true);
++        let mut peer_session = attach(&peer, true);
++        thread::scope(|scope| {
++            scope.spawn(|| {
++                querying.expect_output(CURSOR_REQUEST);
++                peer.send(b"m");
++            });
++            let result = TerminalSession::position(&mut querying_session);
++            assert!(result.is_err(), "query succeeded without a cursor reply");
++        });
++        drop(querying_session);
++        peer.send(b"n");
++        expect_keys(&mut peer_session, "mn");
++    }
++
++    fn keyboard_query_recognizes_support_with_no_enabled_flags() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, false);
++        let supported = keyboard_query(
++            &pty, &mut session, b"\x1b[?0u", Attributes::IfRequested(DEVICE_ATTRIBUTES),
++        );
++        assert!(supported.unwrap(), "zero enabled flags still indicate support");
++    }
++
++    fn keyboard_query_recognizes_device_attributes_without_flags() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, false);
++        let supported = keyboard_query(&pty, &mut session, b"", Attributes::Expected(DEVICE_ATTRIBUTES));
++        assert!(!supported.unwrap(), "device attributes alone do not indicate support");
++    }
++
++    fn supported_keyboard_query_preserves_typeahead() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, true);
++        buffer_input(&pty, &mut session, b"ab");
++        let supported = keyboard_query(
++            &pty, &mut session, b"c\x1b[?1ud", Attributes::IfRequested(DEVICE_ATTRIBUTES),
++        );
++        assert!(supported.unwrap(), "the terminal reported active enhancement flags");
++        pty.send(b"e");
++        expect_keys(&mut session, "abcde");
++    }
++
++    fn unsupported_keyboard_query_preserves_typeahead() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, true);
++        buffer_input(&pty, &mut session, b"ab");
++        let supported = keyboard_query(&pty, &mut session, b"c", Attributes::Expected(b"d\x1b[?1;2ce"));
++        assert!(!supported.unwrap(), "the terminal answered only the device attributes query");
++        expect_keys(&mut session, "abcde");
++    }
++
++    fn unanswered_keyboard_query_preserves_typeahead() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, true);
++        buffer_input(&pty, &mut session, b"ab");
++        let result = keyboard_query(&pty, &mut session, b"cd", Attributes::Withheld);
++        assert!(result.is_err(), "query succeeded without a keyboard probe reply");
++        pty.send(b"e");
++        expect_keys(&mut session, "abcde");
++    }
++
++    fn unanswered_keyboard_query_restores_cooked_settings() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, false);
++        let cooked = pty.mode();
++        let result = keyboard_query(&pty, &mut session, b"", Attributes::Withheld);
++        assert!(result.is_err(), "query succeeded without a keyboard probe reply");
++        assert_eq!(pty.mode(), cooked);
++    }
++
++    fn keyboard_query_keeps_explicit_raw_mode() {
++        let pty = Pty::new();
++        let mut session = attach(&pty, true);
++        let raw = pty.mode();
++        let supported = keyboard_query(
++            &pty, &mut session, b"\x1b[?1u", Attributes::IfRequested(DEVICE_ATTRIBUTES),
++        );
++        assert!(supported.unwrap(), "the terminal reported active enhancement flags");
++        assert_eq!(pty.mode(), raw);
++    }
++
++    #[cfg(feature = "event-stream")]
++    fn input_preserved_by_a_query_is_available_to_the_stream() {
++        use futures::{executor::block_on, pin_mut, StreamExt};
++        use terminal_session_support::IntoEventStream;
++
++        let pty = Pty::new();
++        let mut session = attach(&pty, true);
++        buffer_input(&pty, &mut session, b"xy");
++        assert_eq!(cursor_query(&pty, &mut session, b"z\x1b[3;9R").unwrap(), (8, 2));
++        let stream = session.event_stream().into_event_stream();
++        pin_mut!(stream);
++        block_on(async {
++            for character in "xyz".chars() {
++                assert_eq!(stream.next().await.unwrap().unwrap(), key(character));
++            }
++        });
++    }
++}
+diff --git a/tests/terminal_session_support/mod.rs b/tests/terminal_session_support/mod.rs
+new file mode 100644
+index 0000000..b43c181
+--- /dev/null
++++ b/tests/terminal_session_support/mod.rs
+@@ -0,0 +1,418 @@
++// Each integration binary runs its cases in a separately compiled client. A missing
++// session API then fails the new cases without preventing nextest from building and
++// running the library's existing tests.
++macro_rules! session_cases {
++    ($($(#[$attribute:meta])* fn $case:ident() $body:block)*) => {
++        $(
++            $(#[$attribute])*
++            #[cfg(test)]
++            #[test]
++            fn $case() {
++                terminal_session_support::run(file!(), stringify!($case));
++            }
++
++            $(#[$attribute])*
++            #[cfg(not(test))]
++            fn $case() $body
++        )*
++
++        #[cfg(not(test))]
++        fn main() {
++            terminal_session_support::isolate_client();
++            match std::env::args().nth(1).as_deref() {
++                $($(#[$attribute])* Some(stringify!($case)) => $case(),)*
++                case => panic!("unknown terminal session test {case:?}"),
++            }
++        }
++    };
++}
++
++#[cfg(test)]
++pub fn run(source: &str, case: &str) {
++    use std::{
++        fs,
++        path::Path,
++        process::{self, Command, Stdio},
++        sync::atomic::{AtomicUsize, Ordering},
++    };
++
++    static MANIFEST_WRITES: AtomicUsize = AtomicUsize::new(0);
++
++    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
++    let source = root.join(source);
++    let name = source.file_stem().unwrap().to_str().unwrap();
++    let cache = root.join("target/terminal-session-tests");
++
++    // The all-features grader uses use-dev-tty and libc. Also exercise the default
++    // Unix backend and the default termios implementation with the same client.
++    let mut configurations = vec![("default", false, false)];
++    if cfg!(any(feature = "use-dev-tty", feature = "libc")) {
++        configurations.push((
++            "configured",
++            cfg!(feature = "use-dev-tty"),
++            cfg!(feature = "libc"),
++        ));
++    }
++
++    for (configuration, use_dev_tty, libc) in configurations {
++        let package = format!("{name}-{configuration}");
++        let workspace = cache.join(&package);
++        fs::create_dir_all(&workspace).unwrap();
++        let manifest = workspace.join("Cargo.toml");
++
++        let mut features = Vec::new();
++        if cfg!(feature = "events") {
++            features.push("events");
++        }
++        if cfg!(feature = "event-stream") {
++            features.push("event-stream");
++        }
++        if cfg!(feature = "bracketed-paste") {
++            features.push("bracketed-paste");
++        }
++        if use_dev_tty {
++            features.push("use-dev-tty");
++        }
++        if libc {
++            features.push("libc");
++        }
++
++        let contents = format!(
++            r#"[workspace]
++[package]
++name = {package:?}
++version = "0.0.0"
++edition = "2021"
++
++[[bin]]
++name = {package:?}
++path = {source:?}
++
++[features]
++default = {features:?}
++events = ["crossterm/events"]
++event-stream = ["crossterm/event-stream", "dep:futures"]
++bracketed-paste = ["crossterm/bracketed-paste"]
++use-dev-tty = ["crossterm/use-dev-tty"]
++libc = ["crossterm/libc"]
++
++[dependencies]
++crossterm = {{ path = {root:?}, default-features = false }}
++futures = {{ version = "0.3", optional = true }}
++libc = "0.2"
++"#
++        );
++        if fs::read_to_string(&manifest).ok().as_deref() != Some(contents.as_str()) {
++            let id = MANIFEST_WRITES.fetch_add(1, Ordering::Relaxed);
++            let pending = workspace.join(format!("manifest-{}-{id}.toml", process::id()));
++            fs::write(&pending, contents).unwrap();
++            fs::rename(pending, &manifest).unwrap();
++        }
++
++        let target = cache.join("target");
++        let cargo = Path::new(env!("CARGO"));
++        let mut build = Command::new(cargo);
++        let rustc = cargo.with_file_name("rustc");
++        if rustc.is_file() {
++            // Reuse the toolchain that built this test, including when nextest's
++            // PATH would otherwise reach a rustup shim that tries to update it.
++            build.env("RUSTC", rustc);
++        }
++        let build = build
++            .args(["build", "--offline", "--quiet", "--manifest-path"])
++            .arg(&manifest)
++            .arg("--target-dir")
++            .arg(&target)
++            .output()
++            .expect("run Cargo to build the terminal session client");
++        assert!(
++            build.status.success(),
++            "could not build {configuration} terminal session client for {case}\n{}",
++            String::from_utf8_lossy(&build.stderr)
++        );
++
++        let output = Command::new(target.join("debug").join(&package))
++            .arg(case)
++            .current_dir(workspace)
++            .stdin(Stdio::null())
++            .output()
++            .expect("start the terminal session client with redirected stdio");
++        assert!(
++            output.status.success(),
++            "{configuration} client failed {case} ({})\nstdout: {:?}\nstderr: {}",
++            output.status,
++            String::from_utf8_lossy(&output.stdout),
++            String::from_utf8_lossy(&output.stderr),
++        );
++        assert_eq!(output.stdout, b"", "{case} wrote to redirected stdout");
++        assert_eq!(output.stderr, b"", "{case} wrote to redirected stderr");
++    }
++}
++
++#[cfg(not(test))]
++pub use self::client::*;
++
++#[cfg(not(test))]
++#[allow(dead_code)] // Each client uses a different subset of the PTY operations.
++mod client {
++    use std::{
++        ffi::{CStr, OsStr},
++        fs::{File, OpenOptions},
++        io::{self, Read, Write},
++        os::unix::{
++            ffi::OsStrExt,
++            fs::OpenOptionsExt,
++            io::{AsRawFd, FromRawFd},
++            net::UnixStream,
++        },
++        path::PathBuf,
++        sync::Mutex,
++        thread,
++        time::{Duration, Instant},
++    };
++
++    pub const IO_WATCHDOG: Duration = Duration::from_secs(20);
++
++    // Session stream setup may be fallible. Exercise the returned stream either way.
++    #[cfg(feature = "event-stream")]
++    pub trait IntoEventStream<S: futures::Stream> {
++        fn into_event_stream(self) -> S;
++    }
++
++    #[cfg(feature = "event-stream")]
++    impl<S: futures::Stream> IntoEventStream<S> for S {
++        fn into_event_stream(self) -> S {
++            self
++        }
++    }
++
++    #[cfg(feature = "event-stream")]
++    impl<S: futures::Stream, E: std::fmt::Debug> IntoEventStream<S> for Result<S, E> {
++        fn into_event_stream(self) -> S {
++            self.expect("create the session event stream")
++        }
++    }
++
++    pub fn isolate_client() {
++        // A separate session ensures /dev/tty cannot lead to either supplied slave.
++        // The process alarm also bounds a public read or stream that never completes.
++        unsafe {
++            checked(libc::setsid());
++            libc::alarm(45);
++        }
++    }
++
++    pub struct Pty {
++        pub slave: File,
++        master: File,
++        path: PathBuf,
++    }
++
++    impl Pty {
++        pub fn new() -> Self {
++            static PTY_NAMES: Mutex<()> = Mutex::new(());
++
++            // O_NOCTTY keeps the slave detached even though the client is a session leader.
++            let fd = unsafe { checked(libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY)) };
++            let master = unsafe { File::from_raw_fd(fd) };
++            let path = unsafe {
++                checked(libc::grantpt(fd));
++                checked(libc::unlockpt(fd));
++                let _name_lock = PTY_NAMES.lock().unwrap();
++                let name = libc::ptsname(fd);
++                assert!(
++                    !name.is_null(),
++                    "ptsname failed: {}",
++                    io::Error::last_os_error()
++                );
++                PathBuf::from(OsStr::from_bytes(CStr::from_ptr(name).to_bytes()))
++            };
++            let slave = OpenOptions::new()
++                .read(true)
++                .write(true)
++                .custom_flags(libc::O_NOCTTY)
++                .open(&path)
++                .unwrap();
++            let pty = Self {
++                slave,
++                master,
++                path,
++            };
++            pty.resize(80, 24, 0, 0);
++            pty.change_mode(|mode| {
++                mode.c_lflag |= libc::ICANON | libc::ECHO | libc::ISIG;
++                mode.c_iflag |= libc::ICRNL;
++                mode.c_oflag |= libc::OPOST;
++            });
++            pty
++        }
++
++        pub fn open_slave(&self, read: bool, write: bool) -> File {
++            OpenOptions::new()
++                .read(read)
++                .write(write)
++                .custom_flags(libc::O_NOCTTY)
++                .open(&self.path)
++                .unwrap()
++        }
++
++        pub fn send(&self, input: &[u8]) {
++            (&self.master).write_all(input).unwrap();
++        }
++
++        pub fn expect_output(&self, expected: &[u8]) {
++            let actual = self.read_output(expected.len());
++            assert_eq!(
++                actual,
++                expected,
++                "PTY output bytes (as text): {:?}",
++                String::from_utf8_lossy(&actual)
++            );
++        }
++
++        pub fn read_output(&self, count: usize) -> Vec<u8> {
++            let mut output = vec![0; count];
++            let mut offset = 0;
++            while offset < output.len() {
++                wait_readable(&mut [read_poll(&self.master)]);
++                let bytes = (&self.master).read(&mut output[offset..]).unwrap();
++                assert_ne!(bytes, 0, "PTY closed before sending {count} bytes");
++                offset += bytes;
++            }
++            output
++        }
++
++        pub fn output_before_completion(&self, completion: &UnixStream) -> bool {
++            let mut fds = [read_poll(&self.master), read_poll(completion)];
++            wait_readable(&mut fds);
++            fds[0].revents & libc::POLLIN != 0
++        }
++
++        pub fn resize(&self, columns: u16, rows: u16, width: u16, height: u16) {
++            let size = libc::winsize {
++                ws_row: rows,
++                ws_col: columns,
++                ws_xpixel: width,
++                ws_ypixel: height,
++            };
++            unsafe {
++                checked(libc::ioctl(
++                    self.master.as_raw_fd(),
++                    libc::TIOCSWINSZ,
++                    &size,
++                ))
++            };
++        }
++
++        pub fn geometry(&self) -> (u16, u16, u16, u16) {
++            unsafe {
++                let mut size: libc::winsize = std::mem::zeroed();
++                checked(libc::ioctl(
++                    self.slave.as_raw_fd(),
++                    libc::TIOCGWINSZ,
++                    &mut size,
++                ));
++                (size.ws_col, size.ws_row, size.ws_xpixel, size.ws_ypixel)
++            }
++        }
++
++        fn termios(&self) -> libc::termios {
++            unsafe {
++                let mut mode: libc::termios = std::mem::zeroed();
++                checked(libc::tcgetattr(self.slave.as_raw_fd(), &mut mode));
++                mode
++            }
++        }
++
++        pub fn change_mode(&self, change: impl FnOnce(&mut libc::termios)) {
++            let mut mode = self.termios();
++            change(&mut mode);
++            unsafe {
++                checked(libc::tcsetattr(
++                    self.slave.as_raw_fd(),
++                    libc::TCSANOW,
++                    &mode,
++                ))
++            };
++        }
++
++        pub fn mode(&self) -> Mode {
++            let mode = self.termios();
++            Mode {
++                input: mode.c_iflag,
++                output: mode.c_oflag,
++                control: mode.c_cflag,
++                local: mode.c_lflag,
++                characters: mode.c_cc,
++                speeds: unsafe { (libc::cfgetispeed(&mode), libc::cfgetospeed(&mode)) },
++            }
++        }
++
++        pub fn wait_for_input(&self) {
++            wait_readable(&mut [read_poll(&self.slave)]);
++        }
++
++        pub fn wait_until_input_is_consumed(&self) {
++            let deadline = Instant::now() + IO_WATCHDOG;
++            loop {
++                let mut pending = 0;
++                unsafe {
++                    checked(libc::ioctl(
++                        self.slave.as_raw_fd(),
++                        libc::FIONREAD,
++                        &mut pending,
++                    ))
++                };
++                if pending == 0 {
++                    return;
++                }
++                assert!(Instant::now() < deadline, "PTY input was never consumed");
++                thread::yield_now();
++            }
++        }
++    }
++
++    #[derive(Debug, PartialEq, Eq)]
++    pub struct Mode {
++        pub input: libc::tcflag_t,
++        pub output: libc::tcflag_t,
++        control: libc::tcflag_t,
++        pub local: libc::tcflag_t,
++        characters: [libc::cc_t; libc::NCCS],
++        speeds: (libc::speed_t, libc::speed_t),
++    }
++
++    fn checked(result: libc::c_int) -> libc::c_int {
++        assert_ne!(
++            result,
++            -1,
++            "PTY system call failed: {}",
++            io::Error::last_os_error()
++        );
++        result
++    }
++
++    fn read_poll(fd: &impl AsRawFd) -> libc::pollfd {
++        libc::pollfd {
++            fd: fd.as_raw_fd(),
++            events: libc::POLLIN,
++            revents: 0,
++        }
++    }
++
++    fn wait_readable(fds: &mut [libc::pollfd]) {
++        let deadline = Instant::now() + IO_WATCHDOG;
++        loop {
++            let timeout = deadline.saturating_duration_since(Instant::now());
++            match unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout.as_millis() as _) }
++            {
++                0 => panic!("timed out waiting for the PTY handshake"),
++                -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
++                result => {
++                    checked(result);
++                    return;
++                }
++            }
++        }
++    }
++}

@@ -1,0 +1,2090 @@
+diff --git a/test/pdfimport/import_links_test.go b/test/pdfimport/import_links_test.go
+new file mode 100644
+index 0000000..dd4833e
+--- /dev/null
++++ b/test/pdfimport/import_links_test.go
+@@ -0,0 +1,2084 @@
++package pdfimport_test
++
++import (
++	"bytes"
++	"compress/zlib"
++	"encoding/ascii85"
++	"encoding/hex"
++	"fmt"
++	"io"
++	"math"
++	"net/url"
++	"os"
++	"path/filepath"
++	"sort"
++	"strconv"
++	"strings"
++	"testing"
++
++	"github.com/signintech/gopdf"
++)
++
++const (
++	helpURL      = "https://reports.example/help"
++	linkRect     = "[20 245 64 285]"
++	sourceLine   = "34 57 m 83 106 l S"
++	sourceBounds = "13 67 112 82 re f"
++)
++
++var linkCenter = point{32, 40}
++
++func TestAppendDecodesEscapedLiteralURI(t *testing.T) {
++	checkURI(t, "(https://reports.example/section\\(v2\\)?rows=\\061#end)", "https://reports.example/section(v2)?rows=1#end")
++}
++
++func TestAppendDecodesHexURI(t *testing.T) {
++	want := "https://reports.example/a%2Fb?row=4#top"
++	digits := hex.EncodeToString([]byte(want))
++	checkURI(t, "<"+digits[:12]+"\n "+digits[12:]+">", want)
++}
++
++func TestAppendKeepsNonHTTPURI(t *testing.T) {
++	checkURI(t, "(mailto:reports@example.com?subject=Review)", "mailto:reports@example.com?subject=Review")
++}
++
++func TestAppendResolvesEachSourceURIBase(t *testing.T) {
++	packet := newPacket()
++	for _, section := range []string{"finance", "sales"} {
++		src := newSource()
++		src.catalog = "/URI << /Base (https://reports.example/" + section + "/packet/index.pdf) >>"
++		page := src.page("", sourceLine)
++		src.uri(page, linkRect, "(../data.pdf?row=2#first)")
++		appendPDF(t, packet, src.pdf(t), "/MediaBox", asBytes)
++	}
++	out := readPacket(t, packet)
++	out.requireURI(1, linkCenter, "https://reports.example/finance/data.pdf?row=2#first")
++	out.requireURI(2, linkCenter, "https://reports.example/sales/data.pdf?row=2#first")
++}
++
++func TestAppendKeepsClickDependentURITarget(t *testing.T) {
++	src := newSource()
++	page := src.page("/CropBox [10 50 190 230]", sourceLine)
++	src.annotation(page, "[35 141 81 170]", "/A << /S /URI /URI (https://reports.example/map) /IsMap true >>")
++	out := importedPDF(t, src, "/CropBox", asBytes)
++	out.requireURI(1, point{33.2, 64.8}, "https://reports.example/map?8,5")
++	out.requireURI(1, point{65.1, 83.25}, "https://reports.example/map?40,23")
++}
++
++func TestAppendResolvesIndirectURIAction(t *testing.T) {
++	src := newSource()
++	page := src.page("", sourceLine)
++	target := src.object("(" + helpURL + ")")
++	action := src.object(fmt.Sprintf("<< /S /URI /URI %d 0 R >>", target))
++	annotation := src.object(linkObject(linkRect, fmt.Sprintf("/A %d 0 R", action)))
++	annots := src.object(fmt.Sprintf("[%d 0 R]", annotation))
++	src.pageEntries(page, fmt.Sprintf("/Annots %d 0 R", annots))
++	importedPDF(t, src, "/MediaBox", asSeekerPointer).requireURI(1, linkCenter, helpURL)
++}
++
++func TestAppendURILinksFromXrefStream(t *testing.T) {
++	src := newSource()
++	src.xrefStream = true
++	page := src.page("", sourceLine)
++	src.uri(page, linkRect, "("+helpURL+")")
++	importedPDF(t, src, "/MediaBox", asSeeker).requireURI(1, linkCenter, helpURL)
++}
++
++func TestAppendURIFromCompressedAction(t *testing.T) {
++	src := newSource()
++	src.xrefStream = true
++	page := src.page("", sourceLine)
++	action := src.object("<< /S /URI /URI (" + helpURL + ") >>")
++	annotation := src.annotation(page, linkRect, fmt.Sprintf("/A %d 0 R", action))
++	src.compressed = []int{annotation, action}
++	importedPDF(t, src, "/MediaBox", asPath).requireURI(1, linkCenter, helpURL)
++}
++
++func TestAppendKeepsSeparateLinksOnOnePage(t *testing.T) {
++	src := newSource()
++	page := src.page("", sourceLine)
++	src.uri(page, linkRect, "("+helpURL+")")
++	src.uri(page, "[80 245 130 285]", "(https://reports.example/review)")
++	src.uri(page, "[140 245 190 285]", "("+helpURL+")")
++	out := importedPDF(t, src, "/MediaBox", asBytes)
++	out.requireURI(1, linkCenter, helpURL)
++	out.requireURI(1, point{100, 40}, "https://reports.example/review")
++	out.requireURI(1, point{165, 40}, helpURL)
++	out.requireURI(1, point{72, 40}, "")
++}
++
++func TestAppendLinkRegionUsesCropOrigin(t *testing.T) {
++	src := newSource()
++	page := src.page("/CropBox [10 50 190 230]", sourceLine)
++	src.uri(page, "[35.5 141 81.5 170]", "("+helpURL+")")
++	importedPDF(t, src, "/CropBox", asBytes).requireRectangularLink(1, rect{25.5, 60, 71.5, 89}, helpURL)
++}
++
++func TestAppendLinkRegionRotatesWithPage(t *testing.T) {
++	src := newSource()
++	page := src.page("/CropBox [10 50 190 230] /Rotate 90", sourceLine)
++	src.uri(page, "[35.5 141 81.5 170]", "("+helpURL+")")
++	importedPDF(t, src, "/CropBox", asBytes).requireRectangularLink(1, rect{91, 25.5, 120, 71.5}, helpURL)
++}
++
++func TestAppendLinkAcrossTrimEdge(t *testing.T) {
++	src := newSource()
++	page := src.page("/TrimBox [15 65 175 200]", sourceLine)
++	src.uri(page, "[4 140 45 168]", "("+helpURL+")")
++	importedPDF(t, src, "/TrimBox", asBytes).requireRectangularLink(1, rect{0, 32, 30, 60}, helpURL)
++}
++
++func TestAppendLinkKeepsGapBetweenQuads(t *testing.T) {
++	src := newSource()
++	page := src.page("", sourceLine)
++	src.annotation(page, "[20 210 120 270]",
++		"/QuadPoints [20 255 55 255 55 270 20 270 67 210 120 210 120 228 67 228] /A << /S /URI /URI ("+helpURL+") >>")
++	out := importedPDF(t, src, "/MediaBox", asPath)
++	out.requireURI(1, point{35, 47}, helpURL)
++	out.requireURI(1, point{90, 92}, helpURL)
++	out.requireURI(1, point{80, 65}, "")
++	out.requireURI(1, point{25, 91}, "")
++}
++
++func TestAppendLinkKeepsSlopedQuadOnRotatedPage(t *testing.T) {
++	src := newSource()
++	page := src.page("/Rotate 270", sourceLine)
++	src.annotation(page, "[40 235 80 265]",
++		"/QuadPoints [60 235 80 250 60 265 40 250] /A << /S /URI /URI ("+helpURL+") >>")
++	out := importedPDF(t, src, "/MediaBox", asBytes)
++	out.requireURI(1, point{48, 200}, helpURL)
++	out.requireURI(1, point{60, 216}, helpURL)
++	out.requireURI(1, point{47, 182}, "")
++	out.requireURI(1, point{73, 217}, "")
++}
++
++func TestAppendLinkRegionUsesPhysicalPageUnits(t *testing.T) {
++	src := newSource()
++	page := src.page("/CropBox [10 50 190 230] /UserUnit 2.5", sourceLine)
++	src.uri(page, "[30 145 67 176]", "("+helpURL+")")
++	importedPDF(t, src, "/CropBox", asBytes).requireRectangularLink(1, rect{50, 135, 142.5, 212.5}, helpURL)
++}
++
++func TestAppendForwardLinksStayInTheirOwnCopy(t *testing.T) {
++	src := newSource()
++	first := src.page("", sourceLine)
++	second := src.page("", sourceBounds)
++	src.annotation(first, linkRect, fmt.Sprintf("/Dest [%d 0 R /Fit]", second))
++	data := src.pdf(t)
++
++	packet := newPacket()
++	packet.AddPage()
++	path := pdfPath(t, data)
++	importInput(t, packet, path, "/MediaBox")
++	importInput(t, packet, path, "/MediaBox")
++
++	out := readPacket(t, packet)
++	out.requirePageCount(5)
++	out.requireJump(2, linkCenter, 3)
++	out.requireJump(4, linkCenter, 5)
++}
++
++func TestAppendBackwardsLinkUsesItsCopy(t *testing.T) {
++	src := newSource()
++	first := src.page("", sourceLine)
++	second := src.page("", sourceBounds)
++	src.annotation(second, linkRect, fmt.Sprintf("/A << /S /GoTo /D [%d 0 R /Fit] >>", first))
++	packet := newPacket()
++	appendPDF(t, packet, src.pdf(t), "/MediaBox", asBytes)
++	packet.AddPage()
++	appendPDF(t, packet, src.pdf(t), "/MediaBox", asBytes)
++	out := readPacket(t, packet)
++	out.requireJump(2, linkCenter, 1)
++	out.requireJump(5, linkCenter, 4)
++}
++
++func TestAppendSelfLinkUsesItsCopy(t *testing.T) {
++	src := newSource()
++	src.page("", sourceLine)
++	second := src.page("", sourceBounds)
++	src.annotation(second, linkRect, fmt.Sprintf("/Dest [%d 0 R /Fit]", second))
++	packet := newPacket()
++	reader := bytes.NewReader(src.pdf(t))
++	importInput(t, packet, reader, "/MediaBox")
++	importInput(t, packet, reader, "/MediaBox")
++	out := readPacket(t, packet)
++	out.requireJump(2, linkCenter, 2)
++	out.requireJump(4, linkCenter, 4)
++}
++
++func TestAppendDestinationsFollowLogicalPageOrder(t *testing.T) {
++	src := newSource()
++	middle := src.page("", sourceLine)
++	last := src.page("", sourceBounds)
++	first := src.page("", "")
++	src.pages = []int{first, middle, last}
++	destination := src.object(fmt.Sprintf("[%d 0 R /Fit]", last))
++	src.annotation(first, linkRect, fmt.Sprintf("/A << /S /GoTo /D %d 0 R >>", destination))
++	importedPDF(t, src, "/MediaBox", asBytes).requireJump(1, linkCenter, 3)
++}
++
++func TestAppendRepeatedNamedLinksStayInTheirOwnCopy(t *testing.T) {
++	src := sourceWithNamedJump(false)
++	packet := newPacket()
++	packet.AddPage()
++	data := src.pdf(t)
++	for i := 0; i < 2; i++ {
++		appendPDF(t, packet, data, "/MediaBox", asSeekerPointer)
++	}
++	out := readPacket(t, packet)
++	out.requireJump(2, linkCenter, 3)
++	out.requireJump(4, linkCenter, 5)
++}
++
++func TestAppendSourcesCanReuseDestinationName(t *testing.T) {
++	packet := newPacket()
++	appendPDF(t, packet, sourceWithNamedJump(false).pdf(t), "/MediaBox", asBytes)
++	appendPDF(t, packet, sourceWithNamedJump(true).pdf(t), "/MediaBox", asPath)
++	out := readPacket(t, packet)
++	out.requireJump(1, linkCenter, 2)
++	out.requireJump(4, linkCenter, 3)
++}
++
++func TestAppendResolvesEscapedLegacyDestinationName(t *testing.T) {
++	src := newSource()
++	first := src.page("", sourceLine)
++	second := src.page("", sourceBounds)
++	dests := src.object(fmt.Sprintf("<< /final#20report << /D [%d 0 R /Fit] >> >>", second))
++	src.catalog = fmt.Sprintf("/Dests %d 0 R", dests)
++	src.annotation(first, linkRect, "/Dest /final#20report")
++	importedPDF(t, src, "/MediaBox", asPath).requireJump(1, linkCenter, 2)
++}
++
++func TestAppendResolvesDestinationInNameTreeChild(t *testing.T) {
++	src := newSource()
++	first := src.page("", sourceLine)
++	second := src.page("", sourceBounds)
++	left := src.object(fmt.Sprintf("<< /Limits [(alpha) (alpha)] /Names [(alpha) [%d 0 R /Fit]] >>", first))
++	right := src.object(fmt.Sprintf("<< /Limits [(status 2026) (status 2026)] /Names [(status 2026) << /D [%d 0 R /Fit] >>] >>", second))
++	root := src.object(fmt.Sprintf("<< /Kids [%d 0 R %d 0 R] >>", left, right))
++	src.catalog = fmt.Sprintf("/Names << /Dests %d 0 R >>", root)
++	src.annotation(first, linkRect, "/A << /S /GoTo /D (status\\0402026) >>")
++	importedPDF(t, src, "/MediaBox", asBytes).requireJump(1, linkCenter, 2)
++}
++
++func TestAppendResolvesCompressedNamedDestination(t *testing.T) {
++	src := newSource()
++	src.xrefStream = true
++	first := src.page("/CropBox [0 0 260 310]", sourceLine)
++	second := src.page("/CropBox [10 30 160 196] /Rotate 180", sourceBounds)
++	destination := src.object(fmt.Sprintf("<< /D [%d 0 R /XYZ 25 84 1.25] >>", second))
++	names := src.named("appendix", fmt.Sprintf("%d 0 R", destination))
++	annotation := src.annotation(first, linkRect, "/Dest (appendix)")
++	src.compressed = []int{annotation, names, destination}
++	out := importedPDF(t, src, "/CropBox", asSeeker)
++	out.requireView(out.requireJump(1, linkCenter, 2), "position", []float64{135, 54, 1.25})
++}
++
++func TestAppendNamedViewWithIndirectObjectStreamFilter(t *testing.T) {
++	src := newSource()
++	src.xrefStream = true
++	first := src.page("", sourceLine)
++	second := src.page("/CropBox [20 30 150 210] /Rotate 90", sourceBounds)
++	destination := src.object(fmt.Sprintf("[%d 0 R /XYZ 50 80 1.5]", second))
++	src.named("appendix", fmt.Sprintf("%d 0 R", destination))
++	src.annotation(first, linkRect, "/A << /S /GoTo /D (appendix) >>")
++	src.compressed = []int{destination}
++	// The filter name belongs to the object stream and is stored separately.
++	// The cross-reference stream has its own direct Filter entry.
++	src.objectStreamFilterRef = src.object("/FlateDecode")
++
++	out := importedPDF(t, src, "/CropBox", asBytes)
++	out.requireView(out.requireJump(1, linkCenter, 2), "position", []float64{50, 30, 1.5})
++}
++
++func TestAppendNamedViewFollowsIncrementalSave(t *testing.T) {
++	src := newSource()
++	first := src.page("", sourceLine)
++	second := src.page("/CropBox [20 30 150 210] /Rotate 90", sourceBounds)
++	zoom := src.object("1.5")
++	destination := src.object(fmt.Sprintf("[%d 0 R /XYZ 40 72 %d 0 R]", second, zoom))
++	src.named("appendix", fmt.Sprintf("%d 0 R", destination))
++	src.annotation(first, linkRect, "/Dest (appendix)")
++	original := src.pdf(t)
++	previousXref := bytes.LastIndex(original, []byte("\nxref\n")) + 1
++
++	// The save repositions the destination and frees its old zoom object.
++	// The name tree, links, and page objects still come from the earlier save.
++	var updated bytes.Buffer
++	updated.Write(original)
++	destinationOffset := updated.Len()
++	fmt.Fprintf(&updated, "%d 0 obj\n[%d 0 R /XYZ 50 80 %d 0 R]\nendobj\n", destination, second, zoom)
++	latestXref := updated.Len()
++	// The two consecutive entries cover the freed zoom and updated destination.
++	fmt.Fprintf(&updated, "xref\n0 1\n%010d 65535 f \n%d 2\n0000000000 00001 f \n%010d 00000 n \n", zoom, zoom, destinationOffset)
++	fmt.Fprintf(&updated, "trailer\n<< /Root 1 0 R /Size %d /Prev %d >>\nstartxref\n%d\n%%%%EOF\n", len(src.objects), previousXref, latestXref)
++
++	packet := newPacket()
++	packet.AddPage()
++	appendPDF(t, packet, original, "/MediaBox", asBytes)
++	appendPDF(t, packet, updated.Bytes(), "/CropBox", asBytes)
++	out := readPacket(t, packet)
++	out.requireView(out.requireJump(2, linkCenter, 3), "position", []float64{72, 40, 1.5})
++	// ISO 32000-1:2008 7.3.9 and Table 151 give the freed reference null
++	// semantics, so the updated view uses the viewer's current zoom.
++	out.requireView(out.requireJump(4, linkCenter, 5), "position", []float64{50, 30, math.NaN()})
++}
++
++func TestAppendXYZViewOnRotatedCrop(t *testing.T) {
++	checkView(t, "/Rotate 90", "/XYZ 33.5 156.25 1.625", false, "position", 121.25, 55.5, 1.625)
++}
++
++func TestAppendXYZViewKeepsUnspecifiedPosition(t *testing.T) {
++	checkView(t, "", "/XYZ null 144.25 null", false, "position", math.NaN(), 70.75, math.NaN())
++}
++
++func TestAppendXYZUnspecifiedAxisFollowsRotation(t *testing.T) {
++	checkView(t, "/Rotate 270", "/XYZ 74.25 null 2", true, "position", math.NaN(), 103.75, 2)
++}
++
++func TestAppendXYZZeroZoomKeepsMagnification(t *testing.T) {
++	checkView(t, "", "/XYZ 11 123 0", true, "position", 33, 92, math.NaN())
++}
++
++func TestAppendFitViewUsesEntireSelectedPage(t *testing.T) {
++	checkView(t, "", "/Fit", false, "area", 0, 0, 200, 180)
++}
++
++func TestAppendFitRectangleViewFollowsRotation(t *testing.T) {
++	checkView(t, "/Rotate 270", "/FitR 2 62 137 166", false, "area", 49, 41, 153, 176)
++}
++
++func TestAppendFitWidthViewKeepsTop(t *testing.T) {
++	checkView(t, "", "/FitH 131.5", false, "width", 0, 200, 83.5)
++}
++
++func TestAppendNamedFitHeightViewKeepsLeft(t *testing.T) {
++	checkView(t, "", "/FitV 37.25", true, "height", 0, 180, 59.25)
++}
++
++func TestAppendFitDrawingViewUsesPaintedBounds(t *testing.T) {
++	checkView(t, "", "/FitB", true, "area", 35, 66, 147, 148)
++}
++
++func TestAppendFitDrawingWidthRetainsVerticalPosition(t *testing.T) {
++	checkView(t, "", "/FitBH null", false, "width", 35, 147, math.NaN())
++}
++
++func TestAppendFitDrawingHeightKeepsLeft(t *testing.T) {
++	checkView(t, "", "/FitBV 99", false, "height", 66, 148, 121)
++}
++
++func TestAppendMediaBoxIncludesContentOutsideCrop(t *testing.T) {
++	src := newSource()
++	src.page("/MediaBox [-30 -40 160 220] /CropBox [20 65 130 170]", "2 55 m 59 92 l S")
++	out := importedPDF(t, src, "/MediaBox", asSeeker)
++	out.requirePageDrawing(1, point{190, 260}, point{32, 165}, point{89, 128})
++}
++
++func TestAppendUsesInheritedCropBox(t *testing.T) {
++	src := newSource()
++	page := src.page("", sourceLine)
++	src.group(page, "/CropBox [-15 30 145 190]")
++	src.inherited = "/MediaBox [-60 -60 300 340] /Resources << >>"
++	out := importedPDF(t, src, "/CropBox", asPath)
++	out.requirePageDrawing(1, point{160, 160}, point{49, 133}, point{98, 84})
++}
++
++func TestAppendUsesLocalCropAheadOfInheritedCrop(t *testing.T) {
++	src := newSource()
++	src.inherited = "/MediaBox [-60 -60 300 340] /CropBox [-15 30 145 190] /Resources << >>"
++	src.page("/CropBox [12 25 182 205]", sourceLine)
++	out := importedPDF(t, src, "/CropBox", asBytes)
++	out.requirePageDrawing(1, point{170, 180}, point{22, 148}, point{71, 99})
++}
++
++func TestAppendDefaultCropIsMediaBox(t *testing.T) {
++	src := newSource()
++	src.page("/MediaBox [10 20 190 222]", sourceLine)
++	out := importedPDF(t, src, "/CropBox", asBytes)
++	out.requirePageDrawing(1, point{180, 202}, point{24, 165}, point{73, 116})
++}
++
++func TestAppendUsesRequestedTrimBox(t *testing.T) {
++	checkProductionBox(t, "/TrimBox", point{155, 170}, point{18, 142}, point{67, 93})
++}
++
++func TestAppendUsesRequestedBleedBox(t *testing.T) {
++	checkProductionBox(t, "/BleedBox", point{172, 211}, point{26, 175}, point{75, 126})
++}
++
++func TestAppendUsesRequestedArtBox(t *testing.T) {
++	checkProductionBox(t, "/ArtBox", point{122, 136}, point{7, 120}, point{56, 71})
++}
++
++func TestAppendCropStopsAtMediaEdges(t *testing.T) {
++	src := newSource()
++	src.page("/MediaBox [-20 0 170 200] /CropBox [-40 20 140 250]", sourceLine)
++	out := importedPDF(t, src, "/CropBox", asBytes)
++	out.requirePageDrawing(1, point{160, 180}, point{54, 143}, point{103, 94})
++}
++
++func TestAppendKeepsUpsideDownPageOrientation(t *testing.T) {
++	src := newSource()
++	src.page("/MediaBox [12 20 152 195] /Rotate 180", sourceLine)
++	out := importedPDF(t, src, "/MediaBox", asBytes)
++	out.requirePageDrawing(1, point{140, 175}, point{118, 37}, point{69, 86})
++}
++
++func TestAppendKeepsInheritedCounterclockwiseRotation(t *testing.T) {
++	src := newSource()
++	src.inherited = "/MediaBox [12 20 152 195] /Rotate -90 /Resources << >>"
++	src.page("", sourceLine)
++	out := importedPDF(t, src, "/MediaBox", asSeeker)
++	out.requirePageDrawing(1, point{175, 140}, point{138, 118}, point{89, 69})
++}
++
++func TestAppendKeepsPhysicalScaleOfPageContent(t *testing.T) {
++	src := newSource()
++	src.page("/CropBox [14 25 154 208] /UserUnit 1.5", sourceLine)
++	out := importedPDF(t, src, "/CropBox", asBytes)
++	out.requirePageDrawing(1, point{210, 274.5}, point{30, 226.5}, point{103.5, 153})
++}
++
++func TestAppendRendersInheritedNestedFormResources(t *testing.T) {
++	src := newSource()
++	mark := src.object(streamObject("/Type /XObject /Subtype /Form /BBox [0 0 40 40] /Resources << >>", "5 7 m 31 29 l S"))
++	outer := src.object(streamObject(fmt.Sprintf("/Type /XObject /Subtype /Form /BBox [0 0 40 40] /Matrix [1 0 0 1 29 55] /Resources << /XObject << /Mark %d 0 R >> >>", mark), "/Mark Do"))
++	src.inherited = fmt.Sprintf("/MediaBox [0 0 260 310] /Resources << /XObject << /Outer %d 0 R >> >>", outer)
++	src.page("/CropBox [12 45 165 230]", "/Outer Do")
++	out := importedPDF(t, src, "/CropBox", asBytes)
++	out.requirePageDrawing(1, point{153, 185}, point{22, 168}, point{48, 146})
++}
++
++func TestDrawOnEarlierImportedCopyAfterBlankCover(t *testing.T) {
++	src := newSource()
++	src.page("/CropBox [10 20 160 210]", sourceLine)
++	src.page("/CropBox [5 12 188 215]", sourceBounds)
++	packet := newPacket()
++	packet.AddPage()
++	data := src.pdf(t)
++	appendPDF(t, packet, data, "/CropBox", asBytes)
++	appendPDF(t, packet, data, "/CropBox", asBytes)
++
++	from, to := point{12, 19}, point{72.25, 38.5}
++	stamp(t, packet, 2, from, to)
++	out := readPacket(t, packet)
++	out.requireLine(2, from, to, true)
++	out.requireLine(4, from, to, false)
++}
++
++func TestDrawUsesVisibleAxesOfReselectedRotatedPage(t *testing.T) {
++	src := newSource()
++	src.page("/CropBox [10 20 160 210] /Rotate 90", sourceLine)
++	packet := newPacket()
++	appendPDF(t, packet, src.pdf(t), "/CropBox", asPath)
++	packet.AddPageWithOption(gopdf.PageOption{PageSize: &gopdf.Rect{W: 315, H: 455}})
++
++	from, to := point{15, 33}, point{72, 49}
++	stamp(t, packet, 1, from, to)
++	readPacket(t, packet).requireLine(1, from, to, true)
++}
++
++func TestDrawConvertsConfiguredUnitsOnImportedPage(t *testing.T) {
++	src := newSource()
++	src.page("/CropBox [10 20 160 210] /UserUnit 2", sourceLine)
++	var packet gopdf.GoPdf
++	packet.Start(gopdf.Config{Unit: gopdf.UnitIN, PageSize: gopdf.Rect{W: 5, H: 6}})
++	packet.AddPage()
++	appendPDF(t, &packet, src.pdf(t), "/CropBox", asSeeker)
++	stamp(t, &packet, 2, point{0.25, 0.5}, point{1.25, 0.75})
++	readPacket(t, &packet).requireLine(2, point{18, 36}, point{90, 54}, true)
++}
++
++func TestDrawIsVisibleBeyondSourceContentClip(t *testing.T) {
++	src := newSource()
++	src.page("/CropBox [10 20 160 210]",
++		"1 0 0 1 22 30 cm 0 0 85 85 re W n 4 7 m 53 56 l S")
++	packet := newPacket()
++	appendPDF(t, packet, src.pdf(t), "/CropBox", asBytes)
++	packet.AddPageWithOption(gopdf.PageOption{PageSize: &gopdf.Rect{W: 315, H: 455}})
++
++	from, to := point{15, 20}, point{72, 45}
++	stamp(t, packet, 1, from, to)
++	readPacket(t, packet).requireLine(1, from, to, true)
++}
++
++func TestDrawAppearsAboveOpaqueSourceContent(t *testing.T) {
++	src := newSource()
++	src.page("", "0.8 g 0 0 260 310 re f")
++	packet := newPacket()
++	packet.AddPage()
++	appendPDF(t, packet, src.pdf(t), "/MediaBox", asBytes)
++	from, to := point{16, 28}, point{91, 42}
++	stamp(t, packet, 2, from, to)
++	out := readPacket(t, packet)
++	out.requireFill(2, point{(from.x + to.x) / 2, (from.y + to.y) / 2})
++	out.requireLine(2, from, to, true)
++}
++
++func TestDrawKeepsLocalLinkOnReselectedImportedPage(t *testing.T) {
++	src := newSource()
++	first := src.page("/CropBox [10 20 160 210] /Rotate 90", sourceLine)
++	second := src.page("/CropBox [5 12 188 215]", sourceBounds)
++	src.named("section", fmt.Sprintf("[%d 0 R /Fit]", second))
++	src.annotation(first, "[30 97 75 125]", "/Dest (section)")
++	packet := newPacket()
++	packet.AddPage()
++	data := src.pdf(t)
++	appendPDF(t, packet, data, "/CropBox", asBytes)
++	appendPDF(t, packet, data, "/CropBox", asBytes)
++
++	stamp(t, packet, 2, point{12, 19}, point{72.25, 38.5})
++	out := readPacket(t, packet)
++	out.requireJump(2, point{90, 40}, 3)
++}
++
++func checkURI(t *testing.T, pdfString, want string) {
++	t.Helper()
++	src := newSource()
++	page := src.page("", sourceLine)
++	src.uri(page, linkRect, pdfString)
++	importedPDF(t, src, "/MediaBox", asBytes).requireURI(1, linkCenter, want)
++}
++
++func sourceWithNamedJump(backwards bool) *sourceFixture {
++	src := newSource()
++	first := src.page("", sourceLine)
++	second := src.page("", sourceBounds)
++	if backwards {
++		first, second = second, first
++	}
++	src.named("summary", fmt.Sprintf("[%d 0 R /Fit]", second))
++	src.annotation(first, linkRect, "/Dest (summary)")
++	return src
++}
++
++func checkView(t *testing.T, targetEntries, viewSyntax string, named bool, kind string, want ...float64) {
++	t.Helper()
++	src := newSource()
++	first := src.page("/CropBox [0 0 260 310]", sourceLine)
++	second := src.page("/MediaBox [-60 -40 240 300] /CropBox [-22 35 178 215] "+targetEntries, sourceBounds)
++	dest := fmt.Sprintf("[%d 0 R %s]", second, viewSyntax)
++	if named {
++		src.named("details", "<< /D "+dest+" >>")
++		dest = "(details)"
++	}
++	src.annotation(first, linkRect, "/Dest "+dest)
++	out := importedPDF(t, src, "/CropBox", asBytes)
++	destination := out.requireJump(1, linkCenter, 2)
++	out.requireView(destination, kind, want)
++}
++
++func checkProductionBox(t *testing.T, box string, size, start, end point) {
++	t.Helper()
++	src := newSource()
++	src.page("/MediaBox [-40 -30 240 280] /CropBox [-25 10 210 250] "+
++		"/TrimBox [16 29 171 199] /BleedBox [8 21 180 232] /ArtBox [27 41 149 177]", sourceLine)
++	importedPDF(t, src, box, asBytes).requirePageDrawing(1, size, start, end)
++}
++
++func stamp(t *testing.T, packet *gopdf.GoPdf, page int, from, to point) {
++	t.Helper()
++	if err := packet.SetPage(page); err != nil {
++		t.Fatalf("SetPage(%d): %v", page, err)
++	}
++	packet.SetStrokeColor(0, 0, 0)
++	packet.Line(from.x, from.y, to.x, to.y)
++}
++
++// The fixtures use unencrypted ISO 32000-1 files and keep every offset and
++// stream length derived from the bytes written by the fixture.
++type sourceFixture struct {
++	objects               []string
++	pages                 []int
++	annots                map[int][]int
++	catalog               string
++	inherited             string
++	xrefStream            bool
++	compressed            []int
++	objectStreamFilterRef int
++}
++
++func newSource() *sourceFixture {
++	return &sourceFixture{
++		objects:   make([]string, 3), // object 0, catalog, root page tree node
++		annots:    make(map[int][]int),
++		inherited: "/MediaBox [0 0 260 310] /Resources << >>",
++	}
++}
++
++func (f *sourceFixture) object(body string) int {
++	id := len(f.objects)
++	f.objects = append(f.objects, body)
++	return id
++}
++
++func (f *sourceFixture) page(entries, drawing string) int {
++	if drawing != "" {
++		content := f.object(streamObject("", drawing))
++		entries += fmt.Sprintf(" /Contents %d 0 R", content)
++	}
++	id := f.object("<< /Type /Page /Parent 2 0 R " + entries + " >>")
++	f.pages = append(f.pages, id)
++	return id
++}
++
++func (f *sourceFixture) group(page int, entries string) {
++	id := f.object(fmt.Sprintf("<< /Type /Pages /Parent 2 0 R /Count 1 /Kids [%d 0 R] %s >>", page, entries))
++	f.objects[page] = strings.Replace(f.objects[page], "/Parent 2 0 R", fmt.Sprintf("/Parent %d 0 R", id), 1)
++	for i, child := range f.pages {
++		if child == page {
++			f.pages[i] = id
++		}
++	}
++}
++
++func (f *sourceFixture) pageEntries(page int, entries string) {
++	f.objects[page] = strings.TrimSuffix(f.objects[page], " >>") + " " + entries + " >>"
++}
++
++func linkObject(rectangle, entries string) string {
++	return "<< /Type /Annot /Subtype /Link /Border [0 0 0] /Rect " + rectangle + " " + entries + " >>"
++}
++
++func (f *sourceFixture) annotation(page int, rectangle, entries string) int {
++	id := f.object(linkObject(rectangle, entries))
++	f.annots[page] = append(f.annots[page], id)
++	return id
++}
++
++func (f *sourceFixture) uri(page int, rectangle, pdfString string) {
++	f.annotation(page, rectangle, "/A << /S /URI /URI "+pdfString+" >>")
++}
++
++func (f *sourceFixture) named(key, destination string) int {
++	names := f.object(fmt.Sprintf("<< /Names [(%s) %s] >>", key, destination))
++	f.catalog = fmt.Sprintf("/Names << /Dests %d 0 R >>", names)
++	return names
++}
++
++func referenceList(ids []int) string {
++	var out strings.Builder
++	for _, id := range ids {
++		fmt.Fprintf(&out, "%d 0 R ", id)
++	}
++	return out.String()
++}
++
++func streamObject(entries, data string) string {
++	return fmt.Sprintf("<< %s /Length %d >>\nstream\n%s\nendstream", entries, len(data), data)
++}
++
++func flate(t *testing.T, data []byte) string {
++	t.Helper()
++	var output bytes.Buffer
++	w := zlib.NewWriter(&output)
++	if _, err := w.Write(data); err != nil {
++		t.Fatal(err)
++	}
++	if err := w.Close(); err != nil {
++		t.Fatal(err)
++	}
++	return output.String()
++}
++
++func (f *sourceFixture) pdf(t *testing.T) []byte {
++	t.Helper()
++	objects := append([]string(nil), f.objects...)
++	objects[1] = "<< /Type /Catalog /Pages 2 0 R " + f.catalog + " >>"
++	objects[2] = fmt.Sprintf("<< /Type /Pages /Count %d /Kids [%s] %s >>", len(f.pages), referenceList(f.pages), f.inherited)
++	for page := range f.annots {
++		objects[page] = strings.TrimSuffix(objects[page], " >>") + " /Annots [" + referenceList(f.annots[page]) + "] >>"
++	}
++
++	packed := make(map[int]int)
++	objectStream := len(objects)
++	if len(f.compressed) != 0 {
++		var index, body strings.Builder
++		for i, id := range f.compressed {
++			fmt.Fprintf(&index, "%d %d ", id, body.Len())
++			body.WriteString(objects[id] + "\n")
++			packed[id] = i
++		}
++		filter := "/FlateDecode"
++		if f.objectStreamFilterRef != 0 {
++			filter = fmt.Sprintf("%d 0 R", f.objectStreamFilterRef)
++		}
++		entries := fmt.Sprintf("/Type /ObjStm /N %d /First %d /Filter %s", len(packed), index.Len(), filter)
++		objects = append(objects, streamObject(entries, flate(t, []byte(index.String()+body.String()))))
++	}
++
++	var b bytes.Buffer
++	b.WriteString("%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
++	offsets := make([]int, len(objects))
++	for id := 1; id < len(objects); id++ {
++		if _, compressed := packed[id]; compressed {
++			continue
++		}
++		offsets[id] = b.Len()
++		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", id, objects[id])
++	}
++	xref := b.Len()
++	if !f.xrefStream {
++		fmt.Fprintf(&b, "xref\n0 %d\n0000000000 65535 f \n", len(objects))
++		for _, offset := range offsets[1:] {
++			fmt.Fprintf(&b, "%010d 00000 n \n", offset)
++		}
++		fmt.Fprintf(&b, "trailer\n<< /Root 1 0 R /Size %d >>\n", len(objects))
++	} else {
++		offsets = append(offsets, xref)
++		entries := []byte{0, 0, 0, 0, 0, 255, 255}
++		for id, offset := range offsets[1:] {
++			kind, extra := byte(1), 0
++			if index, ok := packed[id+1]; ok {
++				kind, offset, extra = 2, objectStream, index
++			}
++			entries = append(entries, kind, byte(offset>>24), byte(offset>>16), byte(offset>>8), byte(offset), byte(extra>>8), byte(extra))
++		}
++		header := fmt.Sprintf("/Type /XRef /Root 1 0 R /Size %d /W [1 4 2] /Filter /FlateDecode", len(offsets))
++		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", len(offsets)-1, streamObject(header, flate(t, entries)))
++	}
++	fmt.Fprintf(&b, "startxref\n%d\n%%%%EOF\n", xref)
++	return b.Bytes()
++}
++
++type sourceKind int
++
++const (
++	asBytes sourceKind = iota
++	asPath
++	asSeeker
++	asSeekerPointer
++)
++
++func newPacket() *gopdf.GoPdf {
++	packet := new(gopdf.GoPdf)
++	packet.Start(gopdf.Config{PageSize: gopdf.Rect{W: 480, H: 670}})
++	return packet
++}
++
++func pdfPath(t *testing.T, data []byte) string {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "section.pdf")
++	if err := os.WriteFile(path, data, 0600); err != nil {
++		t.Fatal(err)
++	}
++	return path
++}
++
++func appendPDF(t *testing.T, packet *gopdf.GoPdf, data []byte, box string, kind sourceKind) {
++	t.Helper()
++	var source interface{} = data
++	switch kind {
++	case asPath:
++		source = pdfPath(t, data)
++	case asSeeker:
++		source = bytes.NewReader(data)
++	case asSeekerPointer:
++		var reader io.ReadSeeker = bytes.NewReader(data)
++		source = &reader
++	}
++	importInput(t, packet, source, box)
++}
++
++func importInput(t *testing.T, packet *gopdf.GoPdf, source interface{}, box string) {
++	t.Helper()
++	if err := packet.ImportPagesFromSource(source, box); err != nil {
++		t.Fatalf("ImportPagesFromSource(%T, %s): %v", source, box, err)
++	}
++}
++
++func importedPDF(t *testing.T, src *sourceFixture, box string, kind sourceKind) *pdfDocument {
++	t.Helper()
++	packet := newPacket()
++	appendPDF(t, packet, src.pdf(t), box, kind)
++	return readPacket(t, packet)
++}
++
++func readPacket(t *testing.T, packet *gopdf.GoPdf) *pdfDocument {
++	t.Helper()
++	var b bytes.Buffer
++	if _, err := packet.WriteTo(&b); err != nil {
++		t.Fatalf("WriteTo: %v", err)
++	}
++	return readPDF(t, b.Bytes())
++}
++
++// Read the serialized object graph so assertions can follow references and
++// compare page behavior across different encodings. The syntax below follows
++// ISO 32000-1:2008 sections 7.2, 7.3, 7.5, and 7.7.
++type pdfName string
++type pdfString string
++type keyword string
++type dictionary map[pdfName]interface{}
++type reference struct{ number, generation int }
++type stream struct {
++	dictionary
++	data []byte
++}
++type lexer struct {
++	*testing.T
++	data []byte
++	pos  int
++}
++
++func pdfSpace(c byte) bool {
++	switch c {
++	case 0, '\t', '\n', '\f', '\r', ' ':
++		return true
++	}
++	return false
++}
++
++func (l *lexer) skipWhitespace() {
++	for l.pos < len(l.data) {
++		c := l.data[l.pos]
++		switch {
++		case pdfSpace(c):
++			l.pos++
++		case c == '%':
++			for l.pos < len(l.data) && l.data[l.pos] != '\r' && l.data[l.pos] != '\n' {
++				l.pos++
++			}
++		default:
++			return
++		}
++	}
++}
++
++func (l *lexer) token() interface{} {
++	l.skipWhitespace()
++	if l.pos == len(l.data) {
++		return nil
++	}
++	start := l.pos
++	c := l.data[l.pos]
++	l.pos++
++	switch c {
++	case '(', '<':
++		if c == '(' {
++			return pdfString(l.literal())
++		}
++		if l.pos < len(l.data) && l.data[l.pos] == '<' {
++			l.pos++
++			return keyword("<<")
++		}
++		var digits []byte
++		for l.pos < len(l.data) && l.data[l.pos] != '>' {
++			if !pdfSpace(l.data[l.pos]) {
++				digits = append(digits, l.data[l.pos])
++			}
++			l.pos++
++		}
++		if l.pos == len(l.data) {
++			l.Fatal("unterminated PDF hex string")
++		}
++		l.pos++
++		return pdfString(decodeHex(l.T, digits))
++	case '>':
++		if l.pos < len(l.data) && l.data[l.pos] == '>' {
++			l.pos++
++		}
++		return keyword(l.data[start:l.pos])
++	case '[', ']', '{', '}', ')':
++		return keyword(c)
++	}
++	const delimiters = "()<>[]{}/%"
++	for l.pos < len(l.data) && !pdfSpace(l.data[l.pos]) && !strings.ContainsRune(delimiters, rune(l.data[l.pos])) {
++		l.pos++
++	}
++	word := string(l.data[start:l.pos])
++	if c == '/' {
++		var name strings.Builder
++		for i := 1; i < len(word); i++ {
++			if word[i] == '#' && i+2 < len(word) {
++				value, err := strconv.ParseUint(word[i+1:i+3], 16, 8)
++				if err == nil {
++					name.WriteByte(byte(value))
++					i += 2
++					continue
++				}
++			}
++			name.WriteByte(word[i])
++		}
++		return pdfName(name.String())
++	}
++	if n, err := strconv.ParseFloat(word, 64); err == nil {
++		return n
++	}
++	return keyword(word)
++}
++
++func decodeHex(t *testing.T, digits []byte) []byte {
++	t.Helper()
++	if len(digits)%2 != 0 {
++		digits = append(append([]byte(nil), digits...), '0')
++	}
++	decoded := make([]byte, hex.DecodedLen(len(digits)))
++	if _, err := hex.Decode(decoded, digits); err != nil {
++		t.Fatalf("decoding PDF hex string: %v", err)
++	}
++	return decoded
++}
++
++func (l *lexer) literal() string {
++	var s strings.Builder
++	depth := 1
++	for l.pos < len(l.data) {
++		c := l.data[l.pos]
++		l.pos++
++		switch c {
++		case '\\':
++			if l.pos == len(l.data) {
++				l.Fatal("unterminated PDF string escape")
++			}
++			c = l.data[l.pos]
++			l.pos++
++			switch c {
++			case '\r', '\n':
++				l.skipLF(c)
++				continue
++			case 'n':
++				c = '\n'
++			case 'r':
++				c = '\r'
++			case 't':
++				c = '\t'
++			case 'b':
++				c = '\b'
++			case 'f':
++				c = '\f'
++			default:
++				if c >= '0' && c <= '7' {
++					c -= '0'
++					for n := 0; n < 2 && l.pos < len(l.data); n++ {
++						digit := l.data[l.pos]
++						if digit < '0' || digit > '7' {
++							break
++						}
++						c = c*8 + digit - '0'
++						l.pos++
++					}
++				}
++			}
++		case '(':
++			depth++
++		case ')':
++			depth--
++			if depth == 0 {
++				return s.String()
++			}
++		case '\r':
++			l.skipLF(c)
++			c = '\n'
++		}
++		s.WriteByte(c)
++	}
++	l.Fatal("unterminated PDF literal string")
++	return ""
++}
++
++func (l *lexer) skipLF(c byte) {
++	if c == '\r' && l.pos < len(l.data) && l.data[l.pos] == '\n' {
++		l.pos++
++	}
++}
++
++func (l *lexer) value() interface{} {
++	token := l.token()
++	switch token {
++	case keyword("<<"):
++		dict := make(dictionary)
++		for {
++			k := l.token()
++			if k == keyword(">>") {
++				return dict
++			}
++			key, ok := k.(pdfName)
++			if !ok {
++				l.Fatalf("invalid PDF dictionary key %v", k)
++			}
++			dict[key] = l.value()
++		}
++	case keyword("["):
++		var values []interface{}
++		for {
++			pos := l.pos
++			next := l.token()
++			if next == keyword("]") {
++				return values
++			}
++			l.pos = pos
++			values = append(values, l.value())
++		}
++	case keyword("null"):
++		return nil
++	case keyword("true"):
++		return true
++	case keyword("false"):
++		return false
++	case nil:
++		l.Fatal("unexpected end of PDF object")
++	}
++	if first, ok := token.(float64); ok && first == math.Trunc(first) && first >= 0 {
++		pos := l.pos
++		if second, ok := l.token().(float64); ok && second == math.Trunc(second) && second >= 0 && l.token() == keyword("R") {
++			return reference{int(first), int(second)}
++		}
++		l.pos = pos
++	}
++	return token
++}
++
++func (l *lexer) integer() int {
++	n, ok := l.token().(float64)
++	if !ok || math.Trunc(n) != n {
++		l.Fatalf("invalid PDF integer at byte %d", l.pos)
++	}
++	return int(n)
++}
++
++type xrefEntry struct {
++	kind, offset, index int // file offset and generation, or stream number and member index
++}
++
++type pdfDocument struct {
++	*testing.T
++	data    []byte
++	xrefs   map[int]xrefEntry
++	objects map[reference]interface{}
++	reading map[reference]bool
++	catalog dictionary
++	pages   []pdfPage
++}
++
++func readPDF(t *testing.T, data []byte) *pdfDocument {
++	t.Helper()
++	pdf := &pdfDocument{
++		T: t, data: data,
++		xrefs: make(map[int]xrefEntry), objects: make(map[reference]interface{}), reading: make(map[reference]bool),
++	}
++	start := bytes.LastIndex(data, []byte("startxref"))
++	if start < 0 {
++		t.Fatal("PDF has no startxref")
++	}
++	offset := pdf.at(start + len("startxref")).integer()
++	trailer := make(dictionary)
++	for used := make(map[int]bool); ; {
++		if used[offset] {
++			t.Fatal("cycle in PDF cross-references")
++		}
++		used[offset] = true
++		part, entries := pdf.readXrefs(offset)
++		if extra, ok := part["XRefStm"].(float64); ok {
++			_, supplement := pdf.readXrefs(int(extra))
++			for id, entry := range supplement {
++				entries[id] = entry
++			}
++		}
++		for id, entry := range entries {
++			if _, found := pdf.xrefs[id]; !found {
++				pdf.xrefs[id] = entry
++			}
++		}
++		for key, value := range part {
++			if _, found := trailer[key]; !found {
++				trailer[key] = value
++			}
++		}
++		prev, ok := part["Prev"].(float64)
++		if !ok {
++			break
++		}
++		offset = int(prev)
++	}
++	pdf.catalog = pdf.dict(trailer["Root"])
++	pdf.walkPages(pdf.catalog["Pages"], nil, make(map[reference]bool))
++	return pdf
++}
++
++func (p *pdfDocument) at(offset int) *lexer {
++	if offset < 0 || offset >= len(p.data) {
++		p.Fatalf("PDF object offset %d is outside the file", offset)
++	}
++	return &lexer{T: p.T, data: p.data, pos: offset}
++}
++
++func (p *pdfDocument) indirect(offset int) (reference, interface{}) {
++	l := p.at(offset)
++	ref := reference{l.integer(), l.integer()}
++	if l.token() != keyword("obj") {
++		p.Fatalf("expected indirect object at byte %d", offset)
++	}
++	value := l.value()
++	dict, isDict := value.(dictionary)
++	if !isDict || l.token() != keyword("stream") {
++		return ref, value
++	}
++	length := int(p.number(dict["Length"]))
++	if l.pos == len(l.data) || (l.data[l.pos] != '\r' && l.data[l.pos] != '\n') {
++		p.Fatal("expected line break before stream data")
++	}
++	c := l.data[l.pos]
++	l.pos++
++	l.skipLF(c)
++	if length < 0 || length > len(l.data)-l.pos {
++		p.Fatalf("invalid PDF stream length %d", length)
++	}
++	return ref, stream{dict, l.data[l.pos : l.pos+length]}
++}
++
++func (p *pdfDocument) readXrefs(offset int) (dictionary, map[int]xrefEntry) {
++	l := p.at(offset)
++	entries := make(map[int]xrefEntry)
++	if l.token() == keyword("xref") {
++		for {
++			pos := l.pos
++			if l.token() == keyword("trailer") {
++				return p.dict(l.value()), entries
++			}
++			l.pos = pos
++			first, count := l.integer(), l.integer()
++			if count < 0 || count > len(p.data) {
++				p.Fatal("invalid xref table count")
++			}
++			for id := first; id < first+count; id++ {
++				loc, gen := l.integer(), l.integer()
++				kind := 0
++				switch l.token() {
++				case keyword("n"):
++					kind = 1
++				case keyword("f"):
++				default:
++					p.Fatal("invalid xref table entry")
++				}
++				entries[id] = xrefEntry{kind, loc, gen}
++			}
++		}
++	}
++
++	_, value := p.indirect(offset)
++	xref, ok := value.(stream)
++	if !ok || xref.dictionary["Type"] != pdfName("XRef") {
++		p.Fatal("startxref does not point to a cross-reference table or stream")
++	}
++	data := p.decode(xref)
++	widths := p.numbers(xref.dictionary["W"])
++	index := p.numbers(xref.dictionary["Index"])
++	if index == nil {
++		index = []float64{0, p.number(xref.dictionary["Size"])}
++	}
++	if len(widths) != 3 || len(index)%2 != 0 {
++		p.Fatal("invalid xref stream widths or index")
++	}
++	for i := 0; i < len(index); i += 2 {
++		first, count := int(index[i]), int(index[i+1])
++		if count < 0 || count > len(p.data) {
++			p.Fatal("invalid xref stream count")
++		}
++		for id := first; id < first+count; id++ {
++			fields := [3]int{1, 0, 0}
++			for j, width := range widths {
++				if width == 0 {
++					continue
++				}
++				if width < 0 || width > 8 || int(width) > len(data) {
++					p.Fatal("truncated xref stream")
++				}
++				fields[j] = 0
++				for _, b := range data[:int(width)] {
++					fields[j] = fields[j]<<8 | int(b)
++				}
++				data = data[int(width):]
++			}
++			entries[id] = xrefEntry{fields[0], fields[1], fields[2]}
++		}
++	}
++	return xref.dictionary, entries
++}
++
++func (p *pdfDocument) resolve(value interface{}) interface{} {
++	for depth := 0; depth < 32; depth++ {
++		ref, ok := value.(reference)
++		if !ok {
++			return value
++		}
++		if cached, ok := p.objects[ref]; ok {
++			value = cached
++			continue
++		}
++		if p.reading[ref] {
++			p.Fatalf("cycle resolving PDF object %v", ref)
++		}
++		p.reading[ref] = true
++		entry := p.xrefs[ref.number]
++		switch entry.kind {
++		case 1:
++			actual, object := p.indirect(entry.offset)
++			if actual != ref || actual.generation != entry.index {
++				p.Fatalf("xref for %v points to %v", ref, actual)
++			}
++			value = object
++		case 2:
++			objectStream, ok := p.resolve(reference{entry.offset, 0}).(stream)
++			if !ok || objectStream.dictionary["Type"] != pdfName("ObjStm") {
++				p.Fatalf("object %v has no object stream", ref)
++			}
++			data := p.decode(objectStream)
++			count := int(p.number(objectStream.dictionary["N"]))
++			first := int(p.number(objectStream.dictionary["First"]))
++			if entry.index < 0 || entry.index >= count || first < 0 || first > len(data) {
++				p.Fatal("invalid PDF object stream header")
++			}
++			l := &lexer{T: p.T, data: data[:first]}
++			var id, offset int
++			for i := 0; i <= entry.index; i++ {
++				id, offset = l.integer(), l.integer()
++			}
++			if id != ref.number || ref.generation != 0 || offset < 0 || offset >= len(data)-first {
++				p.Fatalf("xref does not identify compressed object %v", ref)
++			}
++			value = (&lexer{T: p.T, data: data, pos: first + offset}).value()
++		default:
++			// Missing indirect references have the value null in PDF.
++			value = nil
++		}
++		p.objects[ref] = value
++		delete(p.reading, ref)
++	}
++	p.Fatal("cycle in PDF indirect references")
++	return nil
++}
++
++func (p *pdfDocument) dict(v interface{}) dictionary {
++	obj := p.resolve(v)
++	if obj == nil {
++		return nil
++	}
++	dict, ok := obj.(dictionary)
++	if !ok {
++		p.Fatalf("expected PDF dictionary, got %T", obj)
++	}
++	return dict
++}
++
++func (p *pdfDocument) array(v interface{}) []interface{} {
++	obj := p.resolve(v)
++	if obj == nil {
++		return nil
++	}
++	arr, ok := obj.([]interface{})
++	if !ok {
++		p.Fatalf("expected PDF array, got %T", obj)
++	}
++	return arr
++}
++
++func (p *pdfDocument) number(v interface{}) float64 {
++	obj := p.resolve(v)
++	n, ok := obj.(float64)
++	if !ok {
++		p.Fatalf("expected PDF number, got %v", obj)
++	}
++	return n
++}
++
++func (p *pdfDocument) numbers(v interface{}) []float64 {
++	array := p.array(v)
++	var numbers []float64
++	for _, item := range array {
++		numbers = append(numbers, p.number(item))
++	}
++	return numbers
++}
++
++func (p *pdfDocument) decode(s stream) []byte {
++	data := s.data
++	filter := p.resolve(s.dictionary["Filter"])
++	filters, isArray := filter.([]interface{})
++	if filter != nil && !isArray {
++		filters = []interface{}{filter}
++	}
++	parameters := p.resolve(s.dictionary["DecodeParms"])
++	perFilter, hasParameterArray := parameters.([]interface{})
++	if hasParameterArray && len(perFilter) != len(filters) {
++		p.Fatal("PDF DecodeParms array must correspond to its filters")
++	}
++	for i, filter := range filters {
++		params := parameters
++		if hasParameterArray {
++			params = perFilter[i]
++		}
++		switch p.resolve(filter) {
++		case pdfName("FlateDecode"), pdfName("Fl"):
++			r, err := zlib.NewReader(bytes.NewReader(data))
++			if err != nil {
++				p.Fatalf("opening PDF Flate stream: %v", err)
++			}
++			data, err = io.ReadAll(r)
++			r.Close()
++			if err != nil {
++				p.Fatalf("reading PDF Flate stream: %v", err)
++			}
++			data = p.unpredict(data, p.dict(params))
++		case pdfName("ASCIIHexDecode"), pdfName("AHx"):
++			var digits []byte
++			for _, b := range bytes.SplitN(data, []byte(">"), 2)[0] {
++				if !pdfSpace(b) {
++					digits = append(digits, b)
++				}
++			}
++			data = decodeHex(p.T, digits)
++		case pdfName("ASCII85Decode"), pdfName("A85"):
++			decoded := make([]byte, len(data)*4)
++			n, _, err := ascii85.Decode(decoded, bytes.SplitN(data, []byte("~>"), 2)[0], true)
++			if err != nil {
++				p.Fatalf("reading PDF ASCII85 stream: %v", err)
++			}
++			data = decoded[:n]
++		default:
++			p.Fatalf("unsupported PDF stream encoding %v", filter)
++		}
++	}
++	return data
++}
++
++func (p *pdfDocument) unpredict(data []byte, params dictionary) []byte {
++	predictor, ok := p.resolve(params["Predictor"]).(float64)
++	if !ok || predictor == 1 {
++		return data
++	}
++	get := func(key pdfName, fallback int) int {
++		if value, ok := p.resolve(params[key]).(float64); ok {
++			return int(value)
++		}
++		return fallback
++	}
++	bits, colors, columns := get("BitsPerComponent", 8), get("Colors", 1), get("Columns", 1)
++	pixelWidth, rowWidth := (bits*colors+7)/8, (bits*colors*columns+7)/8
++	if pixelWidth <= 0 || rowWidth <= 0 || rowWidth >= len(data) || len(data)%(rowWidth+1) != 0 ||
++		predictor < 10 || predictor > 15 {
++		p.Fatalf("unsupported PDF predictor %v or row width %d", predictor, rowWidth)
++	}
++	above := make([]byte, rowWidth)
++	var decoded []byte
++	for len(data) > 0 {
++		filter, raw := data[0], data[1:rowWidth+1]
++		row := make([]byte, rowWidth)
++		for i, value := range raw {
++			var left, upperLeft byte
++			if i >= pixelWidth {
++				left, upperLeft = row[i-pixelWidth], above[i-pixelWidth]
++			}
++			switch filter {
++			case 1:
++				value += left
++			case 2:
++				value += above[i]
++			case 3:
++				value += byte((int(left) + int(above[i])) / 2)
++			case 4:
++				value += paeth(left, above[i], upperLeft)
++			case 0:
++			default:
++				p.Fatalf("invalid PNG predictor row filter %d", filter)
++			}
++			row[i] = value
++		}
++		decoded = append(decoded, row...)
++		above, data = row, data[rowWidth+1:]
++	}
++	return decoded
++}
++
++func paeth(left, up, diagonal byte) byte {
++	p := float64(int(left) + int(up) - int(diagonal))
++	dl, du, dd := math.Abs(p-float64(left)), math.Abs(p-float64(up)), math.Abs(p-float64(diagonal))
++	if dl <= du && dl <= dd {
++		return left
++	}
++	if du <= dd {
++		return up
++	}
++	return diagonal
++}
++
++type pdfPage struct {
++	ref reference
++	dictionary
++	resources dictionary
++	frame
++}
++
++func (p *pdfDocument) walkPages(node interface{}, parent dictionary, seen map[reference]bool) {
++	ref, ok := node.(reference)
++	if !ok || seen[ref] {
++		p.Fatal("invalid PDF page tree reference")
++	}
++	seen[ref] = true
++	dict := p.dict(ref)
++	inherited := make(dictionary)
++	for _, field := range []pdfName{"MediaBox", "CropBox", "Rotate", "Resources"} {
++		inherited[field] = dict[field]
++		if p.resolve(inherited[field]) == nil {
++			inherited[field] = parent[field]
++		}
++	}
++	switch p.resolve(dict["Type"]) {
++	case pdfName("Pages"):
++		for _, child := range p.array(dict["Kids"]) {
++			p.walkPages(child, inherited, seen)
++		}
++	case pdfName("Page"):
++		box := p.rectangle(inherited["MediaBox"])
++		if p.resolve(inherited["CropBox"]) != nil {
++			box = box.intersect(p.rectangle(inherited["CropBox"]))
++		}
++		rotate, unit := 0, 1.0
++		if p.resolve(inherited["Rotate"]) != nil {
++			rotate = (int(p.number(inherited["Rotate"]))%360 + 360) % 360
++		}
++		if p.resolve(dict["UserUnit"]) != nil {
++			unit = p.number(dict["UserUnit"])
++		}
++		if rotate%90 != 0 || unit <= 0 {
++			p.Fatalf("invalid PDF page rotation %d or user unit %v", rotate, unit)
++		}
++		p.pages = append(p.pages, pdfPage{ref, dict, p.dict(inherited["Resources"]), frame{box, rotate, unit}})
++	default:
++		p.Fatal("invalid PDF page tree node")
++	}
++}
++
++func (p *pdfDocument) page(n int) pdfPage {
++	p.Helper()
++	if n < 1 || n > len(p.pages) {
++		p.Fatalf("page %d is missing from the %d-page packet", n, len(p.pages))
++	}
++	return p.pages[n-1]
++}
++
++func (p *pdfDocument) requirePageCount(n int) {
++	p.Helper()
++	if len(p.pages) != n {
++		p.Fatalf("packet has %d visible pages, want %d", len(p.pages), n)
++	}
++}
++
++// Coordinates in the assertions are physical points measured from the
++// visible upper left. PDF objects use default user space instead.
++type point struct{ x, y float64 }
++type rect struct{ left, top, right, bottom float64 }
++
++func (r rect) corners() []point {
++	return []point{{r.left, r.top}, {r.right, r.top}, {r.right, r.bottom}, {r.left, r.bottom}}
++}
++
++func enclosing(points []point) rect {
++	r := rect{points[0].x, points[0].y, points[0].x, points[0].y}
++	for _, p := range points[1:] {
++		r.left, r.top = math.Min(r.left, p.x), math.Min(r.top, p.y)
++		r.right, r.bottom = math.Max(r.right, p.x), math.Max(r.bottom, p.y)
++	}
++	return r
++}
++
++func (r rect) intersect(s rect) rect {
++	return rect{math.Max(r.left, s.left), math.Max(r.top, s.top), math.Min(r.right, s.right), math.Min(r.bottom, s.bottom)}
++}
++
++func (r rect) contains(p point) bool {
++	return p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom
++}
++
++type frame struct {
++	box   rect // default user space, with y increasing upwards
++	angle int
++	unit  float64
++}
++
++func (f frame) display(p point) point {
++	var x, y float64
++	switch f.angle {
++	case 0:
++		x, y = p.x-f.box.left, f.box.bottom-p.y
++	case 90:
++		x, y = p.y-f.box.top, p.x-f.box.left
++	case 180:
++		x, y = f.box.right-p.x, p.y-f.box.top
++	case 270:
++		x, y = f.box.bottom-p.y, f.box.right-p.x
++	}
++	return point{x * f.unit, y * f.unit}
++}
++
++func (f frame) userSpace(p point) point {
++	x, y := p.x/f.unit, p.y/f.unit
++	switch f.angle {
++	case 90:
++		return point{f.box.left + y, f.box.top + x}
++	case 180:
++		return point{f.box.right - x, f.box.top + y}
++	case 270:
++		return point{f.box.right - y, f.box.bottom - x}
++	default:
++		return point{f.box.left + x, f.box.bottom - y}
++	}
++}
++
++func (f frame) displayRect(r rect) rect {
++	return enclosing([]point{f.display(point{r.left, r.top}), f.display(point{r.right, r.bottom})})
++}
++
++func (f frame) visibleArea() rect {
++	return f.displayRect(f.box)
++}
++
++func (p *pdfDocument) rectangle(v interface{}) rect {
++	n := p.numbers(v)
++	if len(n) != 4 {
++		p.Fatalf("expected four PDF rectangle coordinates, got %v", n)
++	}
++	return enclosing([]point{{n[0], n[1]}, {n[2], n[3]}})
++}
++
++func insidePolygon(poly []point, pt point) bool {
++	inside := false
++	for i, a := range poly {
++		b := poly[(i+1)%len(poly)]
++		if (a.y > pt.y) != (b.y > pt.y) && pt.x < (b.x-a.x)*(pt.y-a.y)/(b.y-a.y)+a.x {
++			inside = !inside
++		}
++	}
++	return inside
++}
++
++func (p *pdfDocument) linksAt(page int, where point) []dictionary {
++	sheet := p.page(page)
++	var links []dictionary
++	if !sheet.visibleArea().contains(where) {
++		return nil
++	}
++	for _, value := range p.array(sheet.dictionary["Annots"]) {
++		annot := p.dict(value)
++		if p.resolve(annot["Subtype"]) != pdfName("Link") {
++			continue
++		}
++		if flags, ok := p.resolve(annot["F"]).(float64); ok && int(flags)&(2|32) != 0 { // Hidden or NoView
++			continue
++		}
++		bounds := sheet.displayRect(p.rectangle(annot["Rect"]))
++		if bounds.contains(where) && p.insideLink(sheet, annot, bounds, where) {
++			links = append(links, annot)
++		}
++	}
++	return links
++}
++
++func (p *pdfDocument) insideLink(sheet pdfPage, annot dictionary, bounds rect, where point) bool {
++	// ISO 32000-1 Table 173 uses Rect if QuadPoints is absent or extends outside Rect.
++	coords := p.numbers(annot["QuadPoints"])
++	if len(coords) == 0 || len(coords)%8 != 0 {
++		return true
++	}
++	var hit bool
++	for start := 0; start < len(coords); start += 8 {
++		var center point
++		quad := make([]point, 4)
++		for i := range quad {
++			vertex := sheet.display(point{coords[start+2*i], coords[start+2*i+1]})
++			if !bounds.contains(vertex) {
++				return true
++			}
++			quad[i] = vertex
++			center.x += vertex.x / 4
++			center.y += vertex.y / 4
++		}
++		// Sort around the center to follow each edge of the quadrilateral.
++		sort.Slice(quad, func(i, j int) bool {
++			return math.Atan2(quad[i].y-center.y, quad[i].x-center.x) < math.Atan2(quad[j].y-center.y, quad[j].x-center.x)
++		})
++		hit = hit || insidePolygon(quad, where)
++	}
++	return hit
++}
++
++func (p *pdfDocument) uriTarget(sheet pdfPage, annot dictionary, where point) string {
++	action := p.dict(annot["A"])
++	if p.resolve(action["S"]) != pdfName("URI") {
++		return ""
++	}
++	target, ok := p.resolve(action["URI"]).(pdfString)
++	if !ok {
++		return ""
++	}
++	if p.resolve(action["IsMap"]) == true {
++		// ISO 32000-1:2008 section 12.6.4.7 uses the clicked offset from
++		// the annotation's upper left in default user space.
++		click, bounds := sheet.userSpace(where), p.rectangle(annot["Rect"])
++		x := int(math.Round(click.x - bounds.left))
++		y := int(math.Round(bounds.bottom - click.y))
++		target += pdfString(fmt.Sprintf("?%d,%d", x, y))
++	}
++	uri, err := url.Parse(string(target))
++	if err != nil {
++		return ""
++	}
++	if !uri.IsAbs() {
++		catalogURI := p.dict(p.catalog["URI"])
++		baseString, _ := p.resolve(catalogURI["Base"]).(pdfString)
++		base, err := url.Parse(string(baseString))
++		if err != nil || !base.IsAbs() {
++			return ""
++		}
++		uri = base.ResolveReference(uri)
++	}
++	uri.Host = strings.ToLower(uri.Host)
++	return uri.String()
++}
++
++func normalizeURIEscapes(uri string) string {
++	var normalized strings.Builder
++	for i := 0; i < len(uri); i++ {
++		if uri[i] == '%' && i+2 < len(uri) {
++			if number, err := strconv.ParseUint(uri[i+1:i+3], 16, 8); err == nil {
++				c := byte(number)
++				if ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || strings.ContainsRune("-._~", rune(c)) {
++					normalized.WriteByte(c)
++				} else {
++					normalized.WriteString(strings.ToUpper(uri[i : i+3]))
++				}
++				i += 2
++				continue
++			}
++		}
++		normalized.WriteByte(uri[i])
++	}
++	return normalized.String()
++}
++
++func (p *pdfDocument) requireURI(page int, where point, want string) {
++	p.Helper()
++	hits := p.linksAt(page, where)
++	if want == "" {
++		if len(hits) != 0 {
++			p.Fatalf("page %d has a clickable area at %v outside the expected link region", page, where)
++		}
++		return
++	}
++	if len(hits) == 0 {
++		p.Fatalf("page %d has no link at %v, want %q", page, where, want)
++	}
++	for _, link := range hits {
++		if got := p.uriTarget(p.page(page), link, where); normalizeURIEscapes(got) != normalizeURIEscapes(want) {
++			p.Fatalf("page %d link at %v opens %q, want %q", page, where, got, want)
++		}
++	}
++}
++
++func (p *pdfDocument) requireRectangularLink(page int, r rect, want string) {
++	p.Helper()
++	// Probe both sides of every expected edge as well as the center. A
++	// cropped edge may be implemented by the page clip or by a smaller Rect.
++	const inset = 0.1
++	x, y := (r.left+r.right)/2, (r.top+r.bottom)/2
++	for _, pt := range []point{{x, y}, {r.left + inset, y}, {r.right - inset, y}, {x, r.top + inset}, {x, r.bottom - inset}} {
++		p.requireURI(page, pt, want)
++	}
++	for _, pt := range []point{{r.left - inset, y}, {r.right + inset, y}, {x, r.top - inset}, {x, r.bottom + inset}} {
++		p.requireURI(page, pt, "")
++	}
++}
++
++func (p *pdfDocument) nameTree(node interface{}, name pdfString, depth int) interface{} {
++	if depth > 32 {
++		p.Fatal("cycle or excessive depth in PDF name tree")
++	}
++	tree := p.dict(node)
++	items := p.array(tree["Names"])
++	for i := 0; i+1 < len(items); i += 2 {
++		if p.resolve(items[i]) == name {
++			return items[i+1]
++		}
++	}
++	for _, child := range p.array(tree["Kids"]) {
++		if found := p.nameTree(child, name, depth+1); found != nil {
++			return found
++		}
++	}
++	return nil
++}
++
++func (p *pdfDocument) linkDestination(annot dictionary) []interface{} {
++	target := annot["Dest"]
++	if p.resolve(target) == nil {
++		action := p.dict(annot["A"])
++		if p.resolve(action["S"]) != pdfName("GoTo") {
++			return nil
++		}
++		target = action["D"]
++	}
++	switch name := p.resolve(target).(type) {
++	case pdfName:
++		target = p.dict(p.catalog["Dests"])[name]
++	case pdfString:
++		trees := p.dict(p.catalog["Names"])
++		target = p.nameTree(trees["Dests"], name, 0)
++	}
++	if d, ok := p.resolve(target).(dictionary); ok {
++		target = d["D"]
++	}
++	dest, _ := p.resolve(target).([]interface{})
++	return dest
++}
++
++func (p *pdfDocument) requireJump(from int, where point, to int) []interface{} {
++	p.Helper()
++	p.page(to)
++	var destination []interface{}
++	for _, link := range p.linksAt(from, where) {
++		destination = p.linkDestination(link)
++		if len(destination) == 0 {
++			p.Fatalf("page %d link at %v has no resolvable local destination", from, where)
++		}
++		got := 0
++		for i, page := range p.pages {
++			if destination[0] == page.ref {
++				got = i + 1
++				break
++			}
++		}
++		if got != to {
++			p.Fatalf("page %d link opens page %d, want page %d", from, got, to)
++		}
++	}
++	if destination == nil {
++		p.Fatalf("page %d has no link at %v, want a jump to page %d", from, where, to)
++	}
++	return destination
++}
++
++// Interpret destination operands in the target page's visible space, keeping
++// the PDF viewer's "retain current value" state distinct from zero positions.
++// ISO 32000-1:2008 Table 151 defines the destination view modes.
++func (p *pdfDocument) displayView(dest []interface{}) (string, []float64) {
++	var sheet pdfPage
++	for _, page := range p.pages {
++		if dest[0] == page.ref {
++			sheet = page
++			break
++		}
++	}
++	if sheet.unit == 0 || len(dest) < 2 {
++		p.Fatal("invalid destination page or view")
++	}
++	mode := p.resolve(dest[1])
++	nan := math.NaN()
++	operand := func(i int) float64 {
++		if i >= len(dest) {
++			p.Fatalf("missing destination operand for %v", mode)
++		}
++		if p.resolve(dest[i]) == nil {
++			return nan
++		}
++		return p.number(dest[i])
++	}
++	box := sheet.visibleArea()
++	switch mode {
++	case pdfName("XYZ"):
++		pos := sheet.display(point{operand(2), operand(3)})
++		zoom := operand(4)
++		if zoom == 0 {
++			zoom = nan
++		}
++		return "position", []float64{pos.x, pos.y, zoom}
++	case pdfName("FitB"), pdfName("FitBH"), pdfName("FitBV"):
++		box = p.paintedBounds(sheet)
++	case pdfName("FitR"):
++		box = sheet.displayRect(enclosing([]point{{operand(2), operand(3)}, {operand(4), operand(5)}}))
++	}
++	switch mode {
++	case pdfName("Fit"), pdfName("FitB"), pdfName("FitR"):
++		return "area", []float64{box.left, box.top, box.right, box.bottom}
++	case pdfName("FitH"), pdfName("FitBH"):
++		pos := sheet.display(point{nan, operand(2)})
++		if sheet.angle%180 == 0 {
++			return "width", []float64{box.left, box.right, pos.y}
++		}
++		return "height", []float64{box.top, box.bottom, pos.x}
++	case pdfName("FitV"), pdfName("FitBV"):
++		pos := sheet.display(point{operand(2), nan})
++		if sheet.angle%180 == 0 {
++			return "height", []float64{box.top, box.bottom, pos.x}
++		}
++		return "width", []float64{box.left, box.right, pos.y}
++	default:
++		p.Fatalf("unsupported local view mode %v", mode)
++	}
++	return "", nil
++}
++
++func (p *pdfDocument) requireView(dest []interface{}, kind string, want []float64) {
++	p.Helper()
++	gotKind, got := p.displayView(dest)
++	if gotKind != kind || len(got) != len(want) {
++		p.Fatalf("link opens view %s %v, want %s %v", gotKind, got, kind, want)
++	}
++	for i, value := range want {
++		tolerance := coordinateTolerance
++		if kind == "position" && i == 2 {
++			tolerance = 0.0005 // Zoom is a unitless ratio.
++		}
++		if math.IsNaN(value) && math.IsNaN(got[i]) {
++			continue
++		}
++		if math.IsNaN(value) || math.IsNaN(got[i]) || math.Abs(got[i]-value) > tolerance {
++			p.Fatalf("link opens view %s %v, want %s %v", gotKind, got, kind, want)
++		}
++	}
++}
++
++// The generated pages draw straight paths. Follow path painting, clips,
++// transforms, and nested Forms to measure those paths in visible coordinates.
++const coordinateTolerance = 0.025 // GoPdf rounds drawing coordinates to hundredths of a point.
++
++type matrix [6]float64
++
++var identity = matrix{1, 0, 0, 1, 0, 0}
++
++func (m matrix) apply(p point) point {
++	return point{m[0]*p.x + m[2]*p.y + m[4], m[1]*p.x + m[3]*p.y + m[5]}
++}
++
++func (m matrix) times(next matrix) matrix {
++	return matrix{
++		m[0]*next[0] + m[2]*next[1], m[1]*next[0] + m[3]*next[1],
++		m[0]*next[2] + m[2]*next[3], m[1]*next[2] + m[3]*next[3],
++		m[0]*next[4] + m[2]*next[5] + m[4], m[1]*next[4] + m[3]*next[5] + m[5],
++	}
++}
++
++type graphics struct {
++	matrix
++	clip rect
++}
++
++type painting struct {
++	paths [][]point
++	clip  rect
++	fill  bool
++	line  bool
++}
++
++func (p *pdfDocument) pagePaint(sheet pdfPage) []painting {
++	var all []painting
++	var contents [][]byte
++	switch content := p.resolve(sheet.dictionary["Contents"]).(type) {
++	case stream:
++		contents = append(contents, p.decode(content))
++	case []interface{}:
++		for _, value := range content {
++			s, ok := p.resolve(value).(stream)
++			if !ok {
++				p.Fatal("page contents array contains an object other than a stream")
++			}
++			contents = append(contents, p.decode(s))
++		}
++	case nil:
++	default:
++		p.Fatalf("invalid page contents %T", content)
++	}
++	p.paint(&all, bytes.Join(contents, []byte("\n")), sheet.resources, sheet.frame, graphics{identity, sheet.visibleArea()}, 0)
++	return all
++}
++
++func (p *pdfDocument) paint(all *[]painting, data []byte, resources dictionary, frame frame, state graphics, depth int) {
++	if depth > 32 {
++		p.Fatal("cycle or excessive nesting in PDF form resources")
++	}
++	l := &lexer{T: p.T, data: data}
++	var stack []graphics
++	var args []interface{}
++	var paths [][]point
++	var clipping bool
++	transform := func(q point) point { return frame.display(state.apply(q)) }
++	coord := func(i int) float64 {
++		if i >= len(args) {
++			p.Fatal("missing operand in a PDF drawing command")
++		}
++		return p.number(args[i])
++	}
++	addPoint := func(q point) {
++		if len(paths) == 0 {
++			p.Fatal("PDF path command with no starting point")
++		}
++		last := len(paths) - 1
++		paths[last] = append(paths[last], q)
++	}
++	closePath := func() {
++		if len(paths) > 0 {
++			addPoint(paths[len(paths)-1][0])
++		}
++	}
++	for token := l.token(); token != nil; token = l.token() {
++		op, isWord := token.(keyword)
++		if !isWord {
++			args = append(args, token)
++			continue
++		}
++		switch op {
++		case "q":
++			stack = append(stack, state)
++		case "Q":
++			if len(stack) == 0 {
++				p.Fatal("PDF restores an unsaved graphics state")
++			}
++			state = stack[len(stack)-1]
++			stack = stack[:len(stack)-1]
++		case "cm":
++			state.matrix = state.times(matrix{coord(0), coord(1), coord(2), coord(3), coord(4), coord(5)})
++		case "m":
++			paths = append(paths, []point{transform(point{coord(0), coord(1)})})
++		case "l":
++			addPoint(transform(point{coord(0), coord(1)}))
++		case "h":
++			closePath()
++		case "re":
++			x, y, w, h := coord(0), coord(1), coord(2), coord(3)
++			paths = append(paths, []point{
++				transform(point{x, y}), transform(point{x + w, y}), transform(point{x + w, y + h}),
++				transform(point{x, y + h}), transform(point{x, y}),
++			})
++		case "W", "W*":
++			clipping = true
++		case "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n":
++			if op == "s" || op == "b" || op == "b*" {
++				closePath()
++			}
++			if op != "n" && len(paths) > 0 {
++				fill := op != "S" && op != "s"
++				line := op != "f" && op != "F" && op != "f*"
++				*all = append(*all, painting{paths, state.clip, fill, line})
++			}
++			if clipping {
++				// Source clips and Form bounding boxes in the fixtures are rectangles.
++				state.clip = state.clip.intersect(pathBounds(paths))
++			}
++			paths, clipping = nil, false
++		case "Do":
++			if len(args) != 1 {
++				p.Fatal("expected resource name for PDF Do")
++			}
++			name, ok := args[0].(pdfName)
++			if !ok {
++				p.Fatalf("invalid PDF XObject name %v", args[0])
++			}
++			xobjects := p.dict(resources["XObject"])
++			form, ok := p.resolve(xobjects[name]).(stream)
++			if !ok {
++				p.Fatalf("missing XObject resource /%s", name)
++			}
++			if p.resolve(form.dictionary["Subtype"]) == pdfName("Form") {
++				formState := state
++				if m := p.numbers(form.dictionary["Matrix"]); len(m) == 6 {
++					formState.matrix = state.times(matrix{m[0], m[1], m[2], m[3], m[4], m[5]})
++				}
++				corners := p.rectangle(form.dictionary["BBox"]).corners()
++				for i := range corners {
++					corners[i] = frame.display(formState.apply(corners[i]))
++				}
++				formState.clip = state.clip.intersect(enclosing(corners))
++				formResources := resources
++				if form.dictionary["Resources"] != nil {
++					formResources = p.dict(form.dictionary["Resources"])
++				}
++				p.paint(all, p.decode(form), formResources, frame, formState, depth+1)
++			}
++		}
++		args = args[:0]
++	}
++}
++
++func pathBounds(paths [][]point) rect {
++	var vertices []point
++	for _, path := range paths {
++		vertices = append(vertices, path...)
++	}
++	if len(vertices) == 0 {
++		return rect{}
++	}
++	return enclosing(vertices)
++}
++
++func (p *pdfDocument) paintedBounds(sheet pdfPage) rect {
++	var corners []point
++	for _, mark := range p.pagePaint(sheet) {
++		r := pathBounds(mark.paths).intersect(mark.clip)
++		if r.left <= r.right && r.top <= r.bottom {
++			corners = append(corners, r.corners()...)
++		}
++	}
++	if len(corners) == 0 {
++		p.Fatal("page has no visible marks to fit")
++	}
++	return enclosing(corners)
++}
++
++func closePoint(a, b point) bool {
++	return math.Abs(a.x-b.x) <= coordinateTolerance && math.Abs(a.y-b.y) <= coordinateTolerance
++}
++
++func (p *pdfDocument) requireFill(page int, where point) {
++	p.Helper()
++	for _, mark := range p.pagePaint(p.page(page)) {
++		if mark.fill && mark.clip.contains(where) {
++			for _, path := range mark.paths {
++				if insidePolygon(path, where) {
++					return
++				}
++			}
++		}
++	}
++	p.Fatalf("page %d has lost the source fill at %v", page, where)
++}
++
++func (p *pdfDocument) requireLine(page int, from, to point, want bool) {
++	p.Helper()
++	mid := point{(from.x + to.x) / 2, (from.y + to.y) / 2}
++	visible := false
++	for _, mark := range p.pagePaint(p.page(page)) {
++		if !mark.clip.contains(mid) {
++			continue
++		}
++		for _, path := range mark.paths {
++			if mark.fill && insidePolygon(path, mid) {
++				visible = false
++			}
++			if mark.line {
++				for i := 1; i < len(path); i++ {
++					a, b := path[i-1], path[i]
++					if (closePoint(a, from) && closePoint(b, to) || closePoint(b, from) && closePoint(a, to)) &&
++						mark.clip.contains(a) && mark.clip.contains(b) {
++						visible = true
++					}
++				}
++			}
++		}
++	}
++	if visible != want {
++		if want {
++			p.Fatalf("page %d does not display the line from %v to %v in visible coordinates", page, from, to)
++		}
++		p.Fatalf("page %d also displays the stamp from %v to %v", page, from, to)
++	}
++}
++
++func (p *pdfDocument) requirePageDrawing(page int, size, from, to point) {
++	p.Helper()
++	area := p.page(page).visibleArea()
++	actual := point{area.right, area.bottom}
++	if !closePoint(actual, size) {
++		p.Fatalf("page %d visible size is %v points, want %v", page, actual, size)
++	}
++	p.requireLine(page, from, to, true)
++}

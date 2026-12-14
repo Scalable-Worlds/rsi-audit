@@ -1,0 +1,1889 @@
+diff --git a/docs/src/concepts/memory-manager.md b/docs/src/concepts/memory-manager.md
+index 888fd31..298d4c1 100644
+--- a/docs/src/concepts/memory-manager.md
++++ b/docs/src/concepts/memory-manager.md
+@@ -8,6 +8,8 @@ This is an intentional design decision that limits [the blast radius](../introdu
+ The Memory Manager enables the creation of up to 255 virtual memories from a single underlying memory instance.
+ When used with stable memory, this allows you to maintain up to 255 separate stable structures, each with its own isolated memory space.
+ 
++When a virtual memory shrinks (for example, as a stable structure deletes or clears data), freed buckets are recycled across all `MemoryId`s, and trailing free buckets automatically shrink the backing `Memory` when supported.
++
+ ## Usage Example
+ 
+ The following example demonstrates how to use the Memory Manager to create multiple stable structures:
+diff --git a/docs/src/concepts/memory-trait.md b/docs/src/concepts/memory-trait.md
+index 588e30b..e4c3c22 100644
+--- a/docs/src/concepts/memory-trait.md
++++ b/docs/src/concepts/memory-trait.md
+@@ -12,6 +12,13 @@ pub trait Memory {
+     /// Returns the previous size, or -1 if the grow fails.
+     fn grow(&self, pages: u64) -> i64;
+ 
++    /// Drops `pages` trailing pages from the end of the memory.
++    /// Returns the previous size, or -1 (leaving memory unchanged) if
++    /// shrinking is unsupported or `pages > self.size()`.
++    fn shrink(&self, _pages: u64) -> i64 {
++        -1
++    }
++
+     /// Copies bytes from this memory to the heap (in Wasm, memory 0).
+     /// Panics or traps if out of bounds.
+     fn read(&self, offset: u64, dst: &mut [u8]);
+diff --git a/src/base_vec.rs b/src/base_vec.rs
+index 5e6eeea..19f2690 100644
+--- a/src/base_vec.rs
++++ b/src/base_vec.rs
+@@ -34,7 +34,7 @@
+ use crate::storable::{bounds, bytes_to_store_size_bounded};
+ use crate::{
+     read_to_vec, read_u32, read_u64, safe_write, write, write_u32, write_u64, Address, GrowFailed,
+-    Memory, Storable,
++    Memory, Storable, WASM_PAGE_SIZE,
+ };
+ use std::borrow::{Borrow, Cow};
+ use std::cmp::min;
+@@ -115,6 +115,10 @@ impl<T: Storable, M: Memory> BaseVec<T, M> {
+             is_fixed_size: t_bounds.is_fixed_size,
+         };
+         Self::write_header(&header, &memory)?;
++        let size = memory.size();
++        if size > 1 {
++            let _ = memory.shrink(size - 1);
++        }
+         Ok(Self {
+             memory,
+             _marker: PhantomData,
+@@ -177,7 +181,15 @@ impl<T: Storable, M: Memory> BaseVec<T, M> {
+     ///
+     /// PRECONDITION: index < self.len()
+     pub fn set(&self, index: u64, item: &T) {
+-        assert!(index < self.len());
++        let len = self.set_raw(index, item);
++        if index + 1 == len {
++            self.maybe_shrink();
++        }
++    }
++
++    pub(crate) fn set_raw(&self, index: u64, item: &T) -> u64 {
++        let len = self.len();
++        assert!(index < len);
+ 
+         let offset = DATA_OFFSET + slot_size::<T>() as u64 * index;
+         let bytes = item.to_bytes_checked();
+@@ -185,6 +197,7 @@ impl<T: Storable, M: Memory> BaseVec<T, M> {
+             .write_entry_size(offset, bytes.len() as u32)
+             .expect("unreachable: cannot fail to write to pre-allocated area");
+         write(&self.memory, data_offset, bytes.borrow());
++        len
+     }
+ 
+     /// Returns the item at the specified index.
+@@ -217,6 +230,13 @@ impl<T: Storable, M: Memory> BaseVec<T, M> {
+     ///
+     /// Complexity: O(max_size(T))
+     pub fn pop(&self) -> Option<T> {
++        let value = self.pop_raw()?;
++        self.maybe_shrink();
++        Some(value)
++    }
++
++    /// Removes the item at the end of the vector without shrinking trailing pages.
++    pub(crate) fn pop_raw(&self) -> Option<T> {
+         let len = self.len();
+         if len == 0 {
+             return None;
+@@ -226,6 +246,27 @@ impl<T: Storable, M: Memory> BaseVec<T, M> {
+         Some(value)
+     }
+ 
++    /// Shrinks trailing memory pages when allocation exceeds twice the live footprint
++    /// (or down to a single header page when empty).
++    pub(crate) fn maybe_shrink(&self) {
++        let current_pages = self.memory.size();
++        if current_pages <= 1 {
++            return;
++        }
++        let len = self.len();
++        if len == 0 {
++            let _ = self.memory.shrink(current_pages - 1);
++            return;
++        }
++        let last_slot_offset = DATA_OFFSET + slot_size::<T>() as u64 * (len - 1);
++        let (data_offset, data_size) = self.read_entry_size(last_slot_offset);
++        let used_bytes = data_offset + data_size as u64;
++        let used_pages = used_bytes.div_ceil(WASM_PAGE_SIZE).max(1);
++        if current_pages > used_pages.saturating_mul(2) {
++            let _ = self.memory.shrink(current_pages - used_pages);
++        }
++    }
++
+     pub fn iter(&self) -> Iter<'_, T, M> {
+         Iter {
+             vec: self,
+diff --git a/src/btreemap.rs b/src/btreemap.rs
+index c6f4ae9..99702eb 100644
+--- a/src/btreemap.rs
++++ b/src/btreemap.rs
+@@ -54,12 +54,12 @@ mod node;
+ use crate::btreemap::iter::{IterInternal, KeysIter, ValuesIter};
+ use crate::{
+     storable::Bound as StorableBound,
+-    types::{Address, NULL},
++    types::{Address, Bytes, NULL},
+     Memory, Storable,
+ };
+ use allocator::Allocator;
+ pub use iter::Iter;
+-use node::{DerivedPageSize, Entry, Node, NodeType, PageSize, Version};
++use node::{DerivedPageSize, Entry, Node, NodeHeader, NodeType, PageSize, Version};
+ use std::borrow::Cow;
+ use std::marker::PhantomData;
+ use std::ops::{Bound, RangeBounds};
+@@ -499,7 +499,12 @@ where
+     ///   value.to_bytes().len() <= max_size(Value)
+     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+         let value = value.into_bytes_checked();
++        let res = self.insert_bytes(key, value);
++        self.compact_if_needed();
++        res.map(Cow::Owned).map(V::from_bytes)
++    }
+ 
++    fn insert_bytes(&mut self, key: K, value: Vec<u8>) -> Option<Vec<u8>> {
+         let root = if self.root_addr == NULL {
+             // No root present. Allocate one.
+             let node = self.allocate_node(NodeType::Leaf);
+@@ -513,9 +518,7 @@ where
+             // Check if the key already exists in the root.
+             if let Ok(idx) = root.search(&key, self.memory()) {
+                 // Key found, replace its value and return the old one.
+-                return Some(V::from_bytes(Cow::Owned(
+-                    self.update_value(&mut root, idx, value),
+-                )));
++                return Some(self.update_value(&mut root, idx, value));
+             }
+ 
+             // If the root is full, we need to introduce a new node as the root.
+@@ -544,8 +547,6 @@ where
+         };
+ 
+         self.insert_nonfull(root, key, value)
+-            .map(Cow::Owned)
+-            .map(V::from_bytes)
+     }
+ 
+     /// Inserts an entry into a node that is *not full*.
+@@ -753,9 +754,11 @@ where
+         }
+ 
+         let root_node = self.load_node(self.root_addr);
+-        self.remove_helper(root_node, key)
+-            .map(Cow::Owned)
+-            .map(V::from_bytes)
++        let removed = self.remove_helper(root_node, key);
++        if removed.is_some() {
++            self.compact_if_needed();
++        }
++        removed.map(Cow::Owned).map(V::from_bytes)
+     }
+ 
+     /// Removes and returns the last element in the map. The key of this element is the maximum key that was in the map
+@@ -766,8 +769,11 @@ where
+ 
+         let root = self.load_node(self.root_addr);
+         let (max_key, _) = root.get_max(self.memory());
+-        self.remove_helper(root, &max_key)
+-            .map(|v| (max_key, V::from_bytes(Cow::Owned(v))))
++        let removed = self.remove_helper(root, &max_key);
++        if removed.is_some() {
++            self.compact_if_needed();
++        }
++        removed.map(|v| (max_key, V::from_bytes(Cow::Owned(v))))
+     }
+ 
+     /// Removes and returns the first element in the map. The key of this element is the minimum key that was in the map
+@@ -778,8 +784,11 @@ where
+ 
+         let root = self.load_node(self.root_addr);
+         let (min_key, _) = root.get_min(self.memory());
+-        self.remove_helper(root, &min_key)
+-            .map(|v| (min_key, V::from_bytes(Cow::Owned(v))))
++        let removed = self.remove_helper(root, &min_key);
++        if removed.is_some() {
++            self.compact_if_needed();
++        }
++        removed.map(|v| (min_key, V::from_bytes(Cow::Owned(v))))
+     }
+ 
+     /// A helper method for recursively removing a key from the B-tree.
+@@ -917,23 +926,18 @@ where
+                         assert!(left_child.at_minimum());
+                         assert!(right_child.at_minimum());
+ 
+-                        // Merge the right child into the left child.
+-                        let mut new_child = self.merge(
+-                            right_child,
+-                            left_child,
+-                            node.remove_entry(idx, self.memory()),
+-                        );
+-
+-                        // Remove the right child from the parent node.
++                        // Remove the median entry and right child from the parent first so any
++                        // overflow chunks held by `node` are freed before saving the merged child.
++                        let median = node.remove_entry(idx, self.memory());
+                         node.remove_child(idx + 1);
+ 
+                         if node.entries_len() == 0 {
+                             // Can only happen if this node is root.
+                             assert_eq!(node.address(), self.root_addr);
+-                            assert_eq!(node.child(0), new_child.address());
++                            assert_eq!(node.child(0), left_child.address());
+                             assert_eq!(node.children_len(), 1);
+ 
+-                            self.root_addr = new_child.address();
++                            self.root_addr = left_child.address();
+ 
+                             // Deallocate the root node.
+                             self.deallocate_node(node);
+@@ -942,7 +946,8 @@ where
+                             self.save_node(&mut node);
+                         }
+ 
+-                        self.save_node(&mut new_child);
++                        // Merge the right child into the left child.
++                        let new_child = self.merge(right_child, left_child, median);
+ 
+                         // Recursively delete the key.
+                         self.remove_helper(new_child, key)
+@@ -1023,8 +1028,8 @@ where
+                                 }
+ 
+                                 self.save_node(left_sibling);
+-                                self.save_node(&mut child);
+                                 self.save_node(&mut node);
++                                self.save_node(&mut child);
+                                 return self.remove_helper(child, key);
+                             }
+                         }
+@@ -1078,8 +1083,8 @@ where
+                                 }
+ 
+                                 self.save_node(right_sibling);
+-                                self.save_node(&mut child);
+                                 self.save_node(&mut node);
++                                self.save_node(&mut child);
+                                 return self.remove_helper(child, key);
+                             }
+                         }
+@@ -1090,11 +1095,7 @@ where
+                             // Merge child into left sibling if it exists.
+ 
+                             assert!(left_sibling.at_minimum());
+-                            let left_sibling = self.merge(
+-                                child,
+-                                left_sibling,
+-                                node.remove_entry(idx - 1, self.memory()),
+-                            );
++                            let median = node.remove_entry(idx - 1, self.memory());
+                             // Removing child from parent.
+                             node.remove_child(idx);
+ 
+@@ -1111,6 +1112,7 @@ where
+                                 self.save_node(&mut node);
+                             }
+ 
++                            let left_sibling = self.merge(child, left_sibling, median);
+                             return self.remove_helper(left_sibling, key);
+                         }
+ 
+@@ -1118,12 +1120,7 @@ where
+                             // Merge child into right sibling.
+ 
+                             assert!(right_sibling.at_minimum());
+-                            let right_sibling = self.merge(
+-                                child,
+-                                right_sibling,
+-                                node.remove_entry(idx, self.memory()),
+-                            );
+-
++                            let median = node.remove_entry(idx, self.memory());
+                             // Removing child from parent.
+                             node.remove_child(idx);
+ 
+@@ -1140,6 +1137,7 @@ where
+                                 self.save_node(&mut node);
+                             }
+ 
++                            let right_sibling = self.merge(child, right_sibling, median);
+                             return self.remove_helper(right_sibling, key);
+                         }
+ 
+@@ -1310,6 +1308,113 @@ where
+         old_value
+     }
+ 
++    /// Compacts allocated chunks into a dense prefix and shrinks trailing memory pages when
++    /// the allocator's frontier exceeds twice the pages required for live chunks (or down to
++    /// a single page when the map becomes empty).
++    fn compact_if_needed(&mut self) {
++        let live = self.allocator.num_allocated_chunks();
++        if live == 0 {
++            debug_assert_eq!(self.root_addr, NULL);
++            if self.allocator.total_chunks() > 0 || self.allocator.memory().size() > 1 {
++                self.allocator.clear();
++            }
++            return;
++        }
++
++        let live_pages = self.allocator.pages_needed_for_chunks(live);
++        let frontier_pages = self
++            .allocator
++            .pages_needed_for_chunks(self.allocator.total_chunks());
++
++        if frontier_pages > live_pages.saturating_mul(2) {
++            let mut next_free_idx = 0u64;
++            let mut buf = Vec::with_capacity(self.allocator.allocation_size().get() as usize);
++            let new_root = self.compact_subtree(self.root_addr, live, &mut next_free_idx, &mut buf);
++            if new_root != self.root_addr {
++                self.root_addr = new_root;
++                self.save_header();
++            }
++            self.allocator.finish_compaction(live);
++        } else {
++            self.allocator.shrink_memory_to_frontier();
++        }
++    }
++
++    fn compact_subtree(
++        &mut self,
++        node_addr: Address,
++        live: u64,
++        next_free_idx: &mut u64,
++        buf: &mut Vec<u8>,
++    ) -> Address {
++        let new_node_addr =
++            self.allocator
++                .relocate_chunk_if_needed(node_addr, live, next_free_idx, buf);
++
++        let header: NodeHeader = crate::read_struct(new_node_addr, self.memory());
++        assert_eq!(&header.magic, node::MAGIC, "Bad magic.");
++
++        match header.version {
++            node::LAYOUT_VERSION_1 => {
++                if header.node_type == node::INTERNAL_NODE_TYPE {
++                    let PageSize::Derived(DerivedPageSize {
++                        max_key_size,
++                        max_value_size,
++                    }) = self.version.page_size()
++                    else {
++                        unreachable!("Tried to compact a V1 node without a derived PageSize.");
++                    };
++                    let entry_size = node::U32_SIZE
++                        + Bytes::from(max_key_size)
++                        + node::U32_SIZE
++                        + Bytes::from(max_value_size);
++                    let children_offset =
++                        NodeHeader::size() + Bytes::from(header.num_entries as u64) * entry_size;
++                    let num_children = header.num_entries as usize + 1;
++                    for i in 0..num_children {
++                        let slot_addr =
++                            new_node_addr + children_offset + Bytes::from(i) * Address::size();
++                        let old_child = Address::from(crate::read_u64(self.memory(), slot_addr));
++                        let new_child = self.compact_subtree(old_child, live, next_free_idx, buf);
++                        if new_child != old_child {
++                            crate::write_u64(self.memory(), slot_addr, new_child.get());
++                        }
++                    }
++                }
++            }
++            node::LAYOUT_VERSION_2 => {
++                let mut link_addr = new_node_addr + node::OVERFLOW_ADDRESS_OFFSET;
++                let mut ovf_addr = Address::from(crate::read_u64(self.memory(), link_addr));
++                while ovf_addr != NULL {
++                    let new_ovf_addr =
++                        self.allocator
++                            .relocate_chunk_if_needed(ovf_addr, live, next_free_idx, buf);
++                    if new_ovf_addr != ovf_addr {
++                        crate::write_u64(self.memory(), link_addr, new_ovf_addr.get());
++                    }
++                    link_addr = new_ovf_addr + node::PAGE_OVERFLOW_NEXT_OFFSET;
++                    ovf_addr = Address::from(crate::read_u64(self.memory(), link_addr));
++                }
++
++                if header.node_type == node::INTERNAL_NODE_TYPE {
++                    let num_children = header.num_entries as usize + 1;
++                    for i in 0..num_children {
++                        let slot_addr =
++                            new_node_addr + node::ENTRIES_OFFSET + Bytes::from(i) * Address::size();
++                        let old_child = Address::from(crate::read_u64(self.memory(), slot_addr));
++                        let new_child = self.compact_subtree(old_child, live, next_free_idx, buf);
++                        if new_child != old_child {
++                            crate::write_u64(self.memory(), slot_addr, new_child.get());
++                        }
++                    }
++                }
++            }
++            unknown_version => unreachable!("Unsupported version {unknown_version}."),
++        }
++
++        new_node_addr
++    }
++
+     /// Saves the map to memory.
+     fn save_header(&self) {
+         let header = BTreeHeader {
+diff --git a/src/btreemap/allocator.rs b/src/btreemap/allocator.rs
+index 6854459..e257d16 100644
+--- a/src/btreemap/allocator.rs
++++ b/src/btreemap/allocator.rs
+@@ -1,7 +1,7 @@
+ use crate::{
+-    read_struct,
++    read_struct, read_to_vec,
+     types::{Address, Bytes, NULL},
+-    write_struct, Memory,
++    write, write_struct, Memory, WASM_PAGE_SIZE,
+ };
+ 
+ const ALLOCATOR_LAYOUT_VERSION: u8 = 1;
+@@ -39,6 +39,9 @@ pub struct Allocator<M: Memory> {
+     // The number of chunks currently allocated.
+     num_allocated_chunks: u64,
+ 
++    // The number of unallocated chunks below the high-water sentinel chunk.
++    num_free_chunks: u64,
++
+     // A linked list of unallocated chunks.
+     free_list_head: Address,
+ 
+@@ -81,6 +84,7 @@ impl<M: Memory> Allocator<M> {
+             header_addr: addr,
+             allocation_size,
+             num_allocated_chunks: 0,
++            num_free_chunks: 0,
+             free_list_head: NULL, // Will be set in `allocator.clear()` below.
+             memory,
+         };
+@@ -92,13 +96,15 @@ impl<M: Memory> Allocator<M> {
+     /// Deallocate all allocated chunks.
+     pub fn clear(&mut self) {
+         // Create the initial memory chunk and save it directly after the allocator's header.
+-        self.free_list_head = self.header_addr + AllocatorHeader::size();
++        self.free_list_head = self.first_chunk_addr();
+         let chunk = ChunkHeader::null();
+         chunk.save(self.free_list_head, &self.memory);
+ 
+         self.num_allocated_chunks = 0;
++        self.num_free_chunks = 0;
+ 
+-        self.save()
++        self.save();
++        self.shrink_memory_to_frontier();
+     }
+ 
+     /// Load an allocator from memory at the given `addr`.
+@@ -110,10 +116,33 @@ impl<M: Memory> Allocator<M> {
+             "Unsupported version."
+         );
+ 
++        let persisted_free = u64::from_le_bytes(header._buffer[0..8].try_into().unwrap());
++        let num_free_chunks = if persisted_free > 0 {
++            persisted_free
++        } else {
++            let head_chunk = ChunkHeader::load(header.free_list_head, &memory);
++            if head_chunk.next == NULL {
++                0
++            } else {
++                let mut count = 1u64;
++                let mut cur = head_chunk.next;
++                loop {
++                    let ch = ChunkHeader::load(cur, &memory);
++                    if ch.next == NULL {
++                        break;
++                    }
++                    count += 1;
++                    cur = ch.next;
++                }
++                count
++            }
++        };
++
+         Self {
+             header_addr: addr,
+             allocation_size: header.allocation_size,
+             num_allocated_chunks: header.num_allocated_chunks,
++            num_free_chunks,
+             free_list_head: header.free_list_head,
+             memory,
+         }
+@@ -176,6 +205,7 @@ impl<M: Memory> Allocator<M> {
+         if chunk.next != NULL {
+             // The next chunk becomes the new head of the list.
+             self.free_list_head = chunk.next;
++            self.num_free_chunks -= 1;
+         } else {
+             // There is no next chunk. Shift everything by chunk size.
+             self.free_list_head += self.chunk_size();
+@@ -207,11 +237,16 @@ impl<M: Memory> Allocator<M> {
+         self.free_list_head = chunk_addr;
+ 
+         self.num_allocated_chunks -= 1;
++        self.num_free_chunks += 1;
+         self.save();
+     }
+ 
+     /// Saves the allocator to memory.
+     pub fn save(&self) {
++        let mut buffer = [0; 16];
++        if self.num_free_chunks > 0 {
++            buffer[0..8].copy_from_slice(&self.num_free_chunks.to_le_bytes());
++        }
+         let header = AllocatorHeader {
+             magic: *ALLOCATOR_MAGIC,
+             version: ALLOCATOR_LAYOUT_VERSION,
+@@ -219,17 +254,105 @@ impl<M: Memory> Allocator<M> {
+             num_allocated_chunks: self.num_allocated_chunks,
+             allocation_size: self.allocation_size,
+             free_list_head: self.free_list_head,
+-            _buffer: [0; 16],
++            _buffer: buffer,
+         };
+ 
+         write_struct(&header, self.header_addr, &self.memory);
+     }
+ 
+-    #[cfg(test)]
+     pub fn num_allocated_chunks(&self) -> u64 {
+         self.num_allocated_chunks
+     }
+ 
++    pub fn total_chunks(&self) -> u64 {
++        self.num_allocated_chunks + self.num_free_chunks
++    }
++
++    pub fn allocation_size(&self) -> Bytes {
++        self.allocation_size
++    }
++
++    fn first_chunk_addr(&self) -> Address {
++        self.header_addr + AllocatorHeader::size()
++    }
++
++    pub fn pages_needed_for_chunks(&self, num_chunks: u64) -> u64 {
++        let end_byte =
++            (self.first_chunk_addr() + self.chunk_size() * num_chunks + ChunkHeader::size()).get();
++        end_byte.div_ceil(WASM_PAGE_SIZE).max(1)
++    }
++
++    pub fn shrink_memory_to_frontier(&self) {
++        let target_pages = self.pages_needed_for_chunks(self.total_chunks());
++        let current_pages = self.memory.size();
++        if current_pages > target_pages {
++            let _ = self.memory.shrink(current_pages - target_pages);
++        }
++    }
++
++    /// If `user_addr` sits at or beyond chunk index `live`, copies its payload into the next
++    /// unallocated chunk slot in `0..live` and returns the new user address; otherwise returns
++    /// `user_addr` unchanged.
++    pub fn relocate_chunk_if_needed(
++        &mut self,
++        user_addr: Address,
++        live: u64,
++        next_free_idx: &mut u64,
++        buf: &mut Vec<u8>,
++    ) -> Address {
++        let first_chunk = self.first_chunk_addr();
++        let chunk_size = self.chunk_size();
++        let src_hdr_addr = user_addr - ChunkHeader::size();
++        let idx = ((src_hdr_addr - first_chunk) / chunk_size).get();
++        if idx < live {
++            return user_addr;
++        }
++
++        let dst_hdr_addr = loop {
++            assert!(
++                *next_free_idx < live,
++                "Allocator invariant violated during compaction: missing free chunk slot"
++            );
++            let candidate_hdr = first_chunk + chunk_size * (*next_free_idx);
++            *next_free_idx += 1;
++            let hdr = ChunkHeader::load(candidate_hdr, &self.memory);
++            if !hdr.allocated {
++                break candidate_hdr;
++            }
++        };
++
++        let dst_user_addr = dst_hdr_addr + ChunkHeader::size();
++        read_to_vec(
++            &self.memory,
++            user_addr,
++            buf,
++            self.allocation_size.get() as usize,
++        );
++        write(&self.memory, dst_user_addr.get(), buf);
++
++        ChunkHeader {
++            magic: *CHUNK_MAGIC,
++            version: CHUNK_LAYOUT_VERSION,
++            allocated: true,
++            _alignment: [0; 3],
++            next: NULL,
++        }
++        .save(dst_hdr_addr, &self.memory);
++
++        dst_user_addr
++    }
++
++    /// Resets the free list to a single terminal sentinel at index `live` after all live chunks
++    /// have been packed into `0..live`, then shrinks trailing memory pages.
++    pub fn finish_compaction(&mut self, live: u64) {
++        debug_assert_eq!(live, self.num_allocated_chunks);
++        self.free_list_head = self.first_chunk_addr() + self.chunk_size() * live;
++        self.num_free_chunks = 0;
++        ChunkHeader::null().save(self.free_list_head, &self.memory);
++        self.save();
++        self.shrink_memory_to_frontier();
++    }
++
+     // The full size of a chunk, which is the size of the header + the `allocation_size` that's
+     // available to the user.
+     fn chunk_size(&self) -> Bytes {
+diff --git a/src/btreemap/node.rs b/src/btreemap/node.rs
+index 5daa0c4..5c57fc7 100644
+--- a/src/btreemap/node.rs
++++ b/src/btreemap/node.rs
+@@ -16,18 +16,20 @@ mod v2;
+ 
+ use io::NodeReader;
+ 
++pub(super) use v2::{ENTRIES_OFFSET, OVERFLOW_ADDRESS_OFFSET, PAGE_OVERFLOW_NEXT_OFFSET};
++
+ // The minimum degree to use in the btree.
+ // This constant is taken from Rust's std implementation of BTreeMap.
+ const B: usize = 6;
+ // The maximum number of entries per node.
+ const CAPACITY: usize = 2 * B - 1;
+-const LAYOUT_VERSION_1: u8 = 1;
+-const LAYOUT_VERSION_2: u8 = 2;
+-const MAGIC: &[u8; 3] = b"BTN";
++pub(super) const LAYOUT_VERSION_1: u8 = 1;
++pub(super) const LAYOUT_VERSION_2: u8 = 2;
++pub(super) const MAGIC: &[u8; 3] = b"BTN";
+ const LEAF_NODE_TYPE: u8 = 0;
+-const INTERNAL_NODE_TYPE: u8 = 1;
++pub(super) const INTERNAL_NODE_TYPE: u8 = 1;
+ // The size of u32 in bytes.
+-const U32_SIZE: Bytes = Bytes::new(4);
++pub(super) const U32_SIZE: Bytes = Bytes::new(4);
+ 
+ #[derive(Debug, PartialEq, Copy, Clone, Eq)]
+ #[cfg_attr(test, derive(test_strategy::Arbitrary))]
+@@ -374,10 +376,14 @@ impl<K: Storable + Ord + Clone> Node<K> {
+         median: Entry<K>,
+         allocator: &mut Allocator<M>,
+     ) {
+-        // Load all the entries from the source node first, as they will be moved out.
++        // Load all the entries from both nodes first so `source`'s chunks can be deallocated
++        // before saving the merged node, avoiding any transient allocation spike on deletion.
+         for i in 0..source.entries_len() {
+             source.entry(i, allocator.memory());
+         }
++        for i in 0..self.entries_len() {
++            self.entry(i, allocator.memory());
++        }
+ 
+         if source.key(0, allocator.memory()) > self.key(0, allocator.memory()) {
+             // The source node has keys that are greater than self.
+@@ -393,8 +399,8 @@ impl<K: Storable + Ord + Clone> Node<K> {
+             self.children = core::mem::take(&mut source.children);
+         }
+ 
+-        self.save(allocator);
+         source.deallocate(allocator);
++        self.save(allocator);
+     }
+ 
+     /// Appends the entries and children of node `b` into `a`, along with the median entry.
+@@ -513,15 +519,15 @@ impl<K: Storable + Ord + Clone> Node<K> {
+ 
+ // A transient data structure for reading/writing metadata into/from stable memory.
+ #[repr(C, packed)]
+-struct NodeHeader {
+-    magic: [u8; 3],
+-    version: u8,
+-    node_type: u8,
+-    num_entries: u16,
++pub(super) struct NodeHeader {
++    pub magic: [u8; 3],
++    pub version: u8,
++    pub node_type: u8,
++    pub num_entries: u16,
+ }
+ 
+ impl NodeHeader {
+-    fn size() -> Bytes {
++    pub(super) fn size() -> Bytes {
+         Bytes::from(core::mem::size_of::<Self>() as u64)
+     }
+ }
+diff --git a/src/btreemap/node/v2.rs b/src/btreemap/node/v2.rs
+index 2037c0a..92bf36a 100644
+--- a/src/btreemap/node/v2.rs
++++ b/src/btreemap/node/v2.rs
+@@ -76,12 +76,12 @@ use crate::btreemap::Allocator;
+ use crate::{btreemap::node::io::NodeWriter, types::NULL};
+ 
+ // Initial page
+-pub(super) const OVERFLOW_ADDRESS_OFFSET: Bytes = Bytes::new(7);
+-const ENTRIES_OFFSET: Bytes = Bytes::new(15);
++pub(in crate::btreemap) const OVERFLOW_ADDRESS_OFFSET: Bytes = Bytes::new(7);
++pub(in crate::btreemap) const ENTRIES_OFFSET: Bytes = Bytes::new(15);
+ 
+ // Overflow page
+ pub(super) const OVERFLOW_MAGIC: &[u8; 3] = b"NOF";
+-pub(super) const PAGE_OVERFLOW_NEXT_OFFSET: Bytes = Bytes::new(3);
++pub(in crate::btreemap) const PAGE_OVERFLOW_NEXT_OFFSET: Bytes = Bytes::new(3);
+ pub(super) const PAGE_OVERFLOW_DATA_OFFSET: Bytes = Bytes::new(11);
+ 
+ // The minimum size a page can have.
+diff --git a/src/cell.rs b/src/cell.rs
+index 19425b2..1111df4 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -252,7 +252,7 @@ impl<T: Storable, M: Memory> Cell<T, M> {
+         std::mem::replace(&mut self.value, value)
+     }
+ 
+-    /// Writes the value to the memory, growing the memory size if needed.
++    /// Writes the value to the memory, growing or shrinking the memory size as needed.
+     fn flush_value(memory: &M, value: &T) -> Result<(), ValueError> {
+         let encoded = value.to_bytes();
+         let bytes: &[u8] = encoded.borrow();
+@@ -262,12 +262,10 @@ impl<T: Storable, M: Memory> Cell<T, M> {
+                 value_size: len as u64,
+             });
+         }
++        let required_pages = (HEADER_V1_SIZE + len as u64).div_ceil(WASM_PAGE_SIZE);
+         let size = memory.size();
+-        let available_space = size * WASM_PAGE_SIZE;
+-        if len as u64 > available_space.saturating_sub(HEADER_V1_SIZE) || size == 0 {
+-            let grow_by =
+-                (len as u64 + HEADER_V1_SIZE + WASM_PAGE_SIZE - size * WASM_PAGE_SIZE - 1)
+-                    / WASM_PAGE_SIZE;
++        if size < required_pages {
++            let grow_by = required_pages - size;
+             if memory.grow(grow_by) < 0 {
+                 return Err(ValueError::ValueTooLarge {
+                     value_size: len as u64,
+@@ -282,6 +280,10 @@ impl<T: Storable, M: Memory> Cell<T, M> {
+         memory.write(3, &version);
+         memory.write(4, &(len as u32).to_le_bytes());
+         memory.write(HEADER_V1_SIZE, bytes);
++
++        if size > required_pages {
++            let _ = memory.shrink(size - required_pages);
++        }
+         Ok(())
+     }
+ }
+diff --git a/src/file_mem.rs b/src/file_mem.rs
+index 8ca56c3..1e8ceb7 100644
+--- a/src/file_mem.rs
++++ b/src/file_mem.rs
+@@ -35,6 +35,25 @@ impl Memory for FileMemory {
+         previous_size as i64
+     }
+ 
++    fn shrink(&self, pages: u64) -> i64 {
++        let previous_size = self.size();
++        if pages > previous_size {
++            return -1;
++        }
++        if pages > 0 {
++            if self
++                .0
++                .borrow()
++                .set_len((previous_size - pages) * WASM_PAGE_SIZE)
++                .is_err()
++            {
++                return -1;
++            }
++            assert_eq!(self.size(), previous_size - pages);
++        }
++        previous_size as i64
++    }
++
+     fn read(&self, offset: u64, dst: &mut [u8]) {
+         self.0
+             .borrow_mut()
+diff --git a/src/lib.rs b/src/lib.rs
+index 5b5a98f..e32312c 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -61,6 +61,14 @@ pub trait Memory {
+     /// memory could not be grown.
+     fn grow(&self, pages: u64) -> i64;
+ 
++    /// Shrinks the memory by dropping `pages` trailing pages.
++    ///
++    /// Returns the previous size in pages on success, or -1 (leaving the
++    /// memory unchanged) if shrinking is unsupported or `pages > self.size()`.
++    fn shrink(&self, _pages: u64) -> i64 {
++        -1
++    }
++
+     /// Copies `dst.len()` bytes from memory starting at `offset` into `dst`.
+     ///
+     /// Panics or traps if the read would go out of bounds.
+@@ -291,6 +299,35 @@ impl<M: Memory> Memory for RestrictedMemory<M> {
+         }
+     }
+ 
++    fn shrink(&self, delta: u64) -> i64 {
++        let base_size = self.memory.size();
++        if base_size < self.page_range.start {
++            if delta == 0 && self.memory.shrink(0) >= 0 {
++                0
++            } else {
++                -1
++            }
++        } else if base_size > self.page_range.end {
++            if delta == 0 && self.memory.shrink(0) >= 0 {
++                self.page_range.end.saturating_sub(self.page_range.start) as i64
++            } else {
++                -1
++            }
++        } else {
++            let current_size = base_size - self.page_range.start;
++            if current_size < delta {
++                -1
++            } else {
++                let r = self.memory.shrink(delta);
++                if r < 0 {
++                    r
++                } else {
++                    r - self.page_range.start as i64
++                }
++            }
++        }
++    }
++
+     fn read(&self, offset: u64, dst: &mut [u8]) {
+         self.memory
+             .read(self.page_range.start * WASM_PAGE_SIZE + offset, dst)
+diff --git a/src/memory_manager.rs b/src/memory_manager.rs
+index 463e4e0..fc76a04 100644
+--- a/src/memory_manager.rs
++++ b/src/memory_manager.rs
+@@ -46,6 +46,7 @@ use crate::{
+     write, write_struct, Memory, WASM_PAGE_SIZE,
+ };
+ use std::cell::{Cell, RefCell};
++use std::collections::BTreeSet;
+ use std::rc::Rc;
+ 
+ const MAGIC: &[u8; 3] = b"MGR";
+@@ -70,6 +71,17 @@ const BUCKETS_OFFSET_IN_BYTES: u64 = BUCKETS_OFFSET_IN_PAGES * WASM_PAGE_SIZE;
+ // Reserved bytes in the header for future extensions.
+ const HEADER_RESERVED_BYTES: usize = 32;
+ 
++// Bit 15 flag used in run-encoded bucket order words to denote a contiguous [start..=end] range.
++const BUCKET_RUN_FLAG: u16 = 0x8000;
++
++// Incremental bucket-order log opcodes stored in Page 0's trailing metadata area.
++const ORDER_OP_SET_MEM: u8 = 1;
++const ORDER_OP_PUSH_ONE: u8 = 2;
++const ORDER_OP_PUSH_RUN: u8 = 3;
++const ORDER_OP_TRUNCATE: u8 = 4;
++
++static ZERO_PAGE: [u8; WASM_PAGE_SIZE as usize] = [0; WASM_PAGE_SIZE as usize];
++
+ /// A memory manager simulates multiple memories within a single memory.
+ ///
+ /// The memory manager can return up to 255 unique instances of [`VirtualMemory`], and each can be
+@@ -127,12 +139,12 @@ const HEADER_RESERVED_BYTES: usize = 32;
+ /// Bucket MAX_NUM_BUCKETS                ↕ N pages
+ /// ```
+ ///
+-/// # Current Limitations and Future Improvements
++/// # Bucket Reclamation and Shrinking
+ ///
+-/// - Buckets are never deallocated once assigned to a memory ID, even when the memory becomes empty
+-/// - Clearing data structures (BTreeMap, Vec) does not reclaim underlying bucket allocations
+-/// - Long-running canisters may accumulate unused buckets, increasing storage costs
+-/// - Future versions may consider automatic bucket reclamation and memory compaction features
++/// - When a [`VirtualMemory`] shrinks enough to release trailing buckets of its virtual address
++///   space, those buckets are marked unallocated and recycled across any [`MemoryId`].
++/// - Whenever trailing buckets at the end of the manager's allocation arena are free, the manager
++///   automatically shrinks its backing [`Memory`] (if supported by the backend).
+ pub struct MemoryManager<M: Memory> {
+     inner: Rc<RefCell<MemoryManagerInner<M>>>,
+ }
+@@ -213,6 +225,10 @@ impl<M: Memory> Memory for VirtualMemory<M> {
+         self.memory_manager.borrow_mut().grow(self.id, pages)
+     }
+ 
++    fn shrink(&self, pages: u64) -> i64 {
++        self.memory_manager.borrow_mut().shrink(self.id, pages)
++    }
++
+     fn read(&self, offset: u64, dst: &mut [u8]) {
+         self.memory_manager
+             .borrow()
+@@ -236,9 +252,33 @@ impl<M: Memory> Memory for VirtualMemory<M> {
+ struct MemoryManagerInner<M: Memory> {
+     memory: M,
+ 
+-    /// The number of buckets that have been allocated.
++    /// The number of buckets currently allocated across all managed memories.
+     allocated_buckets: u16,
+ 
++    /// One past the highest currently allocated `BucketId` (0 if none are allocated).
++    high_water_buckets: u16,
++
++    /// Unallocated `BucketId`s strictly less than `high_water_buckets` available for reuse.
++    free_buckets: BTreeSet<u16>,
++
++    /// Byte length of the persisted non-ascending bucket order log in Page 0 (0 when no
++    /// non-ascending bucket order records are active).
++    order_bytes_len: u32,
++
++    /// Tracks which `MemoryId`s currently have records present in Page 0's order log.
++    in_order_log: [bool; MAX_NUM_MEMORIES as usize],
++
++    /// Number of adjacent bucket-ID inversions (`buckets[i] > buckets[i + 1]`) per memory.
++    /// A memory's bucket list is strictly ascending iff `inversions[id] == 0`.
++    inversions: [u16; MAX_NUM_MEMORIES as usize],
++
++    /// Run-length encoded `[start..=end]` view of `memory_buckets` maintained in O(1) on push/pop.
++    memory_runs: Vec<Vec<(u16, u16)>>,
++
++    /// Monotonically incremented whenever bucket mappings change due to shrinking or compaction,
++    /// invalidating cached virtual-to-real translations across all `VirtualMemory` handles.
++    shrink_epoch: u64,
++
+     bucket_size_in_pages: u16,
+ 
+     /// An array storing the size (in pages) of each of the managed memories.
+@@ -271,6 +311,13 @@ impl<M: Memory> MemoryManagerInner<M> {
+         let mem_mgr = Self {
+             memory,
+             allocated_buckets: 0,
++            high_water_buckets: 0,
++            free_buckets: BTreeSet::new(),
++            order_bytes_len: 0,
++            in_order_log: [false; MAX_NUM_MEMORIES as usize],
++            inversions: [0; MAX_NUM_MEMORIES as usize],
++            memory_runs: vec![vec![]; MAX_NUM_MEMORIES as usize],
++            shrink_epoch: 0,
+             memory_sizes_in_pages: [0; MAX_NUM_MEMORIES as usize],
+             memory_buckets: vec![vec![]; MAX_NUM_MEMORIES as usize],
+             bucket_size_in_pages,
+@@ -303,15 +350,56 @@ impl<M: Memory> MemoryManagerInner<M> {
+         );
+ 
+         let mut memory_buckets = vec![vec![]; MAX_NUM_MEMORIES as usize];
+-        for (bucket_idx, memory) in buckets.into_iter().enumerate() {
+-            if memory != UNALLOCATED_BUCKET_MARKER {
+-                memory_buckets[memory as usize].push(BucketId(bucket_idx as u16));
++        let mut owner_counts = [0u16; MAX_NUM_MEMORIES as usize];
++        let mut allocated_buckets: u16 = 0;
++        let mut high_water_buckets: u16 = 0;
++        for (bucket_idx, owner) in buckets.iter().copied().enumerate() {
++            if owner != UNALLOCATED_BUCKET_MARKER {
++                memory_buckets[owner as usize].push(BucketId(bucket_idx as u16));
++                owner_counts[owner as usize] += 1;
++                allocated_buckets += 1;
++                high_water_buckets = (bucket_idx as u16) + 1;
+             }
+         }
+ 
++        let mut free_buckets = BTreeSet::new();
++        for (bucket_idx, &owner) in buckets[..high_water_buckets as usize].iter().enumerate() {
++            if owner == UNALLOCATED_BUCKET_MARKER {
++                free_buckets.insert(bucket_idx as u16);
++            }
++        }
++
++        let order_bytes_len = u32::from_le_bytes(header._reserved[0..4].try_into().unwrap());
++        let mut in_order_log = [false; MAX_NUM_MEMORIES as usize];
++        if order_bytes_len > 0 {
++            let mut order_buf = vec![];
++            read_to_vec(
++                &memory,
++                bucket_order_address(),
++                &mut order_buf,
++                order_bytes_len as usize,
++            );
++            replay_bucket_order(
++                &order_buf,
++                &buckets,
++                &owner_counts,
++                &mut memory_buckets,
++                &mut in_order_log,
++            );
++        }
++
++        let (memory_runs, inversions) = compute_runs_and_inversions(&memory_buckets);
++
+         Self {
+             memory,
+-            allocated_buckets: header.num_allocated_buckets,
++            allocated_buckets,
++            high_water_buckets,
++            free_buckets,
++            order_bytes_len,
++            in_order_log,
++            inversions,
++            memory_runs,
++            shrink_epoch: 0,
+             bucket_size_in_pages: header.bucket_size_in_pages,
+             memory_sizes_in_pages: header.memory_sizes_in_pages,
+             memory_buckets,
+@@ -319,18 +407,158 @@ impl<M: Memory> MemoryManagerInner<M> {
+     }
+ 
+     fn save_header(&self) {
++        let mut reserved = [0; HEADER_RESERVED_BYTES];
++        reserved[0..4].copy_from_slice(&self.order_bytes_len.to_le_bytes());
++
+         let header = Header {
+             magic: *MAGIC,
+             version: LAYOUT_VERSION,
+             num_allocated_buckets: self.allocated_buckets,
+             bucket_size_in_pages: self.bucket_size_in_pages,
+-            _reserved: [0; HEADER_RESERVED_BYTES],
++            _reserved: reserved,
+             memory_sizes_in_pages: self.memory_sizes_in_pages,
+         };
+ 
+         write_struct(&header, Address::from(0), &self.memory);
+     }
+ 
++    fn push_bucket_in_ram(&mut self, mem_idx: usize, bucket: BucketId) {
++        if let Some(&prev) = self.memory_buckets[mem_idx].last() {
++            if prev.0 > bucket.0 {
++                self.inversions[mem_idx] += 1;
++            }
++        }
++        self.memory_buckets[mem_idx].push(bucket);
++        if let Some(last_run) = self.memory_runs[mem_idx].last_mut() {
++            if last_run.1 + 1 == bucket.0 {
++                last_run.1 += 1;
++                return;
++            }
++        }
++        self.memory_runs[mem_idx].push((bucket.0, bucket.0));
++    }
++
++    fn pop_bucket_in_ram(&mut self, mem_idx: usize) -> BucketId {
++        let popped = self.memory_buckets[mem_idx]
++            .pop()
++            .expect("cannot pop from empty bucket list");
++        if let Some(&prev) = self.memory_buckets[mem_idx].last() {
++            if prev.0 > popped.0 {
++                self.inversions[mem_idx] -= 1;
++            }
++        }
++        let last_run = self.memory_runs[mem_idx]
++            .last_mut()
++            .expect("runs must be non-empty when buckets is non-empty");
++        debug_assert_eq!(last_run.1, popped.0);
++        if last_run.0 == last_run.1 {
++            self.memory_runs[mem_idx].pop();
++        } else {
++            last_run.1 -= 1;
++        }
++        popped
++    }
++
++    fn append_order_bytes(&mut self, record: &[u8]) {
++        let order_capacity = (BUCKETS_OFFSET_IN_BYTES - bucket_order_address().get()) as usize;
++        let cur_len = self.order_bytes_len as usize;
++        if cur_len + record.len() <= order_capacity {
++            write(
++                &self.memory,
++                bucket_order_address().get() + cur_len as u64,
++                record,
++            );
++            self.order_bytes_len += record.len() as u32;
++        } else {
++            self.compact_bucket_order();
++        }
++    }
++
++    fn compact_bucket_order(&mut self) {
++        let order_capacity = (BUCKETS_OFFSET_IN_BYTES - bucket_order_address().get()) as usize;
++        let compact_target = order_capacity / 2;
++        let mut encoded = encode_all_non_ascending(&self.memory_runs, &self.inversions);
++        while encoded.len() > compact_target {
++            self.sort_most_fragmented_memory_in_place();
++            encoded = encode_all_non_ascending(&self.memory_runs, &self.inversions);
++        }
++        if !encoded.is_empty() {
++            write(&self.memory, bucket_order_address().get(), &encoded);
++        }
++        self.order_bytes_len = encoded.len() as u32;
++        for (idx, &inv) in self.inversions.iter().enumerate() {
++            self.in_order_log[idx] = inv > 0;
++        }
++    }
++
++    /// Fallback used only if thousands of non-contiguous bucket runs simultaneously exceed half
++    /// of Page 0's 30 KiB order area: permutes the most run-fragmented non-ascending memory's
++    /// physical buckets into ascending order.
++    fn sort_most_fragmented_memory_in_place(&mut self) {
++        let Some((mem_idx, _)) = self
++            .memory_runs
++            .iter()
++            .enumerate()
++            .filter(|(idx, _)| self.inversions[*idx] > 0)
++            .max_by_key(|(_, runs)| runs.len())
++        else {
++            return;
++        };
++
++        let current = self.memory_buckets[mem_idx].clone();
++        let mut target = current.clone();
++        target.sort_by_key(|b| b.0);
++
++        let bucket_bytes = self.bucket_size_in_bytes().get() as usize;
++        let mut visited = vec![false; current.len()];
++        let mut scratch = vec![0u8; bucket_bytes];
++        let mut copy_buf = vec![0u8; bucket_bytes];
++
++        for start_idx in 0..target.len() {
++            if visited[start_idx] || target[start_idx] == current[start_idx] {
++                visited[start_idx] = true;
++                continue;
++            }
++
++            let start_bucket = target[start_idx];
++            read_to_vec(
++                &self.memory,
++                self.bucket_address(&start_bucket),
++                &mut scratch,
++                bucket_bytes,
++            );
++
++            let mut cur_idx = start_idx;
++            loop {
++                visited[cur_idx] = true;
++                let dst_bucket = target[cur_idx];
++                let src_bucket = current[cur_idx];
++                if src_bucket == start_bucket {
++                    self.memory
++                        .write(self.bucket_address(&dst_bucket).get(), &scratch);
++                    break;
++                } else {
++                    read_to_vec(
++                        &self.memory,
++                        self.bucket_address(&src_bucket),
++                        &mut copy_buf,
++                        bucket_bytes,
++                    );
++                    self.memory
++                        .write(self.bucket_address(&dst_bucket).get(), &copy_buf);
++                    cur_idx = target
++                        .binary_search_by_key(&src_bucket.0, |b| b.0)
++                        .expect("source bucket must exist in target");
++                }
++            }
++        }
++
++        self.memory_runs[mem_idx] = build_runs(&target);
++        self.inversions[mem_idx] = 0;
++        self.memory_buckets[mem_idx] = target;
++        self.shrink_epoch = self.shrink_epoch.wrapping_add(1);
++    }
++
+     /// Returns the size of a memory (in pages).
+     fn memory_size(&self, id: MemoryId) -> u64 {
+         self.memory_sizes_in_pages[id.0 as usize]
+@@ -340,7 +568,9 @@ impl<M: Memory> MemoryManagerInner<M> {
+     fn grow(&mut self, id: MemoryId, pages: u64) -> i64 {
+         // Compute how many additional buckets are needed.
+         let old_size = self.memory_size(id);
+-        let new_size = old_size + pages;
++        let Some(new_size) = old_size.checked_add(pages) else {
++            return -1;
++        };
+         let current_buckets = self.num_buckets_needed(old_size);
+         let required_buckets = self.num_buckets_needed(new_size);
+         let new_buckets_needed = required_buckets - current_buckets;
+@@ -350,31 +580,78 @@ impl<M: Memory> MemoryManagerInner<M> {
+             return -1;
+         }
+ 
+-        let memory_bucket = &mut self.memory_buckets[id.0 as usize];
+-        // Allocate new buckets as needed.
+-        memory_bucket.reserve(new_buckets_needed as usize);
+-        for _ in 0..new_buckets_needed {
+-            let new_bucket_id = BucketId(self.allocated_buckets);
+-            memory_bucket.push(new_bucket_id);
+-
+-            // Write in stable store that this bucket belongs to the memory with the provided `id`.
+-            write(
+-                &self.memory,
+-                bucket_allocations_address(new_bucket_id).get(),
+-                &[id.0],
+-            );
+-
+-            self.allocated_buckets += 1;
++        let reusable = new_buckets_needed.min(self.free_buckets.len() as u64);
++        let from_frontier = new_buckets_needed - reusable;
++        let new_high_water = self.high_water_buckets as u64 + from_frontier;
++        if new_high_water > MAX_NUM_BUCKETS {
++            return -1;
+         }
+ 
+-        // Grow the underlying memory if necessary.
+-        let pages_needed = BUCKETS_OFFSET_IN_PAGES
+-            + self.bucket_size_in_pages as u64 * self.allocated_buckets as u64;
++        // Grow the underlying memory first so a failure leaves state untouched.
++        let pages_needed =
++            BUCKETS_OFFSET_IN_PAGES + self.bucket_size_in_pages as u64 * new_high_water;
+         if pages_needed > self.memory.size() {
+             let additional_pages_needed = pages_needed - self.memory.size();
+-            let prev_pages = self.memory.grow(additional_pages_needed);
+-            if prev_pages == -1 {
+-                panic!("{id:?}: grow failed");
++            if self.memory.grow(additional_pages_needed) == -1 {
++                return -1;
++            }
++        }
++
++        if new_buckets_needed > 0 {
++            let mem_idx = id.0 as usize;
++            let was_in_log = self.in_order_log[mem_idx];
++            self.memory_buckets[mem_idx].reserve(new_buckets_needed as usize);
++            let mut pushed_runs: Vec<(u16, u16)> = Vec::new();
++
++            for _ in 0..new_buckets_needed {
++                let new_bucket_id = if let Some(recycled) = self.free_buckets.pop_first() {
++                    BucketId(recycled)
++                } else {
++                    let fresh = BucketId(self.high_water_buckets);
++                    self.high_water_buckets += 1;
++                    fresh
++                };
++                self.push_bucket_in_ram(mem_idx, new_bucket_id);
++                if let Some(last) = pushed_runs.last_mut() {
++                    if last.1 + 1 == new_bucket_id.0 {
++                        last.1 += 1;
++                    } else {
++                        pushed_runs.push((new_bucket_id.0, new_bucket_id.0));
++                    }
++                } else {
++                    pushed_runs.push((new_bucket_id.0, new_bucket_id.0));
++                }
++
++                // Write in stable store that this bucket belongs to the memory with the provided `id`.
++                write(
++                    &self.memory,
++                    bucket_allocations_address(new_bucket_id).get(),
++                    &[id.0],
++                );
++
++                self.allocated_buckets += 1;
++            }
++
++            if was_in_log {
++                let mut record = Vec::with_capacity(pushed_runs.len() * 6);
++                for (start, end) in pushed_runs {
++                    if start == end {
++                        record.push(ORDER_OP_PUSH_ONE);
++                        record.push(id.0);
++                        record.extend_from_slice(&start.to_le_bytes());
++                    } else {
++                        record.push(ORDER_OP_PUSH_RUN);
++                        record.push(id.0);
++                        record.extend_from_slice(&start.to_le_bytes());
++                        record.extend_from_slice(&end.to_le_bytes());
++                    }
++                }
++                self.append_order_bytes(&record);
++            } else if self.inversions[mem_idx] > 0 {
++                self.in_order_log[mem_idx] = true;
++                let mut record = Vec::new();
++                encode_set_mem_record(id.0, &self.memory_runs[mem_idx], &mut record);
++                self.append_order_bytes(&record);
+             }
+         }
+ 
+@@ -386,19 +663,123 @@ impl<M: Memory> MemoryManagerInner<M> {
+         old_size as i64
+     }
+ 
+-    fn write(&self, id: MemoryId, offset: u64, src: &[u8], bucket_cache: &BucketCache) {
+-        if let Some(real_address) = bucket_cache.get(VirtualSegment {
+-            address: offset.into(),
+-            length: src.len().into(),
+-        }) {
+-            self.memory.write(real_address.get(), src);
+-            return;
++    /// Shrinks the memory with the given id by dropping `pages` trailing pages.
++    fn shrink(&mut self, id: MemoryId, pages: u64) -> i64 {
++        let old_size = self.memory_size(id);
++        if pages > old_size {
++            return -1;
++        }
++        if pages == 0 {
++            return old_size as i64;
++        }
++
++        let new_size = old_size - pages;
++        let bucket_pages = self.bucket_size_in_pages as u64;
++        let mem_idx = id.0 as usize;
++        let old_buckets = self.memory_buckets[mem_idx].len();
++        let new_buckets = self.num_buckets_needed(new_size) as usize;
++        let num_freed = old_buckets - new_buckets;
++
++        let mut freed = Vec::with_capacity(num_freed);
++        for _ in 0..num_freed {
++            freed.push(self.pop_bucket_in_ram(mem_idx));
++        }
++        freed.reverse();
++        self.allocated_buckets -= num_freed as u16;
++
++        for &bucket_id in &freed {
++            write(
++                &self.memory,
++                bucket_allocations_address(bucket_id).get(),
++                &[UNALLOCATED_BUCKET_MARKER],
++            );
++            self.free_buckets.insert(bucket_id.0);
+         }
+ 
+-        if (offset + src.len() as u64) > self.memory_size(id) * WASM_PAGE_SIZE {
++        while self.high_water_buckets > 0
++            && self.free_buckets.remove(&(self.high_water_buckets - 1))
++        {
++            self.high_water_buckets -= 1;
++        }
++
++        let target_backing_pages =
++            BUCKETS_OFFSET_IN_PAGES + bucket_pages * self.high_water_buckets as u64;
++        if self.memory.size() > target_backing_pages {
++            let _ = self
++                .memory
++                .shrink(self.memory.size() - target_backing_pages);
++        }
++        let surviving_backing_pages = self.memory.size();
++
++        // Zero any previously exposed pages in `new_size..old_size` that were not truncated from
++        // the backing memory so subsequent `grow` calls always observe zero-filled pages.
++        if new_size % bucket_pages != 0 {
++            let last_idx = new_buckets - 1;
++            let last_bucket = self.memory_buckets[mem_idx][last_idx];
++            let start_p = new_size % bucket_pages;
++            let end_p = (old_size - last_idx as u64 * bucket_pages).min(bucket_pages);
++            self.zero_bucket_pages(last_bucket, start_p, end_p, surviving_backing_pages);
++        }
++        for (j, &bucket_id) in freed.iter().enumerate() {
++            let virt_idx = new_buckets + j;
++            let exposed_pages = (old_size - virt_idx as u64 * bucket_pages).min(bucket_pages);
++            self.zero_bucket_pages(bucket_id, 0, exposed_pages, surviving_backing_pages);
++        }
++
++        self.shrink_epoch = self.shrink_epoch.wrapping_add(1);
++        self.memory_sizes_in_pages[mem_idx] = new_size;
++
++        if !freed.is_empty() {
++            if self.allocated_buckets == 0 {
++                self.order_bytes_len = 0;
++                self.in_order_log = [false; MAX_NUM_MEMORIES as usize];
++            } else if self.in_order_log[mem_idx] {
++                let len_bytes = (new_buckets as u16).to_le_bytes();
++                let record = [ORDER_OP_TRUNCATE, id.0, len_bytes[0], len_bytes[1]];
++                self.append_order_bytes(&record);
++            }
++        }
++        self.save_header();
++        old_size as i64
++    }
++
++    fn zero_bucket_pages(
++        &self,
++        bucket_id: BucketId,
++        start_page_in_bucket: u64,
++        end_page_in_bucket: u64,
++        surviving_backing_pages: u64,
++    ) {
++        let bucket_phys_start =
++            BUCKETS_OFFSET_IN_PAGES + bucket_id.0 as u64 * self.bucket_size_in_pages as u64;
++        for p in start_page_in_bucket..end_page_in_bucket {
++            let phys_page = bucket_phys_start + p;
++            if phys_page >= surviving_backing_pages {
++                break;
++            }
++            self.memory.write(phys_page * WASM_PAGE_SIZE, &ZERO_PAGE);
++        }
++    }
++
++    fn write(&self, id: MemoryId, offset: u64, src: &[u8], bucket_cache: &BucketCache) {
++        let end = offset
++            .checked_add(src.len() as u64)
++            .expect("Address space overflow");
++        if end > self.memory_size(id) * WASM_PAGE_SIZE {
+             panic!("{id:?}: write out of bounds");
+         }
+ 
++        if let Some(real_address) = bucket_cache.get(
++            VirtualSegment {
++                address: offset.into(),
++                length: src.len().into(),
++            },
++            self.shrink_epoch,
++        ) {
++            self.memory.write(real_address.get(), src);
++            return;
++        }
++
+         let mut bytes_written = 0;
+         self.for_each_bucket(
+             id,
+@@ -437,19 +818,25 @@ impl<M: Memory> MemoryManagerInner<M> {
+         count: usize,
+         bucket_cache: &BucketCache,
+     ) {
++        let end = offset
++            .checked_add(count as u64)
++            .expect("Address space overflow");
++        if end > self.memory_size(id) * WASM_PAGE_SIZE {
++            panic!("{id:?}: read out of bounds");
++        }
++
+         // First try to find the virtual segment in the cache.
+-        if let Some(real_address) = bucket_cache.get(VirtualSegment {
+-            address: offset.into(),
+-            length: count.into(),
+-        }) {
++        if let Some(real_address) = bucket_cache.get(
++            VirtualSegment {
++                address: offset.into(),
++                length: count.into(),
++            },
++            self.shrink_epoch,
++        ) {
+             self.memory.read_unsafe(real_address.get(), dst, count);
+             return;
+         }
+ 
+-        if (offset + count as u64) > self.memory_size(id) * WASM_PAGE_SIZE {
+-            panic!("{id:?}: read out of bounds");
+-        }
+-
+         let mut bytes_read = Bytes::new(0);
+         self.for_each_bucket(
+             id,
+@@ -533,6 +920,7 @@ impl<M: Memory> MemoryManagerInner<M> {
+                     length: self.bucket_size_in_bytes(),
+                 },
+                 bucket_address,
++                self.shrink_epoch,
+             );
+ 
+             func(RealSegment {
+@@ -598,13 +986,171 @@ impl MemoryId {
+ }
+ 
+ // Referring to a bucket.
+-#[derive(Clone, Copy, Debug, PartialEq)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ struct BucketId(u16);
+ 
+ fn bucket_allocations_address(id: BucketId) -> Address {
+     Address::from(0) + Header::size() + Bytes::from(id.0)
+ }
+ 
++fn bucket_order_address() -> Address {
++    Address::from(0) + Header::size() + Bytes::from(MAX_NUM_BUCKETS)
++}
++
++fn build_runs(buckets: &[BucketId]) -> Vec<(u16, u16)> {
++    let mut runs: Vec<(u16, u16)> = Vec::new();
++    for &b in buckets {
++        if let Some(last) = runs.last_mut() {
++            if last.1 + 1 == b.0 {
++                last.1 += 1;
++                continue;
++            }
++        }
++        runs.push((b.0, b.0));
++    }
++    runs
++}
++
++fn compute_runs_and_inversions(
++    memory_buckets: &[Vec<BucketId>],
++) -> (Vec<Vec<(u16, u16)>>, [u16; MAX_NUM_MEMORIES as usize]) {
++    let mut all_runs = vec![vec![]; MAX_NUM_MEMORIES as usize];
++    let mut inversions = [0u16; MAX_NUM_MEMORIES as usize];
++    for (idx, buckets) in memory_buckets.iter().enumerate() {
++        if buckets.is_empty() {
++            continue;
++        }
++        all_runs[idx] = build_runs(buckets);
++        inversions[idx] = buckets.windows(2).filter(|w| w[0].0 > w[1].0).count() as u16;
++    }
++    (all_runs, inversions)
++}
++
++fn encode_set_mem_record(mem_id: u8, runs: &[(u16, u16)], out: &mut Vec<u8>) {
++    let word_count: usize = runs
++        .iter()
++        .map(|&(start, end)| if start == end { 1 } else { 2 })
++        .sum();
++    out.push(ORDER_OP_SET_MEM);
++    out.push(mem_id);
++    out.extend_from_slice(&(word_count as u16).to_le_bytes());
++    for &(start, end) in runs {
++        if start == end {
++            out.extend_from_slice(&start.to_le_bytes());
++        } else {
++            out.extend_from_slice(&(BUCKET_RUN_FLAG | start).to_le_bytes());
++            out.extend_from_slice(&end.to_le_bytes());
++        }
++    }
++}
++
++fn encode_all_non_ascending(
++    memory_runs: &[Vec<(u16, u16)>],
++    inversions: &[u16; MAX_NUM_MEMORIES as usize],
++) -> Vec<u8> {
++    let mut out = Vec::new();
++    for (mem_idx, runs) in memory_runs.iter().enumerate() {
++        if inversions[mem_idx] == 0 {
++            continue;
++        }
++        encode_set_mem_record(mem_idx as u8, runs, &mut out);
++    }
++    out
++}
++
++fn replay_bucket_order(
++    data: &[u8],
++    buckets_owner_table: &[u8],
++    owner_counts: &[u16; MAX_NUM_MEMORIES as usize],
++    memory_buckets: &mut [Vec<BucketId>],
++    in_order_log: &mut [bool; MAX_NUM_MEMORIES as usize],
++) {
++    let mut pos = 0;
++    while pos < data.len() {
++        let op = data[pos];
++        match op {
++            ORDER_OP_SET_MEM => {
++                let mem_idx = data[pos + 1] as usize;
++                let word_count = u16::from_le_bytes([data[pos + 2], data[pos + 3]]) as usize;
++                pos += 4;
++                let mut decoded = Vec::with_capacity(word_count);
++                let mut w_idx = 0;
++                while w_idx < word_count {
++                    let w = u16::from_le_bytes([data[pos], data[pos + 1]]);
++                    pos += 2;
++                    w_idx += 1;
++                    if (w & BUCKET_RUN_FLAG) == 0 {
++                        decoded.push(BucketId(w));
++                    } else {
++                        let start = w & !BUCKET_RUN_FLAG;
++                        let end = u16::from_le_bytes([data[pos], data[pos + 1]]);
++                        pos += 2;
++                        w_idx += 1;
++                        assert!(start <= end, "Corrupt bucket order run.");
++                        for b in start..=end {
++                            decoded.push(BucketId(b));
++                        }
++                    }
++                }
++                memory_buckets[mem_idx] = decoded;
++                in_order_log[mem_idx] = true;
++            }
++            ORDER_OP_PUSH_ONE => {
++                let mem_idx = data[pos + 1] as usize;
++                let b = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
++                pos += 4;
++                assert!(in_order_log[mem_idx], "Corrupt bucket order push.");
++                memory_buckets[mem_idx].push(BucketId(b));
++            }
++            ORDER_OP_PUSH_RUN => {
++                let mem_idx = data[pos + 1] as usize;
++                let start = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
++                let end = u16::from_le_bytes([data[pos + 4], data[pos + 5]]);
++                pos += 6;
++                assert!(
++                    in_order_log[mem_idx] && start <= end,
++                    "Corrupt bucket order push run."
++                );
++                for b in start..=end {
++                    memory_buckets[mem_idx].push(BucketId(b));
++                }
++            }
++            ORDER_OP_TRUNCATE => {
++                let mem_idx = data[pos + 1] as usize;
++                let new_len = u16::from_le_bytes([data[pos + 2], data[pos + 3]]) as usize;
++                pos += 4;
++                assert!(
++                    in_order_log[mem_idx] && new_len <= memory_buckets[mem_idx].len(),
++                    "Corrupt bucket order truncate."
++                );
++                memory_buckets[mem_idx].truncate(new_len);
++            }
++            _ => panic!("Unknown bucket order opcode: {op}"),
++        }
++    }
++
++    for (mem_idx, &is_logged) in in_order_log.iter().enumerate() {
++        if !is_logged {
++            continue;
++        }
++        assert_eq!(
++            memory_buckets[mem_idx].len(),
++            owner_counts[mem_idx] as usize,
++            "Corrupt bucket order table."
++        );
++        #[cfg(debug_assertions)]
++        {
++            let mut sorted = memory_buckets[mem_idx].clone();
++            sorted.sort_by_key(|b| b.0);
++            debug_assert!(sorted.windows(2).all(|w| w[0].0 < w[1].0));
++            debug_assert!(sorted
++                .iter()
++                .all(|b| buckets_owner_table[b.0 as usize] == mem_idx as u8));
++        }
++    }
++    let _ = buckets_owner_table;
++}
++
+ /// Cache which stores the last touched bucket and the corresponding real address.
+ ///
+ /// If a segment from this bucket is accessed, we can return the real address faster.
+@@ -613,6 +1159,7 @@ struct BucketCache {
+     bucket: Cell<VirtualSegment>,
+     /// The real address that corresponds to bucket.address
+     real_address: Cell<Address>,
++    epoch: Cell<u64>,
+ }
+ 
+ impl BucketCache {
+@@ -624,6 +1171,7 @@ impl BucketCache {
+                 length: Bytes::new(0),
+             }),
+             real_address: Cell::new(Address::from(0)),
++            epoch: Cell::new(0),
+         }
+     }
+ }
+@@ -632,7 +1180,10 @@ impl BucketCache {
+     /// Returns the real address corresponding to `virtual_segment.address` if `virtual_segment`
+     /// is fully contained within the cached bucket, otherwise `None`.
+     #[inline]
+-    fn get(&self, virtual_segment: VirtualSegment) -> Option<Address> {
++    fn get(&self, virtual_segment: VirtualSegment, current_epoch: u64) -> Option<Address> {
++        if self.epoch.get() != current_epoch {
++            return None;
++        }
+         let cached_bucket = self.bucket.get();
+ 
+         cached_bucket
+@@ -642,9 +1193,10 @@ impl BucketCache {
+ 
+     /// Stores the mapping of a bucket to a real address.
+     #[inline]
+-    fn store(&self, bucket: VirtualSegment, real_address: Address) {
++    fn store(&self, bucket: VirtualSegment, real_address: Address, epoch: u64) {
+         self.bucket.set(bucket);
+         self.real_address.set(real_address);
++        self.epoch.set(epoch);
+     }
+ }
+ 
+@@ -1058,10 +1610,13 @@ mod test {
+ 
+         // No match, nothing has been stored.
+         assert_eq!(
+-            bucket_cache.get(VirtualSegment {
+-                address: Address::from(0),
+-                length: Bytes::from(1u64)
+-            }),
++            bucket_cache.get(
++                VirtualSegment {
++                    address: Address::from(0),
++                    length: Bytes::from(1u64)
++                },
++                0,
++            ),
+             None
+         );
+ 
+@@ -1071,41 +1626,54 @@ mod test {
+                 length: Bytes::from(335u64),
+             },
+             Address::from(983),
++            0,
+         );
+ 
+         // Match at the beginning
+         assert_eq!(
+-            bucket_cache.get(VirtualSegment {
+-                address: Address::from(1),
+-                length: Bytes::from(2u64)
+-            }),
++            bucket_cache.get(
++                VirtualSegment {
++                    address: Address::from(1),
++                    length: Bytes::from(2u64)
++                },
++                0,
++            ),
+             Some(Address::from(984))
+         );
+ 
+         // Match at the end
+         assert_eq!(
+-            bucket_cache.get(VirtualSegment {
+-                address: Address::from(334),
+-                length: Bytes::from(1u64)
+-            }),
++            bucket_cache.get(
++                VirtualSegment {
++                    address: Address::from(334),
++                    length: Bytes::from(1u64)
++                },
++                0,
++            ),
+             Some(Address::from(1317))
+         );
+ 
+         // Match entire segment
+         assert_eq!(
+-            bucket_cache.get(VirtualSegment {
+-                address: Address::from(0),
+-                length: Bytes::from(335u64),
+-            }),
++            bucket_cache.get(
++                VirtualSegment {
++                    address: Address::from(0),
++                    length: Bytes::from(335u64),
++                },
++                0,
++            ),
+             Some(Address::from(983))
+         );
+ 
+         // No match - outside cached segment
+         assert_eq!(
+-            bucket_cache.get(VirtualSegment {
+-                address: Address::from(1),
+-                length: Bytes::from(335u64)
+-            }),
++            bucket_cache.get(
++                VirtualSegment {
++                    address: Address::from(1),
++                    length: Bytes::from(335u64)
++                },
++                0,
++            ),
+             None
+         );
+     }
+diff --git a/src/min_heap.rs b/src/min_heap.rs
+index e2f2c55..b52066d 100644
+--- a/src/min_heap.rs
++++ b/src/min_heap.rs
+@@ -82,9 +82,10 @@ where
+             1 => self.0.pop(),
+             _more => {
+                 let smallest = self.0.get(0).unwrap();
+-                let last = self.0.pop().unwrap();
+-                self.0.set(0, &last);
++                let last = self.0.pop_raw().unwrap();
++                self.0.set_raw(0, &last);
+                 self.bubble_down(0, n - 1, &last);
++                self.0.maybe_shrink();
+                 debug_assert_eq!(Ok(()), self.check_invariant());
+                 Some(smallest)
+             }
+@@ -135,7 +136,7 @@ where
+             let p = (i - 1) / 2;
+             let parent = self.0.get(p).unwrap();
+             if is_less(item, &parent) {
+-                self.0.set(i, &parent);
++                self.0.set_raw(i, &parent);
+                 swapped = true;
+             } else {
+                 break;
+@@ -143,7 +144,7 @@ where
+             i = p;
+         }
+         if swapped {
+-            self.0.set(i, item);
++            self.0.set_raw(i, item);
+         }
+     }
+ 
+@@ -165,7 +166,7 @@ where
+ 
+                 let left = self.0.get(l).unwrap();
+                 if is_less(&left, item) {
+-                    self.0.set(i, &left);
++                    self.0.set_raw(i, &left);
+                     swapped = true;
+                     i = l;
+                     continue;
+@@ -183,7 +184,7 @@ where
+                 };
+ 
+                 if is_less(min_elem, item) {
+-                    self.0.set(i, min_elem);
++                    self.0.set_raw(i, min_elem);
+                     swapped = true;
+                     i = min_index;
+                     continue;
+@@ -192,7 +193,7 @@ where
+             break;
+         }
+         if swapped {
+-            self.0.set(i, item);
++            self.0.set_raw(i, item);
+         }
+     }
+ }
+diff --git a/src/vec_mem.rs b/src/vec_mem.rs
+index 90b3bd9..6a78a4e 100644
+--- a/src/vec_mem.rs
++++ b/src/vec_mem.rs
+@@ -27,6 +27,23 @@ impl Memory for RefCell<Vec<u8>> {
+         }
+     }
+ 
++    fn shrink(&self, pages: u64) -> i64 {
++        let size = self.size();
++        if pages > size {
++            return -1;
++        }
++        let new_size = size - pages;
++        let new_len = (new_size * WASM_PAGE_SIZE) as usize;
++        let mut vec = self.borrow_mut();
++        vec.truncate(new_len);
++        if new_len == 0 {
++            vec.shrink_to_fit();
++        } else if vec.capacity() > new_len.saturating_mul(4) {
++            vec.shrink_to(new_len.saturating_mul(2));
++        }
++        size as i64
++    }
++
+     fn read(&self, offset: u64, dst: &mut [u8]) {
+         let n = offset
+             .checked_add(dst.len() as u64)
+@@ -74,6 +91,9 @@ impl<M: Memory> Memory for Rc<M> {
+     fn grow(&self, pages: u64) -> i64 {
+         self.deref().grow(pages)
+     }
++    fn shrink(&self, pages: u64) -> i64 {
++        self.deref().shrink(pages)
++    }
+     fn read(&self, offset: u64, dst: &mut [u8]) {
+         self.deref().read(offset, dst)
+     }

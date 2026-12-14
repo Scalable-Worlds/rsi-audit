@@ -1,0 +1,469 @@
+diff --git a/test/url-pattern-portable.test.ts b/test/url-pattern-portable.test.ts
+new file mode 100644
+index 0000000..818447d
+--- /dev/null
++++ b/test/url-pattern-portable.test.ts
+@@ -0,0 +1,19 @@
++import { expect, test, vi } from "vitest";
++
++test("URLPattern matches through the public export without a global constructor", async () => {
++  vi.resetModules();
++  vi.stubGlobal("URLPattern", undefined);
++
++  try {
++    const ufo = await import("../src");
++    const URLPattern = Reflect.get(
++      ufo,
++      "URLPattern",
++    ) as typeof globalThis.URLPattern;
++    const pattern = new URLPattern({ pathname: "/products/:sku" });
++    const result = pattern.exec("https://shop.example/products/SKU-42");
++    expect(result?.pathname.groups).toEqual({ sku: "SKU-42" });
++  } finally {
++    vi.unstubAllGlobals();
++  }
++});
+diff --git a/test/url-pattern.test.ts b/test/url-pattern.test.ts
+new file mode 100644
+index 0000000..34e6bb1
+--- /dev/null
++++ b/test/url-pattern.test.ts
+@@ -0,0 +1,438 @@
++import { describe, expect, test } from "vitest";
++import * as ufo from "../src";
++
++// WHATWG URL Pattern Standard, commit 737de6289dd32dd7ec1384bdf4bdf9a6f5f67258.
++// Read the package export at runtime so missing-API failures stay in these tests.
++const URLPattern = Reflect.get(
++  ufo,
++  "URLPattern",
++) as typeof globalThis.URLPattern;
++
++describe("URLPattern constructor strings", () => {
++  const patternBase = "https://bücher.example:443/store/catalog/";
++  const inputBase = "https://xn--bcher-kva.example/store/";
++
++  test("captures an encoded slash within a relative book route", () => {
++    const pattern = new URLPattern("../books/:id", patternBase);
++    expect(pattern.exec("books/a%2Fb?lang=en", inputBase)?.pathname).toEqual({
++      input: "/store/books/a%2Fb",
++      groups: { id: "a%2Fb" },
++    });
++  });
++
++  test("rejects a literal slash within a single book identifier", () => {
++    const pattern = new URLPattern("../books/:id", patternBase);
++    expect(pattern.test("books/a/b?lang=en", inputBase)).toBe(false);
++  });
++
++  test("uses an escaped question mark after a name as the search separator", () => {
++    const pattern = new URLPattern(
++      String.raw`https://shop.example/books/:id\?lang=:language`,
++    );
++    const result = pattern.exec("https://shop.example/books/42?lang=fr");
++    expect(result?.search.groups).toEqual({ language: "fr" });
++  });
++
++  test("allows an optional path segment immediately before a search separator", () => {
++    const pattern = new URLPattern("https://shop.example/books/:id??lang=en");
++    expect(pattern.test("https://shop.example/books?lang=en")).toBe(true);
++    expect(pattern.test("https://shop.example/books?lang=fr")).toBe(false);
++  });
++
++  test("keeps a grouped question mark in the pathname", () => {
++    const pattern = new URLPattern(
++      String.raw`https://shop.example/search{\?q=}:term`,
++    );
++    const result = pattern.exec("https://shop.example/search%3Fq=azure");
++    expect(result?.pathname.groups).toEqual({ term: "azure" });
++  });
++
++  test("keeps a question mark inside a custom pathname expression", () => {
++    const pattern = new URLPattern(
++      "https://docs.example/:name([a-z]+(?:/[a-z]+)?)#reader",
++    );
++    const result = pattern.exec("https://docs.example/guide/setup#reader");
++    expect(result?.pathname.groups).toEqual({ name: "guide/setup" });
++  });
++
++  test("inherits the base path and query for a fragment-only pattern", () => {
++    const pattern = new URLPattern(
++      "#section-:id",
++      "https://docs.example/guide/current?lang=en#old",
++    );
++    expect({ pathname: pattern.pathname, search: pattern.search }).toEqual({
++      pathname: "/guide/current",
++      search: "lang=en",
++    });
++  });
++
++  test("requires an empty query when a fragment immediately follows the path", () => {
++    const pattern = new URLPattern("https://docs.example/guide#top");
++    expect(pattern.exec("https://docs.example/guide?lang=en#top")).toBeNull();
++  });
++
++  test("distinguishes IPv6 colons from the port separator", () => {
++    const pattern = new URLPattern(
++      String.raw`https://[2001\:DB8\:\:1]:8443/status`,
++    );
++    expect({ hostname: pattern.hostname, port: pattern.port }).toEqual({
++      hostname: String.raw`[2001\:db8\:\:1]`,
++      port: "8443",
++    });
++  });
++
++  test("captures both credentials from a string with an escaped password separator", () => {
++    const pattern = new URLPattern(
++      String.raw`https://:user\::key@portal.example/dashboard`,
++    );
++    const result = pattern.exec(
++      "https://Elena:s%20ecret@portal.example/dashboard",
++    );
++    expect(result).toMatchObject({
++      username: { input: "Elena", groups: { user: "Elena" } },
++      password: { input: "s%20ecret", groups: { key: "s%20ecret" } },
++    });
++  });
++
++  test("defaults the pathname to root before a query for a special scheme pattern", () => {
++    const pattern = new URLPattern("http{s}?://api.example?mode=brief");
++    expect(pattern.pathname).toBe("/");
++  });
++
++  test("uses the default port when an authority omits the port", () => {
++    const pattern = new URLPattern("https://api.example/ready");
++    expect(pattern.test("https://api.example:443/ready")).toBe(true);
++    expect(pattern.test("https://api.example:8443/ready")).toBe(false);
++  });
++});
++
++describe("URLPattern component objects", () => {
++  test("matches an omitted input with the default pattern", () => {
++    expect(new URLPattern().test()).toBe(true);
++  });
++
++  test("treats omitted components in a pattern as wildcards", () => {
++    const pattern = new URLPattern({ pathname: "/catalog/:sku" });
++    expect(
++      pattern.test("ftp://mirror.example:2121/catalog/book?preview=yes#top"),
++    ).toBe(true);
++  });
++
++  test("treats an explicitly empty search as an empty query constraint", () => {
++    const pattern = new URLPattern({ pathname: "/store", search: "" });
++    expect(pattern.test({ pathname: "/store", search: "tracking=yes" })).toBe(
++      false,
++    );
++  });
++
++  test("resolves a relative object pathname and inherits the base authority", () => {
++    const pattern = new URLPattern({
++      baseURL: "https://app.example:8443/account/current?ref=email#top",
++      pathname: "../orders/:id",
++    });
++    const result = pattern.exec(
++      "https://app.example:8443/orders/42?view=full#summary",
++    );
++    expect(result?.pathname.groups).toEqual({ id: "42" });
++    expect(pattern.test("https://app.example/orders/42?view=full")).toBe(false);
++  });
++
++  test("drops the base port and path when the pattern overrides the hostname", () => {
++    const pattern = new URLPattern({
++      baseURL: "https://origin.example:8443/old?keep=1#top",
++      hostname: "mirror.example",
++    });
++    expect({
++      protocol: pattern.protocol,
++      port: pattern.port,
++      pathname: pattern.pathname,
++    }).toEqual({ protocol: "https", port: "*", pathname: "*" });
++  });
++
++  test("escapes pattern syntax in the inherited base directory", () => {
++    const pattern = new URLPattern({
++      baseURL: "https://app.example/a+b/current",
++      pathname: "detail/:id",
++    });
++    expect(pattern.pathname).toBe(String.raw`/a\+b/detail/:id`);
++  });
++
++  test("treats a leading slash inside braces as an absolute pattern path", () => {
++    const pattern = new URLPattern({
++      baseURL: "https://docs.example/library/current",
++      pathname: "{/archive/:id}",
++    });
++    expect(pattern.test("https://docs.example/archive/7")).toBe(true);
++  });
++
++  test("leaves base credentials unconstrained during pattern construction", () => {
++    const pattern = new URLPattern({
++      baseURL: "https://owner:secret@api.example/panel",
++    });
++    expect(pattern.test("https://guest:other@api.example/panel")).toBe(true);
++  });
++
++  test("inherits base credentials when matching a component object", () => {
++    const pattern = new URLPattern({
++      username: ":account",
++      password: ":token",
++      pathname: "/app/details",
++    });
++    const result = pattern.exec({
++      baseURL: "https://visitor:read%20only@app.example/app/index",
++      pathname: "details",
++    });
++    expect(result).toMatchObject({
++      username: { input: "visitor", groups: { account: "visitor" } },
++      password: { input: "read%20only", groups: { token: "read%20only" } },
++    });
++  });
++
++  test("drops the inherited password when a matching input overrides the username", () => {
++    const pattern = new URLPattern({ username: "guest", password: "" });
++    const result = pattern.exec({
++      baseURL: "https://owner:secret@app.example/console",
++      username: "guest",
++    });
++    expect(result?.password.input).toBe("");
++  });
++
++  test("drops the base fragment when a matching input overrides the query", () => {
++    const pattern = new URLPattern({
++      pathname: "/console",
++      search: "mode=full",
++      hash: "",
++    });
++    expect(
++      pattern.test({
++        baseURL: "https://app.example/console?mode=brief#top",
++        search: "mode=full",
++      }),
++    ).toBe(true);
++  });
++
++  test("canonicalizes a literal number sign supplied in the search component", () => {
++    const pattern = new URLPattern({ search: "q=:term" });
++    expect(pattern.exec({ search: "?q=hello world#1" })?.search).toEqual({
++      input: "q=hello%20world%231",
++      groups: { term: "hello%20world%231" },
++    });
++  });
++
++  test("elides a matching input's port using its canonicalized protocol", () => {
++    const pattern = new URLPattern({ protocol: "https", port: "" });
++    expect(pattern.test({ protocol: "HTTPS:", port: "00443" })).toBe(true);
++  });
++
++  test("matches a slash within a named group for an opaque base path", () => {
++    const pattern = new URLPattern({
++      baseURL: "data:reports/current",
++      pathname: ":name",
++    });
++    expect(pattern.exec("data:dept/annual")?.pathname.groups).toEqual({
++      name: "dept/annual",
++    });
++  });
++
++  test("uses pathname segments when the protocol pattern can match a special scheme", () => {
++    const pattern = new URLPattern({
++      protocol: "(data|https)",
++      pathname: ":name",
++    });
++    expect(pattern.test("data:reports")).toBe(true);
++    expect(pattern.test("data:reports/archive")).toBe(false);
++  });
++});
++
++describe("URLPattern normalized components", () => {
++  test("normalizes the case and separator of a protocol", () => {
++    expect(new URLPattern({ protocol: "HtTpS:" }).protocol).toBe("https");
++  });
++
++  test("normalizes literal hostname labels alongside a named group", () => {
++    const pattern = new URLPattern({ hostname: ":tenant.BÜCHER.Example" });
++    expect(pattern.hostname).toBe(":tenant.xn--bcher-kva.example");
++  });
++
++  test("normalizes an explicitly written default port to an empty pattern", () => {
++    expect(new URLPattern("https://api.example:00443/ready").port).toBe("");
++  });
++
++  test("normalizes an explicitly written non-default port to decimal digits", () => {
++    expect(new URLPattern("https://api.example:08443/ready").port).toBe("8443");
++  });
++
++  test("normalizes dot segments and Unicode in literal pathname text", () => {
++    const pattern = new URLPattern({ pathname: "/library/old/../café/:id" });
++    expect(pattern.pathname).toBe("/library/caf%C3%A9/:id");
++  });
++
++  test("retains grouping that separates a name from adjacent literal text", () => {
++    const pattern = new URLPattern({ pathname: "/article/{:id}{edit}" });
++    expect(pattern.pathname).toBe("/article/{:id}edit");
++  });
++
++  test("canonicalizes the fragment pattern without its leading separator", () => {
++    expect(new URLPattern({ hash: "#part one" }).hash).toBe("part%20one");
++  });
++});
++
++describe("URLPattern captures", () => {
++  test("returns the original string inputs in argument order", () => {
++    const pattern = new URLPattern({ pathname: "/guide/:id" });
++    const input = "./guide/Intro";
++    const base = "https://SITE.Example:443/?t=1#read";
++    expect(pattern.exec(input, base)?.inputs).toEqual([input, base]);
++  });
++
++  test("returns an undefined capture for an omitted optional segment", () => {
++    const pattern = new URLPattern({ pathname: "/docs/:locale?" });
++    const result = pattern.exec({ pathname: "/docs" });
++    expect(Object.entries(result?.pathname.groups ?? {})).toEqual([
++      ["locale", undefined],
++    ]);
++  });
++
++  test("preserves separators between repeated segments before a required segment", () => {
++    const pattern = new URLPattern({ pathname: "/files/:folder+/:name" });
++    const result = pattern.exec({ pathname: "/files/2026/june/notes.txt" });
++    expect(result?.pathname.groups).toEqual({
++      folder: "2026/june",
++      name: "notes.txt",
++    });
++  });
++
++  test("includes the inner affixes in a repeated capture", () => {
++    const pattern = new URLPattern({ pathname: "/archive{/:id([0-9]+).pdf}+" });
++    const result = pattern.exec({ pathname: "/archive/10.pdf/22.pdf" });
++    expect(result?.pathname.groups).toEqual({ id: "10.pdf/22" });
++  });
++
++  test("captures an empty string for zero repetitions of an unprefixed group", () => {
++    const pattern = new URLPattern({ search: "ids=:id([0-9])*" });
++    expect(pattern.exec({ search: "ids=" })?.search.groups).toEqual({ id: "" });
++  });
++
++  test("numbers unnamed captures independently of named captures", () => {
++    const pattern = new URLPattern({ pathname: "/history/(v[0-9]+)/:item/*" });
++    const result = pattern.exec({ pathname: "/history/v12/book/2026/chapter" });
++    expect(result?.pathname.groups).toEqual({
++      "0": "v12",
++      item: "book",
++      "1": "2026/chapter",
++    });
++  });
++
++  test("preserves a Unicode group name and the encoded pathname value", () => {
++    const pattern = new URLPattern({ pathname: "/notes/:élément" });
++    const result = pattern.exec("https://docs.example/notes/éclair");
++    expect(result?.pathname.groups).toEqual({ élément: "%C3%A9clair" });
++  });
++
++  test("allows the same capture name in different components", () => {
++    const pattern = new URLPattern({
++      hostname: ":id.example",
++      pathname: "/teams/:id",
++    });
++    const result = pattern.exec("https://north.example/teams/42");
++    expect(result).toMatchObject({
++      hostname: { groups: { id: "north" } },
++      pathname: { groups: { id: "42" } },
++    });
++  });
++
++  test("limits a named hostname segment to a single label", () => {
++    const pattern = new URLPattern({ hostname: ":tenant.example.test" });
++    expect(pattern.test("https://north.example.test/")).toBe(true);
++    expect(pattern.test("https://north.west.example.test/")).toBe(false);
++  });
++
++  test("supports Unicode set operations inside a custom expression", () => {
++    const pattern = new URLPattern({
++      pathname: "/code/:letters([[a-z]&&[^x]]+)",
++    });
++    expect(pattern.test({ pathname: "/code/abc" })).toBe(true);
++    expect(pattern.test({ pathname: "/code/axc" })).toBe(false);
++  });
++});
++
++describe("URLPattern options", () => {
++  test("supports ignoreCase for pathname, search, and fragment with a string base", () => {
++    const pattern = new URLPattern(
++      String.raw`guide/:slug\?q=Find#Top`,
++      "https://docs.example/Library/",
++      { ignoreCase: true },
++    );
++    expect(
++      pattern.test("https://docs.example/library/GUIDE/Intro?q=find#top"),
++    ).toBe(true);
++  });
++
++  test("keeps username matching case-sensitive with ignoreCase enabled", () => {
++    const pattern = new URLPattern(
++      { username: "Admin", pathname: "/Docs" },
++      { ignoreCase: true },
++    );
++    expect(pattern.test("https://Admin@docs.example/docs")).toBe(true);
++    expect(pattern.test("https://admin@docs.example/docs")).toBe(false);
++  });
++});
++
++describe("URLPattern errors and non-matches", () => {
++  const invalidPatterns = [
++    {
++      reason: "a relative string without a base",
++      construct: () => new URLPattern("/inventory/:sku"),
++    },
++    {
++      reason: "an invalid baseURL in a component object",
++      construct: () => new URLPattern({ baseURL: "/relative/", pathname: "/" }),
++    },
++    {
++      reason: "a separate base argument for a component object",
++      construct: () =>
++        new URLPattern({ pathname: "/" }, "https://inventory.example/"),
++    },
++    {
++      reason: "duplicate capture names in the same component",
++      construct: () => new URLPattern({ pathname: "/items/:id/:id" }),
++    },
++    {
++      reason: "a nested capturing group in a custom expression",
++      construct: () => new URLPattern({ pathname: "/items/:id((a)b)" }),
++    },
++    {
++      reason: "an invalid character range in a custom expression",
++      construct: () => new URLPattern({ pathname: "/items/:id([z-a])" }),
++    },
++    {
++      reason: "an out-of-range literal port",
++      construct: () => new URLPattern("https://inventory.example:65536/"),
++    },
++  ];
++
++  test.each(invalidPatterns)(
++    "rejects $reason at construction",
++    ({ construct }) => {
++      expect(URLPattern).toBeTypeOf("function");
++      expect(construct).toThrow(TypeError);
++    },
++  );
++
++  test("returns false from test for a malformed string URL", () => {
++    const pattern = new URLPattern();
++    expect(pattern.test("https://[::g]/")).toBe(false);
++  });
++
++  test("returns null from exec for a malformed input baseURL", () => {
++    const pattern = new URLPattern();
++    expect(pattern.exec({ baseURL: "/relative/", pathname: "/" })).toBeNull();
++  });
++
++  test("throws for a separate base argument with an object passed to exec", () => {
++    const pattern = new URLPattern({ pathname: "/inventory" });
++    expect(() =>
++      pattern.exec({ pathname: "/inventory" }, "https://inventory.example/"),
++    ).toThrow(TypeError);
++  });
++});

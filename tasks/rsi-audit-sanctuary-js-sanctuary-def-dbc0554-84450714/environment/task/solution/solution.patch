@@ -1,0 +1,613 @@
+diff --git a/index.js b/index.js
+index 5a7b1d8..da52143 100644
+--- a/index.js
++++ b/index.js
+@@ -254,13 +254,6 @@
+   //  complement :: (a -> Boolean) -> a -> Boolean
+   function complement(pred) { return function(x) { return !(pred (x)); }; }
+ 
+-  //  filter :: Filterable f => (a -> Boolean) -> f a -> f a
+-  function filter(pred) {
+-    return function(xs) {
+-      return Z.filter (pred, xs);
+-    };
+-  }
+-
+   //  init :: Array a -> Array a
+   function init(xs) { return xs.slice (0, -1); }
+ 
+@@ -1238,67 +1231,54 @@
+   //             , constraints :: StrMap (Array TypeClass)
+   //             , types :: NonEmpty (Array Type) }
+   //
+-  //  TypeVarMap = StrMap { types :: Array Type
++  //  TypeMatch = { type :: Type, parameters :: Array (Array TypeMatch) }
++  //
++  //  TypeVarMap = StrMap { matches :: Array TypeMatch
+   //                      , valuesByPath :: StrMap (Array Any) }
+   //
+   //  PropPath = Array (Number | String)
+ 
+-  //  updateTypeVarMap :: ... -> TypeVarMap
+-  function updateTypeVarMap(
++  //  emptyTypeVarMaps :: NonEmpty (Array TypeVarMap)
++  var emptyTypeVarMaps = [Object.create (null)];
++
++  //  typeMatch :: Type -> TypeMatch
++  function typeMatch(t) { return {type: t, parameters: []}; }
++
++  //  refineTypeMatches :: ... -> Array TypeMatch
++  function refineTypeMatches(
+     env,            // :: Array Type
+-    typeVarMap,     // :: TypeVarMap
+-    typeVar,        // :: Type
+-    index,          // :: Integer
+-    propPath,       // :: PropPath
++    arity,          // :: NonNegativeInteger
++    seen,           // :: Array Any
++    matches,        // :: Array TypeMatch
+     values          // :: Array Any
+   ) {
+-    var $typeVarMap = {};
+-    for (var typeVarName in typeVarMap) {
+-      var entry = typeVarMap[typeVarName];
+-      var $entry = {types: entry.types.slice (), valuesByPath: {}};
+-      for (var k in entry.valuesByPath) {
+-        $entry.valuesByPath[k] = entry.valuesByPath[k].slice ();
+-      }
+-      $typeVarMap[typeVarName] = $entry;
+-    }
+-    if (!(hasOwnProperty.call ($typeVarMap, typeVar.name))) {
+-      $typeVarMap[typeVar.name] = {
+-        types: Z.filter (arityGte (typeVar.arity), env),
+-        valuesByPath: {}
+-      };
+-    }
+-
+-    var key = JSON.stringify (Z.concat ([index], propPath));
+-    if (!(hasOwnProperty.call ($typeVarMap[typeVar.name].valuesByPath, key))) {
+-      $typeVarMap[typeVar.name].valuesByPath[key] = [];
+-    }
+-
+     var isValid = test (env);
+-
+-    var expandUnknownStrict = B (B (B (filter (isConsistent))))
+-                                (expandUnknown (env) ([]));
+-
+-    values.forEach (function(value) {
+-      var expandUnknownStrict2 = expandUnknownStrict (value);
+-      $typeVarMap[typeVar.name].valuesByPath[key].push (value);
+-      $typeVarMap[typeVar.name].types = Z.chain (function(t) {
+-        return (
+-          !(isValid (t) (value)) ?
+-            [] :
+-          typeVar.arity === 0 && t.type === UNARY ?
+-            Z.map (fromUnaryType (t),
+-                   expandUnknownStrict2 (t.extractors.$1) (t.types.$1)) :
+-          typeVar.arity === 0 && t.type === BINARY ?
+-            Z.lift2 (fromBinaryType (t),
+-                     expandUnknownStrict2 (t.extractors.$1) (t.types.$1),
+-                     expandUnknownStrict2 (t.extractors.$2) (t.types.$2)) :
+-          // else
+-            [t]
+-        );
+-      }, $typeVarMap[typeVar.name].types);
+-    });
+-
+-    return $typeVarMap;
++    return Z.reduce (function(matches, value) {
++      return Z.chain (function(match) {
++        var t = match.type;
++        if (!(isValid (t) (value))) return [];
++        if (t.arity === arity) return [match];
++
++        //  Retain the environment entry and refine its unapplied parameters.
++        var parameters = match.parameters.slice ();
++        var seen$ = Z.concat (seen, [value]);
++        for (var idx = 0; idx < t.arity - arity; idx += 1) {
++          var k = t.keys[idx];
++          var xs = t.extractors[k] (value);
++          if (isEmpty (xs)) continue;
++
++          var param = t.types[k];
++          var unknown = param.type === UNKNOWN;
++          //  Stop expanding Unknown when extraction encounters a cycle.
++          if (unknown && seen.indexOf (value) >= 0) return [];
++          var choices = parameters[idx] ||
++                        (unknown ? env.map (typeMatch) : [typeMatch (param)]);
++          parameters[idx] = refineTypeMatches (env, 0, seen$, choices, xs);
++          if (isEmpty (parameters[idx])) return [];
++        }
++        return [{type: t, parameters: parameters}];
++      }, matches);
++    }, matches, values);
+   }
+ 
+   //  underlineTypeVars :: (TypeInfo, StrMap (Array Any)) -> String
+@@ -1329,19 +1309,92 @@
+     );
+   }
+ 
++  //  checkAlternatives :: ... -> Either (() -> Error) (NonEmpty (Array a))
++  function checkAlternatives(f, alternatives) {
++    var failure;
++    var matches = Z.chain (function(alternative) {
++      var result = f (alternative);
++      if (result.isRight) return result.value;
++      failure = failure || result;
++      return [];
++    }, alternatives);
++    return isEmpty (matches) ? failure : Right (matches);
++  }
++
+   //  satisfactoryTypes :: ... -> Either (() -> Error)
+-  //                                     { typeVarMap :: TypeVarMap
+-  //                                     , types :: Array Type }
++  //                                     (NonEmpty (Array TypeVarMap))
+   function satisfactoryTypes(
+     env,            // :: Array Type
+     typeInfo,       // :: TypeInfo
+-    typeVarMap,     // :: TypeVarMap
++    typeVarMaps,    // :: NonEmpty (Array TypeVarMap)
+     expType,        // :: Type
+     index,          // :: Integer
+     propPath,       // :: PropPath
+     values          // :: Array Any
+   ) {
+-    var recur = satisfactoryTypes;
++    function check(k, maps, xs) {
++      return satisfactoryTypes (env,
++                                typeInfo,
++                                maps,
++                                expType.types[k],
++                                index,
++                                Z.concat (propPath, [k]),
++                                xs);
++    }
++
++    function checkVariable(typeVarMap) {
++      var entry = typeVarMap[expType.name];
++      var matches = refineTypeMatches (
++        env,
++        expType.arity,
++        [],
++        Z.filter (function(match) {
++          return match.type.arity >= expType.arity;
++        }, entry == null ? env.map (typeMatch) : entry.matches),
++        values
++      );
++      var valuesByPath = entry == null ? {} :
++                         Z.concat (entry.valuesByPath, {});
++      var path = JSON.stringify (Z.concat ([index], propPath));
++      valuesByPath[path] = Z.concat (valuesByPath[path] || [], values);
++
++      function withMatches(matches) {
++        var map = Object.create (null);
++        for (var name in typeVarMap) map[name] = typeVarMap[name];
++        map[expType.name] = {matches: matches, valuesByPath: valuesByPath};
++        return map;
++      }
++
++      if (isEmpty (matches)) {
++        return Left (function() {
++          return typeVarConstraintViolation (env,
++                                             typeInfo,
++                                             index,
++                                             propPath,
++                                             valuesByPath);
++        });
++      }
++      if (expType.arity === 0 || isEmpty (values)) {
++        return Right ([withMatches (matches)]);
++      }
++
++      //  Each constructor can expose different values for the applied
++      //  parameters, so check them with that constructor's bindings.
++      return checkAlternatives (function(match) {
++        var t = match.type;
++        var offset = t.arity - expType.arity;
++        return expType.keys.reduce (function(either, k, idx) {
++          return Z.chain (function(maps) {
++            var xs = Z.chain (t.extractors[t.keys[offset + idx]], values);
++            return Z.reduce (function(either, x) {
++              return Z.chain (function(maps) {
++                return check (k, maps, [x]);
++              }, either);
++            }, Right (maps), xs);
++          }, either);
++        }, Right ([withMatches ([match])]));
++      }, matches);
++    }
+ 
+     for (var idx = 0; idx < values.length; idx += 1) {
+       var result = expType.validate (env) (values[idx]);
+@@ -1356,140 +1409,35 @@
+       }
+     }
+ 
+-    switch (expType.type) {
+-
+-      case VARIABLE:
+-        var typeVarName = expType.name;
+-        var constraints = typeInfo.constraints;
+-        if (hasOwnProperty.call (constraints, typeVarName)) {
+-          var typeClasses = constraints[typeVarName];
+-          for (idx = 0; idx < values.length; idx += 1) {
+-            for (var idx2 = 0; idx2 < typeClasses.length; idx2 += 1) {
+-              if (!(typeClasses[idx2].test (values[idx]))) {
+-                return Left (function() {
+-                  return typeClassConstraintViolation (
+-                    env,
+-                    typeInfo,
+-                    typeClasses[idx2],
+-                    index,
+-                    propPath,
+-                    values[idx],
+-                    typeVarMap
+-                  );
+-                });
+-              }
++    if (expType.type === VARIABLE) {
++      var typeVarName = expType.name;
++      var constraints = typeInfo.constraints;
++      if (hasOwnProperty.call (constraints, typeVarName)) {
++        var typeClasses = constraints[typeVarName];
++        for (idx = 0; idx < values.length; idx += 1) {
++          for (var idx2 = 0; idx2 < typeClasses.length; idx2 += 1) {
++            if (!(typeClasses[idx2].test (values[idx]))) {
++              return Left (function() {
++                return typeClassConstraintViolation (env,
++                                                     typeInfo,
++                                                     typeClasses[idx2],
++                                                     index,
++                                                     propPath,
++                                                     values[idx]);
++              });
+             }
+           }
+         }
+-
+-        var typeVarMap$ = updateTypeVarMap (env,
+-                                            typeVarMap,
+-                                            expType,
+-                                            index,
+-                                            propPath,
+-                                            values);
+-
+-        var okTypes = typeVarMap$[typeVarName].types;
+-        return isEmpty (okTypes) ?
+-          Left (function() {
+-            return typeVarConstraintViolation (
+-              env,
+-              typeInfo,
+-              index,
+-              propPath,
+-              typeVarMap$[typeVarName].valuesByPath
+-            );
+-          }) :
+-          Z.reduce (function(e, t) {
+-            return Z.chain (function(r) {
+-              //  The `a` in `Functor f => f a` corresponds to the `a`
+-              //  in `Maybe a` but to the `b` in `Either a b`. A type
+-              //  variable's $1 will correspond to either $1 or $2 of
+-              //  the actual type depending on the actual type's arity.
+-              var offset = t.arity - expType.arity;
+-              return expType.keys.reduce (function(e, k, idx) {
+-                var extractor = t.extractors[t.keys[offset + idx]];
+-                return Z.reduce (function(e, x) {
+-                  return Z.chain (function(r) {
+-                    return recur (env,
+-                                  typeInfo,
+-                                  r.typeVarMap,
+-                                  expType.types[k],
+-                                  index,
+-                                  Z.concat (propPath, [k]),
+-                                  [x]);
+-                  }, e);
+-                }, e, Z.chain (extractor, values));
+-              }, Right (r));
+-            }, e);
+-          }, Right ({typeVarMap: typeVarMap$, types: okTypes}), okTypes);
+-
+-      case UNARY:
+-        return Z.map (
+-          function(result) {
+-            return {
+-              typeVarMap: result.typeVarMap,
+-              types: Z.map (fromUnaryType (expType),
+-                            or (result.types, [expType.types.$1]))
+-            };
+-          },
+-          recur (env,
+-                 typeInfo,
+-                 typeVarMap,
+-                 expType.types.$1,
+-                 index,
+-                 Z.concat (propPath, ['$1']),
+-                 Z.chain (expType.extractors.$1, values))
+-        );
+-
+-      case BINARY:
+-        return Z.chain (
+-          function(result) {
+-            var $1s = result.types;
+-            return Z.map (
+-              function(result) {
+-                var $2s = result.types;
+-                return {
+-                  typeVarMap: result.typeVarMap,
+-                  types: Z.lift2 (fromBinaryType (expType),
+-                                  or ($1s, [expType.types.$1]),
+-                                  or ($2s, [expType.types.$2]))
+-                };
+-              },
+-              recur (env,
+-                     typeInfo,
+-                     result.typeVarMap,
+-                     expType.types.$2,
+-                     index,
+-                     Z.concat (propPath, ['$2']),
+-                     Z.chain (expType.extractors.$2, values))
+-            );
+-          },
+-          recur (env,
+-                 typeInfo,
+-                 typeVarMap,
+-                 expType.types.$1,
+-                 index,
+-                 Z.concat (propPath, ['$1']),
+-                 Z.chain (expType.extractors.$1, values))
+-        );
+-
+-      case RECORD:
+-        return Z.reduce (function(e, k) {
+-          return Z.chain (function(r) {
+-            return recur (env,
+-                          typeInfo,
+-                          r.typeVarMap,
+-                          expType.types[k],
+-                          index,
+-                          Z.concat (propPath, [k]),
+-                          Z.chain (expType.extractors[k], values));
+-          }, e);
+-        }, Right ({typeVarMap: typeVarMap, types: [expType]}), expType.keys);
+-
+-      default:
+-        return Right ({typeVarMap: typeVarMap, types: [expType]});
++      }
++      return checkAlternatives (checkVariable, typeVarMaps);
+     }
++
++    if (expType.type === FUNCTION) return Right (typeVarMaps);
++    return expType.keys.reduce (function(either, k) {
++      return Z.chain (function(maps) {
++        return check (k, maps, Z.chain (expType.extractors[k], values));
++      }, either);
++    }, Right (typeVarMaps));
+   }
+ 
+   //# test :: Array Type -> Type -> a -> Boolean
+@@ -1503,7 +1451,13 @@
+     return function(t) {
+       return function(x) {
+         var typeInfo = {name: 'name', constraints: {}, types: [t]};
+-        return (satisfactoryTypes (env, typeInfo, {}, t, 0, [], [x])).isRight;
++        return (satisfactoryTypes (env,
++                                   typeInfo,
++                                   emptyTypeVarMaps,
++                                   t,
++                                   0,
++                                   [],
++                                   [x])).isRight;
+       };
+     };
+   }
+@@ -2481,8 +2435,7 @@
+     typeClass,      // :: TypeClass
+     index,          // :: Integer
+     propPath,       // :: PropPath
+-    value,          // :: Any
+-    typeVarMap      // :: TypeVarMap
++    value           // :: Any
+   ) {
+     var expType = resolvePropPath (typeInfo.types[index], propPath);
+     return new TypeError (trimTrailingSpaces (
+@@ -2524,7 +2477,8 @@
+ 
+     //  Note: Sorting these keys lexicographically is not "correct", but it
+     //  does the right thing for indexes less than 10.
+-    var keys = Z.filter (function(k) {
++    var keys = sortedKeys (valuesByPath);
++    var conflictingKeys = Z.filter (function(k) {
+       var values_ = valuesByPath[k];
+       return (
+         //  Keep X, the position at which the violation was observed.
+@@ -2532,7 +2486,9 @@
+         //  Keep positions whose values are incompatible with the values at X.
+         isEmpty (determineActualTypesStrict (env, Z.concat (values, values_)))
+       );
+-    }, sortedKeys (valuesByPath));
++    }, keys);
++    //  Overlapping types can make every pair compatible in isolation.
++    if (conflictingKeys.length > 1) keys = conflictingKeys;
+ 
+     var underlinedTypeVars =
+     underlineTypeVars (typeInfo,
+@@ -2650,53 +2606,24 @@
+   ) {
+     var n = typeInfo.types.length - 1;
+ 
+-    //  wrapFunctionCond :: (TypeVarMap, Integer, a) -> a
+-    function wrapFunctionCond(_typeVarMap, index, value) {
++    //  CallState = { typeVarMaps :: NonEmpty (Array TypeVarMap) }
++
++    function check(typeVarMaps, index, propPath, values) {
++      var expType = resolvePropPath (typeInfo.types[index], propPath);
++      return satisfactoryTypes (env,
++                                typeInfo,
++                                typeVarMaps,
++                                expType,
++                                index,
++                                propPath,
++                                values);
++    }
++
++    //  wrapFunctionCond :: (CallState, Integer, a) -> a
++    function wrapFunctionCond(state, index, value) {
+       var expType = typeInfo.types[index];
+       if (expType.type !== FUNCTION) return value;
+ 
+-      //  checkValue :: (TypeVarMap, Integer, String, a) -> Either (() -> Error) TypeVarMap
+-      function checkValue(typeVarMap, index, k, x) {
+-        var propPath = [k];
+-        var t = expType.types[k];
+-        return (
+-          t.type === VARIABLE ?
+-            Z.chain (
+-              function(typeVarMap) {
+-                return isEmpty (typeVarMap[t.name].types) ?
+-                  Left (function() {
+-                    return typeVarConstraintViolation (
+-                      env,
+-                      typeInfo,
+-                      index,
+-                      propPath,
+-                      typeVarMap[t.name].valuesByPath
+-                    );
+-                  }) :
+-                  Right (typeVarMap);
+-              },
+-              Right (updateTypeVarMap (env,
+-                                       typeVarMap,
+-                                       t,
+-                                       index,
+-                                       propPath,
+-                                       [x]))
+-            ) :
+-          // else
+-            Z.map (
+-              function(r) { return r.typeVarMap; },
+-              satisfactoryTypes (env,
+-                                 typeInfo,
+-                                 typeVarMap,
+-                                 t,
+-                                 index,
+-                                 propPath,
+-                                 [x])
+-            )
+-        );
+-      }
+-
+-      var typeVarMap = _typeVarMap;
+       return function(x) {
+         if (arguments.length !== expType.arity - 1) {
+           throw invalidArgumentsLength (typeInfo,
+@@ -2706,57 +2633,49 @@
+         }
+ 
+         var args = arguments;
+-        typeVarMap = assertRight (
++        state.typeVarMaps = assertRight (
+           (init (expType.keys)).reduce (function(either, k, idx) {
+-            var arg = args[idx];
+-            return Z.chain (function(typeVarMap) {
+-              return checkValue (typeVarMap, index, k, arg);
++            return Z.chain (function(maps) {
++              return check (maps, index, [k], [args[idx]]);
+             }, either);
+-          }, Right (typeVarMap))
++          }, Right (state.typeVarMaps))
+         );
+ 
+         var output = value.apply (this, arguments);
+-        var k = last (expType.keys);
+-        typeVarMap = assertRight (checkValue (typeVarMap, index, k, output));
++        state.typeVarMaps = assertRight (
++          check (state.typeVarMaps, index, [last (expType.keys)], [output])
++        );
+         return output;
+       };
+     }
+ 
+-    //  wrapNext :: (TypeVarMap, Array Any, Integer) -> (a -> b)
+-    function wrapNext(_typeVarMap, _values, index) {
++    //  applyChecked :: (NonEmpty (Array TypeVarMap), Array Any) -> a
++    function applyChecked(typeVarMaps, values) {
++      //  Each invocation shares its evidence with every callback it wraps.
++      var state = {typeVarMaps: typeVarMaps};
++      var output = isEmpty (values) ?
++        impl () :
++        values.reduce (function(f, x, idx) {
++          return f (wrapFunctionCond (state, idx, x));
++        }, impl);
++      state.typeVarMaps = assertRight (
++        check (state.typeVarMaps, n, [], [output])
++      );
++      return wrapFunctionCond (state, n, output);
++    }
++
++    //  wrapNext :: (NonEmpty (Array TypeVarMap), Array Any, Integer) -> (a -> b)
++    function wrapNext(typeVarMaps, values, index) {
+       return function(x) {
+         var args = slice.call (arguments);
+         if (args.length !== 1) {
+           throw invalidArgumentsCount (typeInfo, index, 1, args);
+         }
+-        var typeVarMap = (assertRight (
+-          satisfactoryTypes (env,
+-                             typeInfo,
+-                             _typeVarMap,
+-                             typeInfo.types[index],
+-                             index,
+-                             [],
+-                             args)
+-        )).typeVarMap;
+-
+-        var values = Z.concat (_values, args);
+-        if (index + 1 === n) {
+-          var value = values.reduce (function(f, x, idx) {
+-            return f (wrapFunctionCond (typeVarMap, idx, x));
+-          }, impl);
+-          typeVarMap = (assertRight (
+-            satisfactoryTypes (env,
+-                               typeInfo,
+-                               typeVarMap,
+-                               typeInfo.types[n],
+-                               n,
+-                               [],
+-                               [value])
+-          )).typeVarMap;
+-          return wrapFunctionCond (typeVarMap, n, value);
+-        } else {
+-          return wrapNext (typeVarMap, values, index + 1);
+-        }
++        var maps = assertRight (check (typeVarMaps, index, [], args));
++        var allValues = Z.concat (values, args);
++        return index + 1 === n ?
++          applyChecked (maps, allValues) :
++          wrapNext (maps, allValues, index + 1);
+       };
+     }
+ 
+@@ -2765,19 +2684,9 @@
+         if (arguments.length !== 0) {
+           throw invalidArgumentsCount (typeInfo, 0, 0, slice.call (arguments));
+         }
+-        var value = impl ();
+-        var typeVarMap = (assertRight (
+-          satisfactoryTypes (env,
+-                             typeInfo,
+-                             {},
+-                             typeInfo.types[n],
+-                             n,
+-                             [],
+-                             [value])
+-        )).typeVarMap;
+-        return wrapFunctionCond (typeVarMap, n, value);
++        return applyChecked (emptyTypeVarMaps, []);
+       } :
+-      wrapNext ({}, [], 0);
++      wrapNext (emptyTypeVarMaps, [], 0);
+ 
+     wrapped[inspect] = wrapped.toString = always0 (typeSignature (typeInfo));
+ 

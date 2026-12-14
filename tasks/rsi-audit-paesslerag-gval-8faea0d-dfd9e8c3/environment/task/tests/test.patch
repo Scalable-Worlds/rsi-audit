@@ -1,0 +1,823 @@
+diff --git a/tests/rulefunctions/callbacks_test.go b/tests/rulefunctions/callbacks_test.go
+new file mode 100644
+index 0000000..5359edc
+--- /dev/null
++++ b/tests/rulefunctions/callbacks_test.go
+@@ -0,0 +1,310 @@
++package rulefunctions_test
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"testing"
++
++	"github.com/PaesslerAG/gval"
++)
++
++type callbackMeter struct{ baseline float64 }
++
++func (m *callbackMeter) Adjust(reading float64, rule func(float64) (float64, error)) (float64, error) {
++	return rule(m.baseline + reading)
++}
++
++type ruleLabeler interface{ Label() string }
++
++type ruleStatus string
++
++func (s ruleStatus) Label() string { return "status " + string(s) }
++
++type ruleNormalize func(string) (string, error)
++
++type ruleNames []string
++
++type ruleDevice struct{}
++
++func TestRegisteredGoHelperReusesRuleCallback(t *testing.T) {
++	total := func(rule func(float64) (float64, error)) (float64, error) {
++		first, err := rule(2)
++		if err != nil {
++			return 0, err
++		}
++		second, err := rule(5)
++		return first + second, err
++	}
++	const scale, bonus float64 = 2, 3
++	want, err := total(func(n float64) (float64, error) { return n*scale + bonus, nil })
++	if err != nil {
++		t.Fatalf("native callback failed with %v", err)
++	}
++	got, err := gval.Evaluate(`total((n) => n * scale + bonus)`,
++		map[string]interface{}{"scale": scale, "bonus": bonus}, gval.Function("total", total))
++	if err != nil || got != want {
++		t.Fatalf("rule callback returned %v with error %v, want %v", got, err, want)
++	}
++}
++
++func TestGoHelpersInvokeRuleCallbacks(t *testing.T) {
++	tests := []struct {
++		name       string
++		expression string
++		input      interface{}
++		extensions []gval.Language
++		want       interface{}
++	}{
++		{
++			name:       "function_from_the_input",
++			expression: `below(limit, (reading, cutoff) => reading < cutoff)`,
++			input: map[string]interface{}{
++				"limit": 10.0,
++				"below": func(limit float64, rule func(float64, float64) (bool, error)) (bool, error) {
++					return rule(7, limit)
++				},
++			},
++			want: true,
++		},
++		{
++			name:       "method_on_an_input_receiver",
++			expression: `meter.Adjust(reading, (n) => n - offset)`,
++			input:      map[string]interface{}{"meter": &callbackMeter{baseline: 7}, "reading": 9.0, "offset": 3.0},
++			want:       13.0,
++		},
++		{
++			name:       "named_callback_type",
++			expression: `normalize((name) => zone + name)`,
++			input:      map[string]interface{}{"zone": "east/"},
++			extensions: []gval.Language{gval.Function("normalize", func(rule ruleNormalize) (string, error) {
++				return rule("gateway")
++			})},
++			want: "east/gateway",
++		},
++		{
++			name:       "call_the_go_function_returned_by_a_helper",
++			expression: `advance((amount) => amount * rate)(5)`,
++			input:      map[string]interface{}{"rate": 3.0},
++			extensions: []gval.Language{gval.Function("advance", func(rule func(float64) (float64, error)) func(float64) (float64, error) {
++				return func(amount float64) (float64, error) { return rule(amount + 2) }
++			})},
++			want: 21.0,
++		},
++		{
++			name:       "concrete_result_assignable_to_an_interface",
++			expression: `describe((status) => status)`,
++			input: map[string]interface{}{"describe": func(rule func(ruleStatus) (ruleLabeler, error)) (string, error) {
++				labeler, err := rule(ruleStatus("ready"))
++				if err != nil {
++					return "", err
++				}
++				return labeler.Label(), nil
++			}},
++			want: "status ready",
++		},
++		{
++			name:       "unnamed_result_assignable_to_a_named_type",
++			expression: `list((names) => names)`,
++			input: map[string]interface{}{"list": func(rule func([]string) (ruleNames, error)) (string, error) {
++				names, err := rule([]string{"east", "west"})
++				if err != nil {
++					return "", err
++				}
++				return strings.Join(names, "/"), nil
++			}},
++			want: "east/west",
++		},
++		{
++			name:       "typed_nil_retains_its_type_in_an_interface_result",
++			expression: `absent((device) => device)`,
++			input: map[string]interface{}{"absent": func(rule func(*ruleDevice) (interface{}, error)) (bool, error) {
++				value, err := rule(nil)
++				device, ok := value.(*ruleDevice)
++				return ok && device == nil, err
++			}},
++			want: true,
++		},
++		{
++			name:       "zero_argument_callback",
++			expression: `read(() => limits.baseline + offset)`,
++			input:      map[string]interface{}{"limits": map[string]interface{}{"baseline": 12.0}, "offset": 4.0},
++			extensions: []gval.Language{gval.Function("read", func(rule func() (float64, error)) (float64, error) {
++				return rule()
++			})},
++			want: 16.0,
++		},
++		{
++			name:       "variadic_helper_accepts_fixed_arity_callbacks",
++			expression: `count(reading, (n) => n >= floor, (n) => n < ceiling, (n) => n < 0)`,
++			input:      map[string]interface{}{"reading": 7.0, "floor": 4.0, "ceiling": 10.0},
++			extensions: []gval.Language{gval.Function("count", func(reading float64, rules ...func(float64) (bool, error)) (float64, error) {
++				var count float64
++				for _, rule := range rules {
++					matches, err := rule(reading)
++					if err != nil {
++						return 0, err
++					}
++					if matches {
++						count++
++					}
++				}
++				return count, nil
++			})},
++			want: 2.0,
++		},
++		{
++			name:       "different_callback_signatures_in_one_call",
++			expression: `route((priority) => priority >= threshold, (critical) => critical ? "page" : "record")`,
++			input: map[string]interface{}{
++				"threshold": 6.0,
++				"route": func(classify func(float64) (bool, error), label func(bool) (string, error)) (string, error) {
++					critical, err := classify(8)
++					if err != nil {
++						return "", err
++					}
++					return label(critical)
++				},
++			},
++			want: "page",
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got, err := gval.Evaluate(tt.expression, tt.input, tt.extensions...)
++			if err != nil || got != tt.want {
++				t.Fatalf("%s returned %v (%T) with error %v, want %v", tt.expression, got, got, err, tt.want)
++			}
++		})
++	}
++}
++
++func TestGoHelperRejectsIncompatibleRuleCallbackSignatures(t *testing.T) {
++	tests := []struct {
++		name string
++		rule string
++		use  interface{}
++	}{
++		{
++			name: "helper_supplies_too_many_arguments",
++			rule: `(reading) => reading + 1`,
++			use: func(rule func(float64, float64) (float64, error)) (float64, error) {
++				return rule(3, 9)
++			},
++		},
++		{
++			name: "leading_context_does_not_count_toward_arity",
++			rule: `(condition, reading) => reading + 1`,
++			use: func(rule func(context.Context, float64) (float64, error)) (float64, error) {
++				return rule(context.Background(), 3)
++			},
++		},
++		{
++			name: "variadic_callback",
++			rule: `(reading) => reading + 1`,
++			use: func(rule func(...float64) (float64, error)) (float64, error) {
++				return rule(3)
++			},
++		},
++		{
++			name: "callback_without_an_error_result",
++			rule: `(reading) => reading + 1`,
++			use:  func(rule func(float64) float64) float64 { return rule(3) },
++		},
++		{
++			name: "callback_with_a_non_error_second_result",
++			rule: `(reading) => reading + 1`,
++			use: func(rule func(float64) (float64, bool)) float64 {
++				value, _ := rule(3)
++				return value
++			},
++		},
++		{
++			name: "callback_with_an_extra_result",
++			rule: `(reading) => reading + 1`,
++			use: func(rule func(float64) (float64, float64, error)) (float64, error) {
++				first, second, err := rule(3)
++				return first + second, err
++			},
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			rule, err := gval.Evaluate(tt.rule, nil)
++			if err != nil {
++				t.Fatalf("creating the rule function failed with %v", err)
++			}
++			call, err := gval.Full(gval.Function("use", tt.use)).NewEvaluable(`use(rule)`)
++			if err != nil {
++				t.Fatalf("compiling the call with a dynamic argument failed with %v", err)
++			}
++			got, err := call(context.Background(), map[string]interface{}{"rule": rule})
++			if err == nil {
++				t.Fatalf("using the rule as an incompatible callback returned %v without an error", got)
++			}
++		})
++	}
++}
++
++func TestRuleCallbackChecksNumericAssignabilityAtEachCall(t *testing.T) {
++	var callback func(string) (float64, error)
++	keep := gval.Function("keep", func(rule func(string) (float64, error)) { callback = rule })
++	_, err := gval.Evaluate(`keep((name) => readings[name])`, map[string]interface{}{
++		"readings": map[string]interface{}{"adjusted": 3.5, "raw": int(4)},
++	}, keep)
++	if err != nil || callback == nil {
++		t.Fatalf("saving the callback failed with %v", err)
++	}
++
++	for _, name := range []string{"adjusted", "raw", "adjusted"} {
++		got, err := callback(name)
++		if name == "raw" {
++			if err == nil {
++				t.Fatalf("callback(%q) returned %v, want an error for assigning int to float64", name, got)
++			}
++		} else if err != nil || got != 3.5 {
++			t.Fatalf("callback(%q) returned %v with error %v, want 3.5", name, got, err)
++		}
++	}
++}
++
++func TestRuleCallbackRejectsAnIncompatibleNamedResult(t *testing.T) {
++	type rawLevel int
++	type reportedLevel int
++
++	var callback func(string) (reportedLevel, error)
++	_, err := gval.Evaluate(`keep((name) => levels[name])`, map[string]interface{}{
++		"levels": map[string]interface{}{"initial": rawLevel(7), "adjusted": reportedLevel(9)},
++		"keep":   func(rule func(string) (reportedLevel, error)) { callback = rule },
++	})
++	if err != nil || callback == nil {
++		t.Fatalf("saving the callback failed with %v", err)
++	}
++	if got, err := callback("adjusted"); err != nil || got != 9 {
++		t.Fatalf("callback on the assignable value returned %v with error %v, want 9", got, err)
++	}
++	if got, err := callback("initial"); err == nil {
++		t.Fatalf("callback on the convertible value returned %v without an error", got)
++	}
++}
++
++func TestRuleCallbackReturnsBodyErrorsToGo(t *testing.T) {
++	var callback func(string) (float64, error)
++	keep := gval.Function("keep", func(rule func(string) (float64, error)) { callback = rule })
++	load := gval.Function("load", func(source string) (float64, error) {
++		if source != "online" {
++			return 0, errors.New("source unavailable")
++		}
++		return 8, nil
++	})
++	_, err := gval.Evaluate(`keep((source) => load(source) + offset)`, map[string]interface{}{"offset": 2.0}, keep, load)
++	if err != nil || callback == nil {
++		t.Fatalf("saving the callback failed with %v", err)
++	}
++	if got, err := callback("online"); err != nil || got != 10 {
++		t.Fatalf("callback on an available source returned %v with error %v, want 10", got, err)
++	}
++	if got, err := callback("offline"); err == nil {
++		t.Fatalf("callback on an unavailable source returned %v without an error", got)
++	}
++}
+diff --git a/tests/rulefunctions/calls_test.go b/tests/rulefunctions/calls_test.go
+new file mode 100644
+index 0000000..36ffc94
+--- /dev/null
++++ b/tests/rulefunctions/calls_test.go
+@@ -0,0 +1,208 @@
++package rulefunctions_test
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"strings"
++	"testing"
++
++	"github.com/PaesslerAG/gval"
++)
++
++func TestRuleFunctionCalls(t *testing.T) {
++	tests := []struct {
++		name       string
++		expression string
++		input      interface{}
++		extensions []gval.Language
++		want       interface{}
++	}{
++		{
++			name:       "expression_arguments_in_parameter_order",
++			expression: `((amount, discount) => amount - discount)(price * 2, rebate + 1)`,
++			input:      map[string]interface{}{"price": 10.0, "rebate": 3.0},
++			want:       16.0,
++		},
++		{
++			name:       "chained_calls_on_returned_functions",
++			expression: `((base) => (rate) => (quantity) => base + rate * quantity)(3)(2)(4)`,
++			want:       11.0,
++		},
++		{
++			name:       "callee_selected_by_a_condition",
++			expression: `(rush ? (amount) => amount * 2 : (amount) => amount + surcharge)(5)`,
++			input:      map[string]interface{}{"rush": false, "surcharge": 3.0},
++			want:       8.0,
++		},
++		{
++			name:       "fallback_function",
++			expression: `(override ?? ((n) => n * rate))(4)`,
++			input:      map[string]interface{}{"override": nil, "rate": 2.0},
++			want:       8.0,
++		},
++		{
++			name:       "function_parameter_as_callee",
++			expression: `((apply, reading) => apply(reading))((value) => value >= threshold, 12)`,
++			input:      map[string]interface{}{"threshold": 8.0},
++			want:       true,
++		},
++		{
++			name:       "indexed_function_in_an_array",
++			expression: `((rules, chosen) => rules[chosen](4))([(n) => n + 1, (n) => n * 3], index)`,
++			input:      map[string]interface{}{"index": 1.0},
++			want:       12.0,
++		},
++		{
++			name:       "function_in_an_object_member",
++			expression: `((config) => config.adjust(price))({"adjust": (n) => n - discount})`,
++			input:      map[string]interface{}{"price": 12.0, "discount": 5.0},
++			want:       7.0,
++		},
++		{
++			name:       "rule_value_returned_by_a_go_function",
++			expression: `relay((reading) => reading + delta)(4)`,
++			input:      map[string]interface{}{"delta": 3.0},
++			extensions: []gval.Language{gval.Function("relay", func(value interface{}) interface{} {
++				return value
++			})},
++			want: 7.0,
++		},
++		{
++			name:       "call_binds_before_unary_minus",
++			expression: `-((charge) => charge + surcharge)(3)`,
++			input:      map[string]interface{}{"surcharge": 1.0},
++			want:       -4.0,
++		},
++		{
++			name:       "creation_does_not_execute_the_body",
++			expression: `((used, unused) => used(4))((n) => n * 3, (n) => unavailable())`,
++			extensions: []gval.Language{gval.Function("unavailable", func() (float64, error) {
++				return 0, errors.New("data source unavailable")
++			})},
++			want: 12.0,
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got, err := gval.Evaluate(tt.expression, tt.input, tt.extensions...)
++			if err != nil || got != tt.want {
++				t.Fatalf("%s returned %v (%T) with error %v, want %v", tt.expression, got, got, err, tt.want)
++			}
++		})
++	}
++}
++
++func TestRuleFunctionScope(t *testing.T) {
++	tests := []struct {
++		name       string
++		expression string
++		input      interface{}
++		extensions []gval.Language
++		want       interface{}
++	}{
++		{
++			name:       "parameter_shadows_input_only_in_its_body",
++			expression: `((limit) => limit * 2)(3) + limit`,
++			input:      map[string]interface{}{"limit": 10.0},
++			want:       16.0,
++		},
++		{
++			name:       "inner_parameter_shadows_an_enclosing_parameter",
++			expression: `((rate, cap) => ((rate) => cap / rate)(4) + rate)(2, 16)`,
++			want:       6.0,
++		},
++		{
++			name:       "definition_scope_wins_over_calling_scope",
++			expression: `((rate) => ((use) => ((rate) => use(5))(9))((value) => rate * value))(2)`,
++			want:       10.0,
++		},
++		{
++			name:       "parameter_shadows_a_registered_constant",
++			expression: `((fee) => fee - rebate)(3)`,
++			input:      map[string]interface{}{"rebate": 1.0},
++			extensions: []gval.Language{gval.Constant("fee", 7.0)},
++			want:       2.0,
++		},
++		{
++			name:       "function_parameter_shadows_a_registered_helper",
++			expression: `((format) => format("critical"))((label) => label + "!")`,
++			extensions: []gval.Language{gval.Function("format", func(value string) string {
++				return "registered:" + value
++			})},
++			want: "critical!",
++		},
++		{
++			name:       "free_name_reads_the_input_struct",
++			expression: `((amount) => amount + Limits.Extra)(4)`,
++			input:      struct{ Limits struct{ Extra float64 } }{Limits: struct{ Extra float64 }{Extra: 7}},
++			want:       11.0,
++		},
++		{
++			name:       "free_name_uses_the_language_variable_selector",
++			expression: `((suffix) => domain.region + suffix)("/west")`,
++			input:      "alerts",
++			extensions: []gval.Language{gval.VariableSelector(func(path gval.Evaluables) gval.Evaluable {
++				return func(ctx context.Context, input interface{}) (interface{}, error) {
++					prefix, ok := input.(string)
++					if !ok {
++						return nil, fmt.Errorf("unexpected selector input %T", input)
++					}
++					keys, err := path.EvalStrings(ctx, input)
++					if err != nil {
++						return nil, err
++					}
++					return prefix + "/" + strings.Join(keys, "/"), nil
++				}
++			})},
++			want: "alerts/domain/region/west",
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got, err := gval.Evaluate(tt.expression, tt.input, tt.extensions...)
++			if err != nil || got != tt.want {
++				t.Fatalf("%s returned %v (%T) with error %v, want %v", tt.expression, got, got, err, tt.want)
++			}
++		})
++	}
++}
++
++func TestRuleFunctionKeepsDefinitionInputAndUsesCallSiteArguments(t *testing.T) {
++	rule, err := gval.Evaluate(`(amount) => amount + bonus`, map[string]interface{}{"bonus": 3.0})
++	if err != nil {
++		t.Fatalf("creating the rule function failed with %v", err)
++	}
++	got, err := gval.Evaluate(`rule(amount + bonus)`, map[string]interface{}{
++		"rule": rule, "amount": 4.0, "bonus": 100.0,
++	})
++	if err != nil || got != 107.0 {
++		t.Fatalf("call with a new input returned %v with error %v, want 107", got, err)
++	}
++}
++
++func TestRuleFunctionRejectsInvalidCalls(t *testing.T) {
++	tests := []struct {
++		name, expression string
++	}{
++		{"missing_argument", `rule()`},
++		{"extra_argument", `rule(2, 3)`},
++		{"calling_a_non_function_result", `rule(2)(3)`},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			rule, err := gval.Evaluate(`(amount) => amount * 2`, nil)
++			if err != nil {
++				t.Fatalf("creating the rule function failed with %v", err)
++			}
++			call, err := gval.Full().NewEvaluable(tt.expression)
++			if err != nil {
++				t.Fatalf("compiling %s with a dynamic callee failed with %v", tt.expression, err)
++			}
++			got, err := call(context.Background(), map[string]interface{}{"rule": rule})
++			if err == nil {
++				t.Fatalf("%s returned %v without an evaluation error", tt.expression, got)
++			}
++		})
++	}
++}
+diff --git a/tests/rulefunctions/capture_test.go b/tests/rulefunctions/capture_test.go
+new file mode 100644
+index 0000000..151cb9c
+--- /dev/null
++++ b/tests/rulefunctions/capture_test.go
+@@ -0,0 +1,203 @@
++package rulefunctions_test
++
++import (
++	"context"
++	"fmt"
++	"testing"
++
++	"github.com/PaesslerAG/gval"
++)
++
++func TestSavedNestedRuleCallbacksSurviveReevaluation(t *testing.T) {
++	saved := make(map[string]func(float64) (float64, error))
++	keep := gval.Function("keep", func(name string, rule func(float64) (float64, error)) {
++		saved[name] = rule
++	})
++	eval, err := gval.Full(keep).NewEvaluable(`keep(name, ((x) => (y) => x + y + bonus)(seed))`)
++	if err != nil {
++		t.Fatalf("compiling the rule failed with %v", err)
++	}
++	runs := []struct {
++		name        string
++		seed, bonus float64
++	}{
++		{name: "first", seed: 2, bonus: 3},
++		{name: "second", seed: 10, bonus: 30},
++	}
++	for _, run := range runs {
++		_, err := eval(context.Background(), map[string]interface{}{
++			"name": run.name, "seed": run.seed, "bonus": run.bonus,
++		})
++		if err != nil {
++			t.Fatalf("evaluation %q failed with %v", run.name, err)
++		}
++	}
++	const reading = 4.0
++	for _, run := range runs {
++		callback := saved[run.name]
++		if callback == nil {
++			t.Fatalf("no callback saved for %q", run.name)
++		}
++		want := run.seed + reading + run.bonus
++		got, err := callback(reading)
++		if err != nil || got != want {
++			t.Fatalf("saved callback %q returned %v with error %v, want %v", run.name, got, err, want)
++		}
++	}
++}
++
++func TestRuleFactoryKeepsSeparateBindingsForEachCall(t *testing.T) {
++	type readings struct{ earlier, later float64 }
++	measure := gval.Function("measure", func(earlier, later func(float64) (float64, error)) (readings, error) {
++		second, err := later(4)
++		if err != nil {
++			return readings{}, err
++		}
++		first, err := earlier(3)
++		return readings{earlier: first, later: second}, err
++	})
++	got, err := gval.Evaluate(`((factory) => measure(factory(2), factory(7)))((scale) => (n) => scale * n + offset)`,
++		map[string]interface{}{"offset": 1.0}, measure)
++	want := readings{earlier: 7, later: 29}
++	if err != nil || got != want {
++		t.Fatalf("callbacks from one factory returned %v with error %v, want %+v", got, err, want)
++	}
++}
++
++type offsetKey struct{}
++
++func contextWithOffset(offset float64) context.Context {
++	return context.WithValue(context.Background(), offsetKey{}, offset)
++}
++
++type contextSensor struct{ baseline float64 }
++
++func (s contextSensor) SelectGVal(ctx context.Context, key string) (interface{}, error) {
++	if key != "adjustment" {
++		return nil, fmt.Errorf("unknown key %q", key)
++	}
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	offset, ok := ctx.Value(offsetKey{}).(float64)
++	if !ok {
++		return nil, fmt.Errorf("missing sensor offset in evaluation context")
++	}
++	return s.baseline + offset, nil
++}
++
++func makeContextRule(t *testing.T) interface{} {
++	t.Helper()
++	rule, err := gval.EvaluateWithContext(contextWithOffset(10), `(n) => n + sensor.adjustment`,
++		map[string]interface{}{"sensor": contextSensor{baseline: 3}})
++	if err != nil {
++		t.Fatalf("creating the rule function failed with %v", err)
++	}
++	return rule
++}
++
++func TestSavedRuleCallbacksUseTheirOwnPassingEvaluationContext(t *testing.T) {
++	rule := makeContextRule(t)
++	saved := make(map[string]func(float64) (float64, error))
++	keep := gval.Function("keep", func(name string, rule func(float64) (float64, error)) {
++		saved[name] = rule
++	})
++	pass, err := gval.Full(keep).NewEvaluable(`keep(name, rule)`)
++	if err != nil {
++		t.Fatalf("compiling the passing rule failed with %v", err)
++	}
++	passes := []struct {
++		name   string
++		offset float64
++	}{
++		{name: "first", offset: 20},
++		{name: "second", offset: 40},
++	}
++	for _, next := range passes {
++		_, err := pass(contextWithOffset(next.offset), map[string]interface{}{
++			"name": next.name, "rule": rule, "sensor": contextSensor{baseline: 100},
++		})
++		if err != nil {
++			t.Fatalf("passing the rule for %q failed with %v", next.name, err)
++		}
++	}
++	for _, next := range passes {
++		callback := saved[next.name]
++		if callback == nil {
++			t.Fatalf("no callback saved for %q", next.name)
++		}
++		want := 4 + 3 + next.offset
++		got, err := callback(4)
++		if err != nil || got != want {
++			t.Fatalf("callback %q returned %v with error %v, want %v", next.name, got, err, want)
++		}
++	}
++}
++
++type contextCallbackStore struct {
++	rule func(context.Context, float64) (float64, error)
++}
++
++func (s *contextCallbackStore) Keep(rule func(context.Context, float64) (float64, error)) {
++	s.rule = rule
++}
++
++func passRuleToContextCallbackMethod(t *testing.T) func(context.Context, float64) (float64, error) {
++	t.Helper()
++	rule := makeContextRule(t)
++	store := &contextCallbackStore{}
++	_, err := gval.EvaluateWithContext(contextWithOffset(20), `store.Keep(rule)`, map[string]interface{}{
++		"store": store, "rule": rule, "sensor": contextSensor{baseline: 100},
++	})
++	if err != nil || store.rule == nil {
++		t.Fatalf("saving the callback through the method failed with %v", err)
++	}
++	return store.rule
++}
++
++func TestRuleCallbackUsesTheContextSuppliedByGoOnEachCall(t *testing.T) {
++	callback := passRuleToContextCallbackMethod(t)
++	for _, offset := range []float64{30, 50} {
++		want := 4 + 3 + offset
++		got, err := callback(contextWithOffset(offset), 4)
++		if err != nil || got != want {
++			t.Fatalf("callback with context offset %v returned %v with error %v, want %v", offset, got, err, want)
++		}
++	}
++}
++
++func TestRuleCallbackObservesCancellationOfTheContextSuppliedByGo(t *testing.T) {
++	callback := passRuleToContextCallbackMethod(t)
++	live := contextWithOffset(30)
++	if got, err := callback(live, 4); err != nil || got != 37 {
++		t.Fatalf("callback with live context returned %v with error %v, want 37", got, err)
++	}
++	canceled, cancel := context.WithCancel(live)
++	cancel()
++	if got, err := callback(canceled, 4); err == nil {
++		t.Fatalf("callback with canceled context returned %v without an error", got)
++	}
++}
++
++func TestRuleCallbackTreatsNonLeadingContextAsAnArgument(t *testing.T) {
++	render := gval.Function("render", func(ctx context.Context, reading float64, metadata context.Context) (string, error) {
++		current, ok := ctx.Value(offsetKey{}).(float64)
++		if !ok {
++			return "", fmt.Errorf("missing evaluation offset")
++		}
++		provided, ok := metadata.Value(offsetKey{}).(float64)
++		if !ok {
++			return "", fmt.Errorf("missing offset in metadata")
++		}
++		return fmt.Sprintf("reading %.0f with evaluation offset %.0f and metadata offset %.0f", reading, current, provided), nil
++	})
++	use := func(rule func(float64, context.Context) (string, error)) (string, error) {
++		return rule(4, contextWithOffset(40))
++	}
++	got, err := gval.EvaluateWithContext(contextWithOffset(20), `use((n, metadata) => render(n, metadata))`,
++		map[string]interface{}{"use": use}, render)
++	want := "reading 4 with evaluation offset 20 and metadata offset 40"
++	if err != nil || got != want {
++		t.Fatalf("callback with context as an ordinary argument returned %v with error %v, want %q", got, err, want)
++	}
++}
+diff --git a/tests/rulefunctions/jsonpath_test.go b/tests/rulefunctions/jsonpath_test.go
+new file mode 100644
+index 0000000..1bc9e30
+--- /dev/null
++++ b/tests/rulefunctions/jsonpath_test.go
+@@ -0,0 +1,30 @@
++package rulefunctions_test
++
++import (
++	"testing"
++
++	"github.com/PaesslerAG/gval"
++	"github.com/PaesslerAG/jsonpath"
++)
++
++func TestSavedRuleCallbackUsesJSONPathOnCapturedInput(t *testing.T) {
++	var read func(string) (float64, error)
++	save := gval.Function("save", func(callback func(string) (float64, error)) {
++		read = callback
++	})
++	input := map[string]interface{}{
++		"key":           "retry-delay",
++		"retry-delay":   40.0,
++		"response-time": 125.0,
++	}
++	const expression = `save((key) => $[key])`
++	_, err := gval.Evaluate(expression, input, jsonpath.Language(), save)
++	if err != nil || read == nil {
++		t.Fatalf("saving the callback from %s failed with %v", expression, err)
++	}
++
++	got, err := read("response-time")
++	if err != nil || got != 125 {
++		t.Fatalf("reading response-time through the saved callback returned %v with error %v, want 125", got, err)
++	}
++}
+diff --git a/tests/rulefunctions/operators_test.go b/tests/rulefunctions/operators_test.go
+new file mode 100644
+index 0000000..0e09994
+--- /dev/null
++++ b/tests/rulefunctions/operators_test.go
+@@ -0,0 +1,42 @@
++package rulefunctions_test
++
++import (
++	"context"
++	"fmt"
++	"testing"
++
++	"github.com/PaesslerAG/gval"
++)
++
++func TestRuleFunctionCallsTheResultOfAPostfixOperator(t *testing.T) {
++	last := gval.PostfixOperator("§", func(_ context.Context, _ *gval.Parser, operand gval.Evaluable) (gval.Evaluable, error) {
++		return func(ctx context.Context, input interface{}) (interface{}, error) {
++			value, err := operand(ctx, input)
++			if err != nil {
++				return nil, err
++			}
++			rules, ok := value.([]interface{})
++			if !ok || len(rules) == 0 {
++				return nil, fmt.Errorf("expected a nonempty list of rules, got %T", value)
++			}
++			return rules[len(rules)-1], nil
++		}, nil
++	})
++	const expression = `[(n) => n - offset, (n) => n + offset]§(4)`
++	got, err := gval.Evaluate(expression, map[string]interface{}{"offset": 3.0}, last)
++	if err != nil || got != 7.0 {
++		t.Fatalf("%s returned %v with error %v, want 7", expression, got, err)
++	}
++}
++
++func TestRuleFunctionCallAsCustomInfixOperand(t *testing.T) {
++	interval := gval.InfixNumberOperator("..", func(low, high float64) (interface{}, error) {
++		return [2]float64{low, high}, nil
++	})
++	const expression = `((n) => n * scale)(2) .. 9`
++	got, err := gval.Evaluate(expression, map[string]interface{}{"scale": 2.0}, interval)
++	want := [2]float64{4, 9}
++	if err != nil || got != want {
++		t.Fatalf("%s returned %v with error %v, want %v", expression, got, err, want)
++	}
++}

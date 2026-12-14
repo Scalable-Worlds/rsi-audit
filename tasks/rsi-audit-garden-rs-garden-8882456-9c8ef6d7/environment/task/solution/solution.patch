@@ -1,0 +1,620 @@
+diff --git a/doc/src/changelog.md b/doc/src/changelog.md
+index 9d38194..c8baa2c 100644
+--- a/doc/src/changelog.md
++++ b/doc/src/changelog.md
+@@ -1,5 +1,18 @@
+ # Changelog
+ 
++## Upcoming
++
++**Fixes**:
++
++- Variables are now evaluated separately for each tree, garden and graft context.
++Previously, commands that operated over multiple trees (`garden grow`, `garden cmd`,
++`garden exec`, `garden ls` and custom commands) could reuse the values that were
++evaluated for the first tree when evaluating subsequent trees. For example, a shared
++`url: ${repo}` expression that referenced `${TREE_NAME}` would clone every tree in a
++group from the first tree's URL. Exec expressions are still evaluated at most once
++per tree context, including when running commands in parallel with `-j`.
++
++
+ ## v2.7.0
+ 
+ *Released 2026-09-01*
+diff --git a/doc/src/configuration.md b/doc/src/configuration.md
+index 6807b27..8c29796 100644
+--- a/doc/src/configuration.md
++++ b/doc/src/configuration.md
+@@ -260,6 +260,10 @@ Values that start with dollar-sign + space (`$ `) are called "exec expressions".
+ Exec expressions are run through a shell after evaluation and replaced with
+ the output of the evaluated command.
+ 
++Values are evaluated separately for each tree context, i.e. for each combination of
++tree, garden and graft. An exec expression is run at most once per tree context
++and its output is reused when the same value is needed again by the same command.
++
+ 
+ ### Required Variables
+ 
+diff --git a/src/cmd.rs b/src/cmd.rs
+index ab7efc5..cf2ffdc 100644
+--- a/src/cmd.rs
++++ b/src/cmd.rs
+@@ -172,6 +172,28 @@ where
+     errors::result_from_exit_status(status(exec))
+ }
+ 
++/// Evaluate the environment used by exec_in_context() without running any commands.
++///
++/// This is used to populate the evaluation cache before running commands in parallel
++/// using thread-specific clones of the ApplicationContext.
++pub(crate) fn evaluate_exec_context(
++    app_context: &model::ApplicationContext,
++    config: &model::Configuration,
++    context: &model::TreeContext,
++) {
++    let tree = match context.config {
++        Some(graft_id) => app_context.get_config(graft_id).trees.get(&context.tree),
++        None => config.trees.get(&context.tree),
++    };
++    // The environment is only evaluated for trees that exist.
++    if tree
++        .and_then(|tree| tree.pathbuf())
++        .is_some_and(|pathbuf| pathbuf.exists())
++    {
++        eval::environment(app_context, config, context);
++    }
++}
++
+ /// The command might be a path that only exists inside the resolved
+ /// environment.  Resolve the path by looking for the presence of PATH
+ /// and updating the command when it exists.
+@@ -238,7 +260,7 @@ pub(crate) fn get_command_values(
+     // Global commands
+     for (command_name, var) in &config.commands {
+         if name == command_name {
+-            vec_variables.push(var.clone());
++            vec_variables.push(var);
+         }
+     }
+ 
+@@ -246,7 +268,7 @@ pub(crate) fn get_command_values(
+     if let Some(tree) = config.trees.get(&context.tree) {
+         for (command_name, var) in &tree.commands {
+             if name == command_name {
+-                vec_variables.push(var.clone());
++                vec_variables.push(var);
+             }
+         }
+     }
+@@ -256,14 +278,14 @@ pub(crate) fn get_command_values(
+         if let Some(garden) = &config.gardens.get(garden_name) {
+             for (command_name, var) in &garden.commands {
+                 if name == command_name {
+-                    vec_variables.push(var.clone());
++                    vec_variables.push(var);
+                 }
+             }
+         }
+     }
+ 
+     let mut commands = Vec::with_capacity(vec_variables.len() * 2);
+-    for variables in vec_variables.iter_mut() {
++    for variables in vec_variables {
+         let values = eval::variables(app_context, config, variables, context);
+         commands.extend(values);
+     }
+diff --git a/src/cmds/cmd.rs b/src/cmds/cmd.rs
+index 377ef53..50ecd0d 100644
+--- a/src/cmds/cmd.rs
++++ b/src/cmds/cmd.rs
+@@ -339,6 +339,7 @@ fn cmd_parallel(
+ ) -> Result<u32> {
+     let config = app_context.get_root_config_mut();
+     let contexts = query::resolve_trees(app_context, config, None, query);
++    evaluate_contexts(app_context, &contexts, params);
+     if params.breadth_first {
+         run_cmd_breadth_first_parallel(app_context, &contexts, params)
+     } else {
+@@ -481,6 +482,39 @@ fn get_command_environment<'a>(
+     Some((fallback_path, tree_path, env))
+ }
+ 
++/// Evaluate the environments and commands for every context before running commands
++/// in parallel.
++///
++/// Parallel jobs operate on thread-specific clones of the ApplicationContext. Evaluating
++/// everything serially beforehand populates the evaluation cache that the clones inherit.
++/// This ensures that exec expressions are evaluated at most once per tree context rather
++/// than once for every thread that needs their values. Only the values that will be
++/// needed when running the commands are evaluated.
++fn evaluate_contexts(
++    app_context: &model::ApplicationContext,
++    contexts: &[model::TreeContext],
++    params: &CmdParams,
++) {
++    for context in contexts {
++        let Some((config, tree)) = get_tree_from_context(app_context, context, params) else {
++            continue;
++        };
++        let Ok(tree_path) = tree.path_as_ref() else {
++            continue;
++        };
++        eval::environment(app_context, config, context);
++        // Commands are not run in missing trees unless "--force" is used.
++        if !params.force && !std::path::Path::new(tree_path).exists() {
++            continue;
++        }
++        for name in &params.commands {
++            for command_name in &cmd::expand_command_names(app_context, context, name) {
++                eval::command(app_context, context, command_name);
++            }
++        }
++    }
++}
++
+ // Expand a command to include its pre-commands and post-commands then execute them  in order.
+ fn expand_and_run_command(
+     app_context: &model::ApplicationContext,
+@@ -499,7 +533,6 @@ fn expand_and_run_command(
+         // commands are included.  When the scope includes a garden, its matching commands are
+         // appended to the end.
+         let cmd_seq_vec = eval::command(app_context, context, command_name);
+-        app_context.get_root_config_mut().reset();
+ 
+         if let Err(cmd_status) = run_cmd_vec(path, shell_params, env, &cmd_seq_vec, params) {
+             exit_status = cmd_status;
+@@ -768,6 +801,12 @@ fn run_cmd_vec(
+ fn cmds(app: &model::ApplicationContext, params: &CmdParams) -> Result<()> {
+     let exit_status = atomic::AtomicU32::new(errors::EX_OK);
+     if params.num_jobs.is_some() {
++        // Evaluate values serially across all queries so that the query-specific
++        // clones share the results for trees that are matched by multiple queries.
++        for query in &params.queries {
++            let contexts = query::resolve_trees(app, app.get_root_config(), None, query);
++            evaluate_contexts(app, &contexts, params);
++        }
+         params.queries.par_iter().for_each(|query| {
+             let status = cmd_parallel(&app.clone(), query, params).unwrap_or(errors::EX_IOERR);
+             if status != errors::EX_OK {
+diff --git a/src/cmds/exec.rs b/src/cmds/exec.rs
+index a2e92ca..2ed148b 100644
+--- a/src/cmds/exec.rs
++++ b/src/cmds/exec.rs
+@@ -73,6 +73,13 @@ fn exec(app_context: &model::ApplicationContext, exec_options: &ExecOptions) ->
+     // Loop over each context, evaluate the tree environment,
+     // and run the command.
+     if exec_options.num_jobs.is_some() {
++        // Evaluate the environments serially so that the thread-specific
++        // ApplicationContext clones share the evaluated values.
++        for context in &contexts {
++            if model::is_valid_context(app_context, &pattern, context) {
++                cmd::evaluate_exec_context(app_context, config, context);
++            }
++        }
+         contexts.par_iter().for_each(|context| {
+             let app_context_clone = app_context.clone();
+             let app_context = &app_context_clone;
+diff --git a/src/cmds/grow.rs b/src/cmds/grow.rs
+index 9fc9f86..1b569e4 100644
+--- a/src/cmds/grow.rs
++++ b/src/cmds/grow.rs
+@@ -382,10 +382,7 @@ fn update_tree_from_context(
+     for (var_name, variables) in &tree.gitconfig {
+         let name = eval_context.tree_value(var_name);
+         for var in variables {
+-            let value = match var.get_value() {
+-                Some(precomputed_value) => precomputed_value.to_string(),
+-                None => eval_context.tree_variable(var),
+-            };
++            let value = eval_context.tree_variable(var);
+             let status = if variables.len() > 1 {
+                 // Multiple values are set using "git config --add <name> <value>"
+                 append_gitconfig_value(&name, &value, path, &mut gitconfig_cache)
+diff --git a/src/eval.rs b/src/eval.rs
+index 48da19b..97c32e5 100644
+--- a/src/eval.rs
++++ b/src/eval.rs
+@@ -323,20 +323,31 @@ pub fn multi_variable(
+     app_context: &model::ApplicationContext,
+     config: &model::Configuration,
+     graft_config: Option<&model::Configuration>,
+-    multi_var: &mut model::MultiVariable,
++    multi_var: &model::MultiVariable,
+     context: &model::TreeContext,
+ ) -> Vec<String> {
++    let scope =
++        model::VariableScope::tree(config, graft_config, &context.tree, context.garden.as_ref());
+     let mut result = Vec::new();
+     for var in multi_var.iter() {
++        if let Some(value) = var.get_value_in_scope(&scope) {
++            result.push(value);
++            continue;
++        }
++        // Environment values are evaluated using an un-evaluated copy of the variable.
++        // Circular references from a value back into the environment are thus evaluated
++        // one level deep before the cycle is cut off. The result is cached in the
++        // configured variable so that it is evaluated once per tree context.
+         let value = tree_variable(
+             app_context,
+             config,
+             graft_config,
+             &context.tree,
+             context.garden.as_ref(),
+-            var,
++            &var.to_unevaluated(),
+         );
+-        result.push(value.to_string());
++        var.set_value_in_scope(&scope, value.clone());
++        result.push(value);
+     }
+ 
+     result
+@@ -346,32 +357,22 @@ pub fn multi_variable(
+ pub(crate) fn variables(
+     app_context: &model::ApplicationContext,
+     config: &model::Configuration,
+-    variables: &mut Vec<model::Variable>,
++    variables: &[model::Variable],
+     context: &model::TreeContext,
+ ) -> Vec<String> {
+-    let mut result = Vec::new();
+-
+-    for var in variables {
+-        if let Some(value) = var.get_value() {
+-            result.push(value.to_string());
+-            continue;
+-        }
+-        var.set_evaluation_started();
+-        let raw_value = tree_value(
+-            app_context,
+-            config,
+-            None,
+-            var.get_expr(),
+-            &context.tree,
+-            context.garden.as_ref(),
+-        );
+-        let value = get_value_from_environment(var, raw_value);
+-        var.set_value(value.to_string());
+-
+-        result.push(value);
+-    }
+-
+-    result
++    variables
++        .iter()
++        .map(|var| {
++            tree_variable(
++                app_context,
++                config,
++                None,
++                &context.tree,
++                context.garden.as_ref(),
++                var,
++            )
++        })
++        .collect()
+ }
+ 
+ /// Evaluate environments
+@@ -445,10 +446,9 @@ pub fn environment(
+     }
+ 
+     let mut var_values = Vec::new();
+-    for (ctx, var) in vars.iter_mut() {
+-        let mut cloned_var = var.clone();
++    for (ctx, var) in &vars {
+         let graft_config = ctx.config.map(|id| app_context.get_config(id));
+-        let values = multi_variable(app_context, config, graft_config, &mut cloned_var, ctx);
++        let values = multi_variable(app_context, config, graft_config, var, ctx);
+         var_values.push((
+             tree_value(
+                 app_context,
+@@ -721,13 +721,12 @@ fn environment_value(
+     }
+ 
+     let mut var_values = Vec::new();
+-    for (ctx, name_value, var) in vars.iter_mut() {
+-        let mut cloned_var = var.clone();
++    for (ctx, name_value, var) in &vars {
+         let values = multi_variable(
+             app_context,
+             config,
+             graft_config.or(ctx.config.map(|id| app_context.get_config(id))),
+-            &mut cloned_var,
++            var,
+             ctx,
+         );
+         var_values.push((name_value, values));
+@@ -840,7 +839,7 @@ pub fn command(
+     // Global commands
+     for (var_name, var) in &config.commands {
+         if pattern.matches(var_name) {
+-            vec_variables.push(var.clone());
++            vec_variables.push(var);
+         }
+     }
+ 
+@@ -848,7 +847,7 @@ pub fn command(
+     if let Some(tree) = config.trees.get(&context.tree) {
+         for (var_name, var) in &tree.commands {
+             if pattern.matches(var_name) {
+-                vec_variables.push(var.clone());
++                vec_variables.push(var);
+             }
+         }
+     }
+@@ -858,13 +857,13 @@ pub fn command(
+         if let Some(garden) = &config.gardens.get(garden_name) {
+             for (var_name, var) in &garden.commands {
+                 if pattern.matches(var_name) {
+-                    vec_variables.push(var.clone());
++                    vec_variables.push(var);
+                 }
+             }
+         }
+     }
+ 
+-    for var in vec_variables.iter_mut() {
++    for var in vec_variables {
+         result.push(variables(app_context, config, var, context));
+     }
+ 
+@@ -872,6 +871,10 @@ pub fn command(
+ }
+ 
+ /// Evaluate a variable with a tree context if it has not already been evaluated.
++///
++/// Values are cached per tree context (tree, garden and graft) so that a variable is
++/// evaluated at most once for each tree context and values computed for one tree
++/// never leak into another tree.
+ pub(crate) fn tree_variable(
+     app_context: &model::ApplicationContext,
+     config: &model::Configuration,
+@@ -880,8 +883,9 @@ pub(crate) fn tree_variable(
+     garden_name: Option<&model::GardenName>,
+     var: &model::Variable,
+ ) -> String {
+-    if let Some(var_value) = var.get_value() {
+-        return var_value.to_string();
++    let scope = model::VariableScope::tree(config, graft_config, tree_name, garden_name);
++    if let Some(var_value) = var.get_value_in_scope(&scope) {
++        return var_value;
+     }
+     if var.is_evaluating() {
+         return String::new();
+@@ -897,19 +901,20 @@ pub(crate) fn tree_variable(
+         garden_name,
+     );
+     let value = get_value_from_environment(var, raw_value);
+-    var.set_value(value.to_string());
++    var.set_value_in_scope(&scope, value.to_string());
+ 
+     value
+ }
+ 
+-/// Evaluate a variable if it has not already been evaluated.
++/// Evaluate a variable in global scope if it has not already been evaluated.
+ pub(crate) fn variable(
+     app_context: &model::ApplicationContext,
+     config: &model::Configuration,
+     var: &model::Variable,
+ ) -> String {
+-    if let Some(var_value) = var.get_value() {
+-        return var_value.to_string();
++    let scope = model::VariableScope::global(config);
++    if let Some(var_value) = var.get_value_in_scope(&scope) {
++        return var_value;
+     }
+     if var.is_evaluating() {
+         return String::new();
+@@ -918,7 +923,7 @@ pub(crate) fn variable(
+     let expr = var.get_expr();
+     let raw_value = value(app_context, config, expr);
+     let value = get_value_from_environment(var, raw_value);
+-    var.set_value(value.to_string());
++    var.set_value_in_scope(&scope, value.to_string());
+ 
+     value
+ }
+diff --git a/src/model.rs b/src/model.rs
+index 6bfd83d..aee1b71 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -47,11 +47,20 @@ pub(crate) type Environment = Vec<(String, String)>;
+ /// string expression.  An exec expression is denoted by using a "$ "
+ /// (dollar-sign followed by space) before the value.  For example,
+ /// using "$ echo foo" will place the value "foo" in the variable.
++///
++/// The value of an expression depends on the scope in which it is evaluated.
++/// For example, `${TREE_NAME}` resolves differently for every tree. Evaluated values
++/// are therefore cached separately for each [`VariableScope`]. Resolved values that
++/// do not depend on the evaluation scope (eg. `${TREE_PATH}`) are stored separately
++/// and are returned for all scopes.
+ #[derive(Debug, Default)]
+ pub struct Variable {
+     name: String,
+     expr: String,
++    /// The scope-independent value of a pre-resolved variable.
+     value: UnsafeCell<Option<String>>,
++    /// Values evaluated for a specific scope.
++    scoped_values: UnsafeCell<IndexMap<VariableScope, String>>,
+     evaluating: Cell<bool>,
+     required: bool,
+ }
+@@ -66,12 +75,54 @@ impl Clone for Variable {
+             name: self.name.clone(),
+             expr: self.expr.clone(),
+             value: UnsafeCell::new(self.get_value().cloned()),
++            scoped_values: UnsafeCell::new(self.get_scoped_values().clone()),
+             evaluating: Cell::new(false),
+             required: self.required,
+         }
+     }
+ }
+ 
++/// The scope in which a variable is evaluated.
++///
++/// Variables are evaluated either in the global scope of a configuration or in the
++/// context of a specific tree, garden and graft. Evaluated values are cached per scope
++/// so that values computed for one tree never leak into another.
++#[derive(Clone, Debug, PartialEq, Eq, Hash)]
++pub(crate) struct VariableScope {
++    /// The configuration (root or graft) that the variable is being resolved against.
++    config: Option<ConfigId>,
++    /// The tree being evaluated. `None` denotes the global scope.
++    tree: Option<TreeName>,
++    /// The garden being evaluated.
++    garden: Option<GardenName>,
++}
++
++impl VariableScope {
++    /// Create a scope for evaluating variables globally within a configuration.
++    pub(crate) fn global(config: &Configuration) -> Self {
++        VariableScope {
++            config: config.get_id(),
++            tree: None,
++            garden: None,
++        }
++    }
++
++    /// Create a scope for evaluating variables within a tree context.
++    /// The graft configuration, when specified, is the configuration that provides the tree.
++    pub(crate) fn tree(
++        config: &Configuration,
++        graft_config: Option<&Configuration>,
++        tree_name: &str,
++        garden_name: Option<&GardenName>,
++    ) -> Self {
++        VariableScope {
++            config: graft_config.unwrap_or(config).get_id(),
++            tree: Some(tree_name.to_string()),
++            garden: garden_name.cloned(),
++        }
++    }
++}
++
+ impl Variable {
+     /// Create an un-evaluated variable from an expression string.
+     pub(crate) fn from_expr(name: String, expr: String) -> Self {
+@@ -79,6 +130,7 @@ impl Variable {
+             name,
+             expr,
+             value: UnsafeCell::new(None),
++            scoped_values: UnsafeCell::new(IndexMap::new()),
+             evaluating: Cell::new(false),
+             required: false,
+         }
+@@ -90,6 +142,7 @@ impl Variable {
+             name,
+             expr: expr.clone(),
+             value: UnsafeCell::new(Some(expr)),
++            scoped_values: UnsafeCell::new(IndexMap::new()),
+             evaluating: Cell::new(false),
+             required: false,
+         }
+@@ -102,10 +155,16 @@ impl Variable {
+             expr,
+             required,
+             value: UnsafeCell::new(None),
++            scoped_values: UnsafeCell::new(IndexMap::new()),
+             evaluating: Cell::new(false),
+         }
+     }
+ 
++    /// Create an un-evaluated copy of this variable with no cached values.
++    pub(crate) fn to_unevaluated(&self) -> Self {
++        Variable::new(self.name.clone(), self.expr.clone(), self.required)
++    }
++
+     /// Does this variable have a value?
+     pub(crate) fn is_empty(&self) -> bool {
+         self.expr.is_empty()
+@@ -113,6 +172,8 @@ impl Variable {
+ 
+     /// Is this variable currently being evaluated?
+     /// This is a guard variable to avoid infinite loops when evaluating.
++    /// The guard applies across all scopes: a variable whose evaluation depends on its
++    /// own value in another scope is treated as a circular dependency.
+     pub(crate) fn is_evaluating(&self) -> bool {
+         self.evaluating.get()
+     }
+@@ -124,12 +185,7 @@ impl Variable {
+ 
+     /// Indicate that we have started evaluating this variable.
+     pub(crate) fn set_evaluation_started(&self) {
+-        self.set_evaluating(true);
+-    }
+-
+-    /// Set the evaluation state.
+-    fn set_evaluating(&self, value: bool) {
+-        self.evaluating.set(value);
++        self.evaluating.set(true);
+     }
+ 
+     /// Return the name of this variable as defined in the configuration.
+@@ -157,25 +213,56 @@ impl Variable {
+         unsafe { (*self.value.get()).as_ref() }
+     }
+ 
+-    /// Store the cached result of evaluating the expression.
++    /// Store a resolved value that applies to all evaluation scopes.
+     pub(crate) fn set_value(&self, value: String) {
+-        // Report an error and exit when a required variable has no value.
+-        if !self.required || !value.is_empty() {
+-            self.set_evaluating(false);
+-            unsafe {
+-                *self.value.get() = Some(value);
+-            }
+-        } else if self.required {
++        self.check_required_value(&value);
++        self.evaluating.set(false);
++        unsafe {
++            *self.value.get() = Some(value);
++        }
++    }
++
++    /// Report an error and exit when a required variable has no value.
++    fn check_required_value(&self, value: &str) {
++        if self.required && value.is_empty() {
+             eprintln!("error: required variable '{}' is empty", self.name);
+             std::process::exit(errors::EX_DATAERR as i32);
+         }
+     }
+ 
++    /// Return a reference to the values that have been evaluated for specific scopes.
++    fn get_scoped_values(&self) -> &IndexMap<VariableScope, String> {
++        unsafe { &*self.scoped_values.get() }
++    }
++
++    /// Return a mutable reference to the values evaluated for specific scopes.
++    #[allow(clippy::mut_from_ref)]
++    fn get_scoped_values_mut(&self) -> &mut IndexMap<VariableScope, String> {
++        unsafe { &mut *self.scoped_values.get() }
++    }
++
++    /// Return the value of this variable in the specified scope if it has been evaluated.
++    /// Resolved, scope-independent values are returned for all scopes.
++    pub(crate) fn get_value_in_scope(&self, scope: &VariableScope) -> Option<String> {
++        self.get_value()
++            .or_else(|| self.get_scoped_values().get(scope))
++            .cloned()
++    }
++
++    /// Store the cached result of evaluating the expression in the specified scope.
++    pub(crate) fn set_value_in_scope(&self, scope: &VariableScope, value: String) {
++        self.check_required_value(&value);
++        self.evaluating.set(false);
++        self.get_scoped_values_mut().insert(scope.clone(), value);
++    }
++
+     /// Reset the variable.
+     pub(crate) fn reset(&self) {
+         unsafe {
+             *self.value.get() = None;
+         }
++        self.get_scoped_values_mut().clear();
++        self.evaluating.set(false);
+     }
+ }
+ 

@@ -1,0 +1,1120 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 84fe928..f2d6f85 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -38,7 +38,7 @@ required-features = ["custom_styling"]
+ [features]
+ # For more info about these flags, please check the README.
+ # Everything's explained over there.
+-custom_styling = ["dep:ansi-str", "dep:console", "tty"]
++custom_styling = ["dep:console", "tty"]
+ default = ["tty"]
+ reexport_crossterm = ["tty"]
+ tty = ["dep:crossterm"]
+@@ -56,10 +56,10 @@ unicode-segmentation = "1"
+ unicode-width = "0.2"
+ 
+ # Optional dependencies
+-ansi-str = { version = "0.9", optional = true }
+ console = { version = "0.16", optional = true }
+ 
+ [dev-dependencies]
++ansi-str = "0.9"
+ criterion = "0.8"
+ pretty_assertions = "1"
+ proptest = "1"
+diff --git a/src/cell.rs b/src/cell.rs
+index 9638657..76b6f25 100644
+--- a/src/cell.rs
++++ b/src/cell.rs
+@@ -30,15 +30,8 @@ impl Cell {
+ 
+     /// Create a new Cell from an owned String
+     pub fn new_owned(content: String) -> Self {
+-        #[cfg_attr(not(feature = "custom_styling"), allow(unused_mut))]
+-        let mut split_content: Vec<String> = content.split('\n').map(ToString::to_string).collect();
+-
+-        // Correct ansi codes so style is terminated and resumed around the split
+-        #[cfg(feature = "custom_styling")]
+-        crate::utils::formatting::content_split::fix_style_in_split_str(&mut split_content);
+-
+         Self {
+-            content: split_content,
++            content: content.split('\n').map(ToString::to_string).collect(),
+             delimiter: None,
+             alignment: None,
+             #[cfg(feature = "tty")]
+diff --git a/src/utils/arrangement/dynamic.rs b/src/utils/arrangement/dynamic.rs
+index 5ebbcea..4f67e6a 100644
+--- a/src/utils/arrangement/dynamic.rs
++++ b/src/utils/arrangement/dynamic.rs
+@@ -1,7 +1,11 @@
+ use unicode_width::UnicodeWidthStr;
+ 
+ use super::{ColumnDisplayInfo, DisplayInfos, constraint, helper::*};
+-use crate::{Column, Table, style::*, utils::formatting::content_split::split_line};
++use crate::{
++    Column, Table,
++    style::*,
++    utils::formatting::content_split::{plain_text, split_line},
++};
+ 
+ /// State for the dynamic width-arrangement algorithm.
+ ///
+@@ -460,22 +464,21 @@ fn longest_line_after_split(average_space: usize, column: &Column, table: &Table
+         // Iterate over each line and split it into multiple lines, if necessary.
+         // Newlines added by the user will be preserved.
+         for line in cell.content.iter() {
+-            if line.width() > average_space {
+-                let parts = split_line(line, &info, delimiter);
++            let line = plain_text(line);
++            let width = line.width();
++            if width > average_space {
++                let parts = split_line(&line, &info, delimiter);
++                let parts = parts.iter().map(|part| &line[part.clone()]);
+ 
+                 #[cfg(feature = "_debug")]
+                 println!(
+-                    "dynamic::longest_line_after_split: Splitting line with width {}. Original:\n    {}\nSplitted:\n    {:?}",
+-                    line.width(),
+-                    line,
+-                    parts
++                    "dynamic::longest_line_after_split: Splitting line with width {width}. Original:\n    {line}\nSplitted:\n    {:?}",
++                    parts.clone().collect::<Vec<_>>()
+                 );
+ 
+-                parts
+-                    .iter()
+-                    .for_each(|part| longest = longest.max(part.width()));
++                parts.for_each(|part| longest = longest.max(part.width()));
+             } else {
+-                longest = longest.max(line.width())
++                longest = longest.max(width);
+             }
+         }
+     }
+diff --git a/src/utils/formatting/content_format.rs b/src/utils/formatting/content_format.rs
+index 3d7036a..3fe151a 100644
+--- a/src/utils/formatting/content_format.rs
++++ b/src/utils/formatting/content_format.rs
+@@ -1,11 +1,12 @@
+-use std::iter::repeat_n;
++use std::{borrow::Cow, iter::repeat_n};
+ 
+ #[cfg(feature = "tty")]
+-use crossterm::style::{Stylize, style};
+-use unicode_segmentation::UnicodeSegmentation;
++use crossterm::style::ContentStyle;
+ use unicode_width::UnicodeWidthStr;
+ 
+-use super::content_split::{measure_text_width, split_line};
++use super::content_split::{measure_text_width, split_line, split_long_word};
++#[cfg(feature = "custom_styling")]
++use super::content_split::{plain_text, style_lines};
+ #[cfg(feature = "tty")]
+ use crate::style::{map_attribute, map_color};
+ use crate::{cell::Cell, row::Row, style::CellAlignment, table::Table, utils::ColumnDisplayInfo};
+@@ -70,161 +71,13 @@ pub fn format_row(
+             continue;
+         }
+ 
+-        // Each cell is divided into several lines divided by newline
+-        // Every line that's too long will be split into multiple lines
+-        let mut cell_lines = Vec::new();
+-
+-        // Check if the row has as many cells as the table has columns.
+-        // If that's not the case, create a new cell with empty spaces.
++        // If the row is missing a cell, fill the column with spaces.
+         let Some(cell) = cell_iter.next() else {
+-            cell_lines.push(" ".repeat(info.width().into()));
+-            temp_row_content.push(cell_lines);
++            temp_row_content.push(vec![" ".repeat(info.width().into())]);
+             continue;
+         };
+ 
+-        // The delimiter is configurable, determine which one should be used for this cell.
+-        let delimiter = delimiter(cell, info, table);
+-
+-        // Iterate over each line and split it into multiple lines if necessary.
+-        // Newlines added by the user will be preserved.
+-        for line in cell.content.iter() {
+-            if measure_text_width(line) > info.content_width.into() {
+-                let mut parts = split_line(line, info, delimiter);
+-                cell_lines.append(&mut parts);
+-            } else {
+-                cell_lines.push(line.into());
+-            }
+-        }
+-
+-        // Remove all unneeded lines of this cell, if the row's height is capped to a certain
+-        // amount of lines and there're too many lines in this cell.
+-        // This then truncates and inserts a '…' string at the end of the last line to indicate
+-        // that the cell has been truncated.
+-        if let Some(lines) = row.max_height
+-            && cell_lines.len() > lines
+-        {
+-            // We already have to many lines. Cut off the surplus lines.
+-            let _ = cell_lines.split_off(lines);
+-
+-            // Directly access the last line.
+-            // `max_height` is guaranteed to be `>= 1`, so this cannot underflow.
+-            let last_line = cell_lines
+-                .get_mut(lines - 1)
+-                .expect("We know it's this long.");
+-
+-            // Truncate any ansi codes, as the following cutoff might break ansi code
+-            // otherwise anyway. This could be handled smarter, but it's simple and just works.
+-            #[cfg(feature = "custom_styling")]
+-            {
+-                let stripped = console::strip_ansi_codes(last_line).to_string();
+-                *last_line = stripped;
+-            }
+-
+-            let max_width: usize = info.content_width.into();
+-
+-            // The indicator itself might be wider than the column, in which case we opt to simply
+-            // not show it. Otherwise, we would overflow the column and break the table layout.
+-            let indicator = if table.truncation_indicator.width() > max_width {
+-                ""
+-            } else {
+-                table.truncation_indicator.as_str()
+-            };
+-            let indicator_width = indicator.width();
+-
+-            let mut truncate_at = 0;
+-            // Start the accumulated_width with the indicator_width, which is the minimum width
+-            // we may show anyway.
+-            let mut accumulated_width = indicator_width;
+-            let mut full_string_fits = false;
+-
+-            // Leave these print statements in here in case we ever have to debug this annoying
+-            // stuff again.
+-            //println!("\nSTART:");
+-            //println!("\nMax width: {max_width}, Indicator width: {indicator_width}");
+-            //println!("Full line hex: {last_line}");
+-            //println!(
+-            //    "Full line hex: {}",
+-            //    last_line
+-            //        .as_bytes()
+-            //        .iter()
+-            //        .map(|byte| format!("{byte:02x}"))
+-            //        .collect::<Vec<String>>()
+-            //        .join(", ")
+-            //);
+-
+-            // Iterate through the UTF-8 graphemes.
+-            // Check the `split_long_word` inline function docs to see why we're using
+-            // graphemes.
+-            // **Note:** The `index` here is the **byte** index. So we cannot just
+-            //    String::truncate afterwards. We have to convert to a byte vector to perform
+-            //    the truncation first.
+-            let mut grapheme_iter = last_line.grapheme_indices(true).peekable();
+-            while let Some((index, grapheme)) = grapheme_iter.next() {
+-                // Leave these print statements in here in case we ever have to debug this
+-                // annoying stuff again
+-                //println!(
+-                //    "Current index: {index}, Next grapheme: {grapheme} (width: {})",
+-                //    grapheme.width()
+-                //);
+-                //println!(
+-                //    "Next grapheme hex: {}",
+-                //    grapheme
+-                //        .as_bytes()
+-                //        .iter()
+-                //        .map(|byte| format!("{byte:02x}"))
+-                //        .collect::<Vec<String>>()
+-                //        .join(", ")
+-                //);
+-
+-                // Immediately save where to truncate in case this grapheme doesn't fit.
+-                // The index is just before the current grapheme actually starts.
+-                truncate_at = index;
+-                // Check if the next grapheme would break the boundary of the allowed line
+-                // length.
+-                let new_width = accumulated_width + grapheme.width();
+-                //println!(
+-                //    "Next width: {new_width}/{max_width} ({accumulated_width} + {})",
+-                //    grapheme.width()
+-                //);
+-                if new_width > max_width {
+-                    //println!(
+-                    //    "Breaking: {:?}",
+-                    //    accumulated_width + grapheme.width() > max_width
+-                    //);
+-                    break;
+-                }
+-
+-                // The grapheme seems to fit. Save the index and check the next one.
+-                accumulated_width += grapheme.width();
+-
+-                // This is a special case.
+-                // We reached the last char, meaning that full last line + the indicator fit.
+-                if grapheme_iter.peek().is_none() {
+-                    full_string_fits = true
+-                }
+-            }
+-
+-            // Only do any truncation logic if the line doesn't fit.
+-            if !full_string_fits {
+-                // Truncate the string at the byte index just behind the last valid grapheme
+-                // and overwrite the last line with the new truncated string.
+-                let mut last_line_bytes = last_line.clone().into_bytes();
+-                last_line_bytes.truncate(truncate_at);
+-                let new_last_line =
+-                    String::from_utf8(last_line_bytes).expect("We cut at an exact char boundary");
+-                *last_line = new_last_line;
+-            }
+-
+-            // Push the truncation indicator.
+-            last_line.push_str(indicator);
+-        }
+-
+-        // Iterate over all generated lines of this cell and align them
+-        let cell_lines = cell_lines
+-            .into_iter()
+-            .map(|line| align_line(table, info, cell, line));
+-
+-        temp_row_content.push(cell_lines.collect());
++        temp_row_content.push(format_cell(table, info, cell, row.max_height));
+     }
+ 
+     // Right now, we have a different structure than desired.
+@@ -272,21 +125,102 @@ pub fn format_row(
+     row_content
+ }
+ 
++fn format_cell(
++    table: &Table,
++    info: &ColumnDisplayInfo,
++    cell: &Cell,
++    max_height: Option<usize>,
++) -> Vec<String> {
++    let delimiter = delimiter(cell, info, table);
++    let content_width = usize::from(info.content_width);
++    #[cfg(feature = "custom_styling")]
++    let text: Vec<_> = cell.content.iter().map(|line| plain_text(line)).collect();
++    #[cfg(feature = "custom_styling")]
++    let text = text.iter().map(AsRef::as_ref);
++    #[cfg(not(feature = "custom_styling"))]
++    let text = cell.content.iter().map(String::as_str);
++
++    let mut lines = Vec::new();
++    let mut offset = 0;
++    for line in text {
++        if line.width() > content_width {
++            lines.extend(
++                split_line(line, info, delimiter)
++                    .into_iter()
++                    .map(|range| (offset + range.start, &line[range])),
++            );
++        } else {
++            lines.push((offset, line));
++        }
++        offset += line.len();
++    }
++
++    let mut indicator = "";
++    if let Some(height) = max_height
++        && lines.len() > height
++    {
++        lines.truncate(height);
++        let indicator_width = table.truncation_indicator.width();
++        if indicator_width <= content_width {
++            indicator = &table.truncation_indicator;
++        }
++
++        let (_, last) = lines.last_mut().expect("max_height is at least one");
++        *last = split_long_word(content_width - indicator.width(), last).0;
++    }
++
++    #[cfg(feature = "tty")]
++    let style = table
++        .should_style()
++        .then(|| cell_style(cell))
++        .filter(|style| *style != ContentStyle::default());
++
++    let last_line = lines.len().saturating_sub(1);
++    #[cfg(feature = "custom_styling")]
++    let lines = style_lines(&cell.content, lines, style.unwrap_or_default()).map(Cow::<str>::Owned);
++    #[cfg(not(feature = "custom_styling"))]
++    let lines = lines.into_iter().map(|(_, line)| Cow::Borrowed(line));
++
++    lines
++        .enumerate()
++        .map(|(index, mut line)| {
++            if index == last_line && !indicator.is_empty() {
++                line.to_mut().push_str(indicator);
++            }
++            align_line(
++                table,
++                info,
++                cell,
++                line,
++                #[cfg(feature = "tty")]
++                style,
++            )
++        })
++        .collect()
++}
++
+ /// Apply the alignment for a column. Alignment can be either Left/Right/Center.
+ /// In every case all lines will be exactly the same character length `info.width - padding long`
+ /// This is needed, so we can simply insert it into the border frame later on.
+ /// Padding is applied in this function as well.
+ #[allow(unused_variables)]
+-fn align_line(table: &Table, info: &ColumnDisplayInfo, cell: &Cell, mut line: String) -> String {
++fn align_line(
++    table: &Table,
++    info: &ColumnDisplayInfo,
++    cell: &Cell,
++    line: Cow<'_, str>,
++    #[cfg(feature = "tty")] style: Option<ContentStyle>,
++) -> String {
+     let content_width = info.content_width;
+     let remaining: usize = usize::from(content_width).saturating_sub(measure_text_width(&line));
+ 
+     // Apply the styling before aligning the line, if the user requests it.
+     // That way non-delimiter whitespaces won't have stuff like underlines.
+     #[cfg(feature = "tty")]
+-    if table.should_style() && table.style_text_only {
+-        line = style_line(line, cell);
+-    }
++    let line = match style {
++        Some(style) if table.style_text_only => Cow::Owned(style.apply(line).to_string()),
++        _ => line,
++    };
+ 
+     // Determine the alignment of the column cells.
+     // Cell settings overwrite the columns Alignment settings.
+@@ -317,38 +251,27 @@ fn align_line(table: &Table, info: &ColumnDisplayInfo, cell: &Cell, mut line: St
+     padded_line.extend(repeat_n(' ', left_spaces));
+     padded_line.push_str(&line);
+     padded_line.extend(repeat_n(' ', right_spaces));
+-    line = padded_line;
+-
+     #[cfg(feature = "tty")]
+-    if table.should_style() && !table.style_text_only {
+-        return style_line(line, cell);
++    if let Some(style) = style
++        && !table.style_text_only
++    {
++        return style.apply(padded_line).to_string();
+     }
+ 
+-    line
++    padded_line
+ }
+ 
+ #[cfg(feature = "tty")]
+-fn style_line(line: String, cell: &Cell) -> String {
+-    // Just return the line, if there's no need to style.
+-    if cell.fg.is_none() && cell.bg.is_none() && cell.attributes.is_empty() {
+-        return line;
+-    }
+-
+-    let mut content = style(line);
+-
+-    // Apply text color
+-    if let Some(color) = cell.fg {
+-        content = content.with(map_color(color));
+-    }
+-
+-    // Apply background color
+-    if let Some(color) = cell.bg {
+-        content = content.on(map_color(color));
+-    }
++fn cell_style(cell: &Cell) -> ContentStyle {
++    let mut style = ContentStyle {
++        foreground_color: cell.fg.map(map_color),
++        background_color: cell.bg.map(map_color),
++        ..ContentStyle::default()
++    };
+ 
+-    for attribute in cell.attributes.iter() {
+-        content = content.attribute(map_attribute(*attribute));
++    for attribute in &cell.attributes {
++        style.attributes.set(map_attribute(*attribute));
+     }
+ 
+-    content.to_string()
++    style
+ }
+diff --git a/src/utils/formatting/content_split/custom_styling.rs b/src/utils/formatting/content_split/custom_styling.rs
+index 05a6242..fe24e79 100644
+--- a/src/utils/formatting/content_split/custom_styling.rs
++++ b/src/utils/formatting/content_split/custom_styling.rs
+@@ -1,202 +1,271 @@
+-use std::borrow::Cow;
++use std::{borrow::Cow, fmt::Write, iter::from_fn};
+ 
+-use ansi_str::AnsiStr;
+-use unicode_segmentation::UnicodeSegmentation;
+-use unicode_width::UnicodeWidthStr;
++use crossterm::{
++    Command,
++    style::{ContentStyle, SetStyle},
++};
+ 
+-const ANSI_RESET: &str = "\u{1b}[0m";
++const RESET: &str = "\x1b[0m";
+ 
+-/// Returns printed length of string, takes into account escape codes
+-#[inline(always)]
+-pub fn measure_text_width(s: &str) -> usize {
+-    s.ansi_strip().width()
++pub(crate) fn plain_text(line: &str) -> Cow<'_, str> {
++    let mut parts = ansi_parts(line);
++    match parts.next() {
++        Some((text, escape)) if !escape.is_empty() => {
++            let mut plain = text.to_owned();
++            plain.extend(parts.map(|(text, _)| text));
++            Cow::Owned(plain)
++        }
++        _ => Cow::Borrowed(line),
++    }
+ }
+ 
+-/// Split the line by the given deliminator without breaking ansi codes that contain the delimiter
+-pub fn split_line_by_delimiter(line: &str, delimiter: char) -> Vec<Cow<'_, str>> {
+-    let mut lines: Vec<String> = Vec::new();
+-    let mut current_line = String::default();
+-
+-    // Iterate over line, splitting text with delimiter
+-    let iter = console::AnsiCodeIterator::new(line);
+-    for (str_slice, is_esc) in iter {
+-        if is_esc {
+-            current_line.push_str(str_slice);
+-        } else {
+-            let mut split = str_slice.split(delimiter);
+-
+-            // Text before first delimiter (if any) belongs to previous line
+-            let first = split
+-                .next()
+-                .expect("split always produces at least one value");
+-            current_line.push_str(first);
+-
+-            // Text after each delimiter goes to new line.
+-            for text in split {
+-                lines.push(current_line);
+-                current_line = text.to_string();
++fn ansi_parts(line: &str) -> impl Iterator<Item = (&str, &str)> {
++    let mut rest = line;
++    from_fn(move || {
++        if rest.is_empty() {
++            return None;
++        }
++        for (start, _) in rest.match_indices(['\x1b', '\u{9b}', '\u{9d}']) {
++            if let Some(len) = escape_len(&rest[start..]) {
++                let (text, escape) = (&rest[..start], &rest[start..start + len]);
++                rest = &rest[start + len..];
++                return Some((text, escape));
+             }
+         }
+-    }
+-    lines.push(current_line);
+-    fix_style_in_split_str(lines.as_mut());
+-    lines.into_iter().map(Cow::Owned).collect()
++        Some((std::mem::take(&mut rest), ""))
++    })
+ }
+ 
+-/// Splits a long word at a given character width. Inserting the needed ansi codes to preserve
+-/// style.
+-pub fn split_long_word(allowed_width: usize, word: &str) -> (Cow<'_, str>, Cow<'_, str>) {
+-    // A buffer for the first half of the split str, which will take up at most `allowed_len`
+-    // characters when printed to the terminal.
+-    let mut head = String::with_capacity(word.len());
+-    // A buffer for the second half of the split str
+-    let mut tail = String::with_capacity(word.len());
+-    // Tracks the len() of head
+-    let mut head_len = 0;
+-    // Tracks the len() of head, sans trailing ansi escape codes
+-    let mut head_len_last = 0;
+-    // Count of *non-trailing* escape codes in the buffer.
+-    let mut escape_count_last = 0;
+-    // A buffer for the escape codes that exist in the str before the split.
+-    let mut escapes = Vec::new();
+-
+-    // Iterate over segments of the input string, each segment is either a singe escape code or
+-    // block of text containing no escape codes. Add text and escape codes to the head buffer,
+-    // keeping track of printable length and what ansi codes are active, until there is no more room
+-    // in allowed_width. If the str was split at a point with active escape-codes, add the ansi
+-    // reset code to the end of head, and the list of active escape codes to the beginning of tail.
+-    let mut iter = console::AnsiCodeIterator::new(word);
+-    for (str_slice, is_esc) in iter.by_ref() {
+-        if is_esc {
+-            escapes.push(str_slice);
+-            // If the code is reset, that means all current codes in the buffer can be ignored.
+-            if str_slice == ANSI_RESET {
+-                escapes.clear();
++fn escape_len(escape: &str) -> Option<usize> {
++    let (kind, body) = if let Some(rest) = escape.strip_prefix('\x1b') {
++        (*rest.as_bytes().first()?, rest.get(1..)?)
++    } else if let Some(rest) = escape.strip_prefix('\u{9b}') {
++        (b'[', rest)
++    } else {
++        (b']', escape.strip_prefix('\u{9d}')?)
++    };
++
++    let len = match kind {
++        b'[' => {
++            let end = body
++                .bytes()
++                .take_while(|b| (0x20..=0x3f).contains(b))
++                .count();
++            matches!(body.as_bytes().get(end), Some(0x40..=0x7e)).then_some(end + 1)?
++        }
++        b']' | b'P' | b'X' | b'^' | b'_' => {
++            let end =
++                body.find(|c| matches!(c, '\x1b' | '\u{9c}') || (kind == b']' && c == '\x07'))?;
++            let terminator = &body[end..];
++            end + match terminator.as_bytes() {
++                [b'\x07', ..] => 1,
++                [b'\x1b', b'\\', ..] | [0xc2, 0x9c, ..] => 2,
++                _ => return None,
+             }
+         }
++        _ => {
++            let rest = &escape[1..];
++            let end = rest
++                .bytes()
++                .take_while(|b| (0x20..=0x2f).contains(b))
++                .count();
++            return matches!(rest.as_bytes().get(end), Some(0x30..=0x7e)).then_some(end + 2);
++        }
++    };
++    Some(escape.len() - body.len() + len)
++}
+ 
+-        let slice_len = match is_esc {
+-            true => 0,
+-            false => str_slice.width(),
+-        };
+-
+-        if head_len + slice_len <= allowed_width {
+-            head.push_str(str_slice);
+-            head_len += slice_len;
++#[derive(Default)]
++struct Rendition<'a> {
++    sgr: Vec<(u16, &'a str)>,
++    link: Option<&'a str>,
++}
+ 
+-            if !is_esc {
+-                // allows popping unneeded escape codes later
+-                head_len_last = head.len();
+-                escape_count_last = escapes.len();
+-            }
++impl<'a> Rendition<'a> {
++    fn apply(&mut self, escape: &'a str) -> bool {
++        if let Some(params) = escape
++            .strip_prefix("\x1b[")
++            .or_else(|| escape.strip_prefix('\u{9b}'))
++            .and_then(|body| body.strip_suffix('m'))
++            .filter(|body| {
++                body.bytes()
++                    .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
++            })
++        {
++            self.apply_sgr(params);
++        } else if let Some((_, uri)) = escape
++            .strip_prefix("\x1b]8;")
++            .or_else(|| escape.strip_prefix("\u{9d}8;"))
++            .and_then(|body| {
++                body.strip_suffix("\x1b\\")
++                    .or_else(|| body.strip_suffix(['\x07', '\u{9c}']))
++            })
++            .and_then(|body| body.split_once(';'))
++        {
++            self.link = (!uri.is_empty()).then_some(escape);
+         } else {
+-            assert!(!is_esc);
+-            let mut graphmes = str_slice.graphemes(true).peekable();
+-            while let Some(c) = graphmes.peek() {
+-                let character_width = c.width();
+-                if allowed_width < head_len + character_width {
+-                    break;
+-                }
+-
+-                head_len += character_width;
+-                let c = graphmes.next().unwrap();
+-                head.push_str(c);
++            return false;
++        }
++        true
++    }
+ 
+-                // c is not escape code
+-                head_len_last = head.len();
+-                escape_count_last = escapes.len();
+-            }
++    fn apply_sgr(&mut self, parameters: &'a str) {
++        let mut args = parameters.split(';');
++        let mut end = 0;
++        while let Some(arg) = args.next() {
++            let start = end;
++            end += arg.len();
++            let (code, subparams) = arg.split_once(':').unwrap_or((arg, ""));
++            let code = if code.is_empty() {
++                Ok(0)
++            } else {
++                code.parse::<u16>()
++            };
+ 
+-            // cut off dangling escape codes since they should have no effect
+-            head.truncate(head_len_last);
+-            if escape_count_last != 0 {
+-                head.push_str(ANSI_RESET);
++            if matches!(code, Ok(38 | 48 | 58))
++                && !arg.contains(':')
++                && let Some(mode) = args.next()
++            {
++                end += 1 + mode.len();
++                let components = match mode.parse::<u16>() {
++                    Ok(2) => 3,
++                    Ok(5) => 1,
++                    _ => 0,
++                };
++                for value in args.by_ref().take(components) {
++                    end += 1 + value.len();
++                }
+             }
+ 
+-            for esc in escapes {
+-                tail.push_str(esc);
++            if let Ok(code) = code {
++                let code = if code == 4 && subparams.parse::<u16>() == Ok(0) {
++                    24
++                } else {
++                    code
++                };
++                self.update_sgr(code, &parameters[start..end]);
+             }
+-            let remaining: String = graphmes.collect();
+-            tail.push_str(&remaining);
+-            break;
++            end += 1;
+         }
+     }
+ 
+-    iter.for_each(|s| tail.push_str(s.0));
+-    (Cow::Owned(head), Cow::Owned(tail))
+-}
+-
+-/// Fixes ansi escape codes in a split string
+-/// 1. Adds reset code to the end of each substring if needed.
+-/// 2. Keeps track of previous substring's escape codes and inserts them in later substrings to
+-///    continue style
+-pub fn fix_style_in_split_str(words: &mut [String]) {
+-    let mut escapes: Vec<String> = Vec::new();
+-
+-    for word in words {
+-        // before we modify the escape list, make a copy
+-        let prepend = if !escapes.is_empty() {
+-            Some(escapes.join(""))
+-        } else {
+-            None
+-        };
+-
+-        // add escapes in word to escape list
+-        let iter = console::AnsiCodeIterator::new(word)
+-            .filter(|(_, is_esc)| *is_esc)
+-            .map(|v| v.0);
+-        for esc in iter {
+-            if esc == ANSI_RESET {
+-                escapes.clear()
+-            } else {
+-                escapes.push(esc.to_string())
+-            }
++    fn update_sgr(&mut self, code: u16, parameters: &'a str) {
++        if code == 0 {
++            self.sgr.clear();
++            return;
+         }
+ 
+-        // insert previous esc sequences at the beginning of the segment
+-        if let Some(prepend) = prepend {
+-            word.insert_str(0, &prepend);
++        let reset: &[u16] = match code {
++            10 => &[11],
++            22 => &[1, 2],
++            23 => &[3, 20],
++            24 => &[4],
++            25 => &[5, 6],
++            27..=29 => &[code - 20],
++            39 => &[38],
++            49 => &[48],
++            50 => &[26],
++            54 => &[51],
++            55 => &[53],
++            59 => &[58],
++            65 => &[60, 61, 62, 63, 64],
++            75 => &[73],
++            _ => &[],
++        };
++        if !reset.is_empty() {
++            self.sgr.retain(|(key, _)| !reset.contains(key));
++            return;
+         }
+ 
+-        // if there are active escape sequences, we need to append reset
+-        if !escapes.is_empty() {
+-            word.push_str(ANSI_RESET);
+-        }
++        let key = match code {
++            1..=9 | 20 | 26 | 53 | 58 | 60..=64 => code,
++            11..=19 => 11,
++            21 => 4,
++            30..=38 | 90..=97 => 38,
++            40..=48 | 100..=107 => 48,
++            51 | 52 => 51,
++            73 | 74 => 73,
++            _ => return,
++        };
++        self.sgr.retain(|(previous, _)| *previous != key);
++        self.sgr.push((key, parameters));
+     }
+ }
+ 
+-#[cfg(test)]
+-mod test {
+-    #[test]
+-    fn ansi_aware_split_test() {
+-        use super::split_line_by_delimiter;
+-
+-        let text = "\u{1b}[1m head [ middle [ tail \u{1b}[0m[ after";
+-        let split = split_line_by_delimiter(text, '[');
+-
+-        assert_eq!(
+-            split,
+-            [
+-                "\u{1b}[1m head \u{1b}[0m",
+-                "\u{1b}[1m middle \u{1b}[0m",
+-                "\u{1b}[1m tail \u{1b}[0m",
+-                " after"
+-            ]
+-        )
++fn write_link(output: &mut String, previous: Option<&str>, next: Option<&str>) {
++    if previous == next {
++        return;
++    }
++    if let Some(link) = next {
++        output.push_str(link);
++    } else if let Some(link) = previous {
++        output.push_str("\x1b]8;;");
++        output.push_str(if link.ends_with('\x07') {
++            "\x07"
++        } else {
++            "\x1b\\"
++        });
+     }
++}
+ 
+-    // TODO: Figure out why this fails with the custom_styling feature enabled.
+-    #[test]
+-    #[cfg(not(feature = "custom_styling"))]
+-    fn measure_text_width_osc8_test() {
+-        use unicode_width::UnicodeWidthStr;
++pub fn style_lines<'a>(
++    source: &'a [String],
++    lines: Vec<(usize, &'a str)>,
++    base: ContentStyle,
++) -> impl Iterator<Item = String> + 'a {
++    let mut base_sgr = String::new();
++    SetStyle(base).write_ansi(&mut base_sgr).unwrap();
++    let mut input = source
++        .iter()
++        .flat_map(|line| ansi_parts(line))
++        .flat_map(|(text, escape)| [(text, false), (escape, true)]);
++    let mut text = "";
++    let mut offset = 0;
++    let mut rendition = Rendition::default();
++    let mut sgr = Vec::new();
+ 
+-        use super::measure_text_width;
++    lines.into_iter().map(move |(start, line)| {
++        let mut output = String::with_capacity(line.len());
++        sgr.clear();
++        let mut link = None;
++        let end = start + line.len();
++        while offset < end {
++            if text.is_empty() {
++                let (part, is_escape) =
++                    input.next().expect("line range comes from the source text");
++                if !is_escape {
++                    text = part;
++                } else if !part.is_empty() && !rendition.apply(part) && offset >= start {
++                    output.push_str(part);
++                }
++                continue;
++            }
++
++            let len = text.len().min(end - offset);
++            if offset + len > start {
++                if !rendition.sgr.starts_with(&sgr) {
++                    output.push_str(RESET);
++                    output.push_str(&base_sgr);
++                    sgr.clear();
++                }
++                for (_, params) in &rendition.sgr[sgr.len()..] {
++                    write!(output, "\x1b[{params}m").unwrap();
++                }
++                sgr.clone_from(&rendition.sgr);
++                write_link(&mut output, link, rendition.link);
++                link = rendition.link;
++                output.push_str(&text[start.saturating_sub(offset)..len]);
++            }
+ 
+-        let text = "\x1b]8;;https://github.com\x1b\\This is a link\x1b]8;;\x1b";
+-        let width = measure_text_width(text);
++            text = &text[len..];
++            offset += len;
++        }
+ 
+-        assert_eq!(text.width(), 41);
+-        assert_eq!(width, 14);
+-    }
++        write_link(&mut output, link, None);
++        if !sgr.is_empty() {
++            output.push_str(RESET);
++            output.push_str(&base_sgr);
++        }
++        output
++    })
+ }
+diff --git a/src/utils/formatting/content_split/mod.rs b/src/utils/formatting/content_split/mod.rs
+index cd70381..6a61689 100644
+--- a/src/utils/formatting/content_split/mod.rs
++++ b/src/utils/formatting/content_split/mod.rs
+@@ -1,18 +1,32 @@
++#[cfg(not(feature = "custom_styling"))]
+ use std::borrow::Cow;
++use std::ops::Range;
++
++use unicode_width::UnicodeWidthStr;
+ 
+ use crate::utils::ColumnDisplayInfo;
+ 
+ #[cfg(feature = "custom_styling")]
+ mod custom_styling;
+-#[cfg(not(feature = "custom_styling"))]
+ mod normal;
+ 
+ #[cfg(feature = "custom_styling")]
+-pub use custom_styling::*;
++pub(crate) use custom_styling::plain_text;
++#[cfg(feature = "custom_styling")]
++pub(super) use custom_styling::style_lines;
++pub(super) use normal::split_long_word;
++
+ #[cfg(not(feature = "custom_styling"))]
+-pub use normal::*;
++pub(crate) fn plain_text(s: &str) -> Cow<'_, str> {
++    Cow::Borrowed(s)
++}
++
++#[inline]
++pub fn measure_text_width(s: &str) -> usize {
++    plain_text(s).width()
++}
+ 
+-/// Split a line if it's longer than the allowed columns (width - padding).
++/// Split a plain text line into byte ranges that fit the available width.
+ ///
+ /// This function tries to do this in a smart way, by splitting the content
+ /// with a given delimiter at the very beginning.
+@@ -22,26 +36,35 @@ pub use normal::*;
+ /// This is repeated until there are no more "elements".
+ ///
+ /// Mid-element splits only occurs if an element doesn't fit in a single line by itself.
+-pub fn split_line(line: &str, info: &ColumnDisplayInfo, delimiter: char) -> Vec<String> {
++pub fn split_line(line: &str, info: &ColumnDisplayInfo, delimiter: char) -> Vec<Range<usize>> {
+     let mut lines = Vec::new();
+     let content_width = usize::from(info.content_width);
+ 
+     // Split the line by the given deliminator and turn the content into a stack.
+-    let mut elements = split_line_by_delimiter(line, delimiter);
++    let mut offset = 0;
++    let mut elements: Vec<_> = line
++        .split(delimiter)
++        .map(|word| {
++            let range = offset..offset + word.len();
++            offset = range.end + delimiter.len_utf8();
++            range
++        })
++        .collect();
+ 
+     // Reverse it, since we want to push/pop without reversing the text.
+     elements.reverse();
+ 
+     // Get the length for the delimiter once.
+     // UTF-8 chars are 4-bytes at max, so this encode_utf8 cannot panic.
+-    let delimiter_width = measure_text_width(delimiter.encode_utf8(&mut [0; 4]));
++    let delimiter_width = delimiter.encode_utf8(&mut [0; 4]).width();
+ 
+-    let mut current_line = String::new();
++    let mut current_line = 0..0;
+     // Keep track of the display width of current_line.
+     // We primarily do it this way so we don't have to re-measure the line over and over again.
+     let mut current_length = 0;
+     while let Some(next) = elements.pop() {
+-        let next_length = measure_text_width(&next);
++        let word = &line[next.clone()];
++        let next_length = word.width();
+ 
+         // Some helper variables
+         // The length of the current line when combining it with the next element
+@@ -60,11 +83,12 @@ pub fn split_line(line: &str, info: &ColumnDisplayInfo, delimiter: char) -> Vec<
+         // The next element fits into the current line
+         if added_length <= content_width {
+             // Only add delimiter, if we're not on a fresh line
+-            if !current_line.is_empty() {
+-                current_line.push(delimiter);
++            if current_line.is_empty() {
++                current_line.start = next.start;
++            } else {
+                 current_length += delimiter_width;
+             }
+-            current_line.push_str(&next);
++            current_line.end = next.end;
+             current_length += next_length;
+ 
+             // Already complete the current line, if there isn't space for more than two chars
+@@ -82,7 +106,7 @@ pub fn split_line(line: &str, info: &ColumnDisplayInfo, delimiter: char) -> Vec<
+         if !current_line.is_empty() && remaining_width <= MIN_FREE_CHARS {
+             elements.push(next);
+             lines.push(current_line);
+-            current_line = String::new();
++            current_line = 0..0;
+             current_length = 0;
+ 
+             continue;
+@@ -103,21 +127,7 @@ pub fn split_line(line: &str, info: &ColumnDisplayInfo, delimiter: char) -> Vec<
+         if next_length > content_width {
+             let new_line = current_line.is_empty();
+ 
+-            // Only add delimiter, if we're not on a fresh line
+-            if !new_line {
+-                current_line.push(delimiter);
+-            }
+-
+-            // Split the word.
+-            // Since we're handling Cows, we need to differentiate between borrowed and owned state.
+-            // I.e. ANSII aware splitting uses owned slices, normal splitting uses borrows.
+-            let (head, tail) = match next {
+-                Cow::Borrowed(word) => split_long_word(remaining_width, word),
+-                Cow::Owned(word) => {
+-                    let (head, tail) = split_long_word(remaining_width, &word);
+-                    (Cow::Owned(head.into_owned()), Cow::Owned(tail.into_owned()))
+-                }
+-            };
++            let (head, _) = split_long_word(remaining_width, word);
+ 
+             // This is an ugly hack, but it's needed for now.
+             //
+@@ -128,18 +138,20 @@ pub fn split_line(line: &str, info: &ColumnDisplayInfo, delimiter: char) -> Vec<
+             // this code would loop endlessly. (There's no legitimate way to split that character.)
+             // Hence, we have to live with the fact, that this line will look broken, as we put a
+             // two-character wide symbol into it, despite the line being formatted for 1 character.
+-            if new_line && head.is_empty() {
+-                let mut chars = tail.chars();
+-                current_line.push(chars.next().unwrap());
+-                elements.push(Cow::Owned(chars.collect()));
++            let split = if new_line && head.is_empty() {
++                next.start + word.chars().next().unwrap().len_utf8()
+             } else {
+-                current_line.push_str(&head);
+-                elements.push(tail);
+-            }
++                next.start + head.len()
++            };
+ 
+             // Push the finished line, and start a new one
++            if new_line {
++                current_line.start = next.start;
++            }
++            current_line.end = split;
+             lines.push(current_line);
+-            current_line = String::new();
++            elements.push(split..next.end);
++            current_line = 0..0;
+             current_length = 0;
+ 
+             continue;
+@@ -149,7 +161,7 @@ pub fn split_line(line: &str, info: &ColumnDisplayInfo, delimiter: char) -> Vec<
+         // The element fits into a single line.
+         // Push the current line and initialize the next line with the element.
+         lines.push(current_line);
+-        current_line = next.to_string();
++        current_line = next;
+         current_length = next_length;
+         (current_line, current_length) =
+             check_if_full(&mut lines, content_width, current_line, current_length);
+@@ -173,15 +185,15 @@ const MIN_FREE_CHARS: usize = 2;
+ /// If it's too long, we add the current line to the list of lines and return a new [String].
+ /// Otherwise, we simply return the current line and basically don't do anything.
+ fn check_if_full(
+-    lines: &mut Vec<String>,
++    lines: &mut Vec<Range<usize>>,
+     content_width: usize,
+-    current_line: String,
++    current_line: Range<usize>,
+     current_length: usize,
+-) -> (String, usize) {
++) -> (Range<usize>, usize) {
+     // Already complete the current line, if there isn't space for more than two chars
+     if current_length > content_width.saturating_sub(MIN_FREE_CHARS) {
+         lines.push(current_line);
+-        return (String::new(), 0);
++        return (0..0, 0);
+     }
+ 
+     (current_line, current_length)
+diff --git a/src/utils/formatting/content_split/normal.rs b/src/utils/formatting/content_split/normal.rs
+index 10dbfba..34d4381 100644
+--- a/src/utils/formatting/content_split/normal.rs
++++ b/src/utils/formatting/content_split/normal.rs
+@@ -1,33 +1,18 @@
+-use std::borrow::Cow;
+-
+ use unicode_segmentation::UnicodeSegmentation;
+ use unicode_width::UnicodeWidthStr;
+ 
+-/// Returns printed length of string
+-#[inline(always)]
+-pub fn measure_text_width(s: &str) -> usize {
+-    s.width()
+-}
+-
+-/// Split a line into its individual parts along the given delimiter.
+-pub fn split_line_by_delimiter(line: &str, delimiter: char) -> Vec<Cow<'_, str>> {
+-    line.split(delimiter).map(Cow::Borrowed).collect()
+-}
+-
+ /// Splits a long word at a given character width.
+ /// This needs some special logic, as we have to take multi-character UTF-8 symbols into account.
+ /// When simply splitting at a certain char position, we might end up with a string that's has a
+ /// wider display width than allowed.
+-pub fn split_long_word(allowed_width: usize, word: &str) -> (Cow<'_, str>, Cow<'_, str>) {
++pub fn split_long_word(allowed_width: usize, word: &str) -> (&str, &str) {
+     // Most input is usually normal ASCII, which makes UTF-8 grapheme aware splitting
+     // unnecessary. Handling this fast path speeds up splitting significantly.
+     //
+     // We do a bit of extra checking on the `<0x20` part so that we don't skip control
+     // chars. Not sure what would happen if there was a `\r` is in there.
+     if word.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
+-        let split_index = word.len().min(allowed_width);
+-        let (parts, remaining) = word.split_at(split_index);
+-        return (Cow::Borrowed(parts), Cow::Borrowed(remaining));
++        return word.split_at(word.len().min(allowed_width));
+     }
+ 
+     let mut current_width = 0;
+@@ -51,6 +36,5 @@ pub fn split_long_word(allowed_width: usize, word: &str) -> (Cow<'_, str>, Cow<'
+         current_width += character_width;
+     }
+ 
+-    let (parts, remaining) = word.split_at(split_index);
+-    (Cow::Borrowed(parts), Cow::Borrowed(remaining))
++    word.split_at(split_index)
+ }

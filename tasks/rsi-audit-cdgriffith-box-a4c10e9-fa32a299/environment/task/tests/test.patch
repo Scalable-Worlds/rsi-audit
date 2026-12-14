@@ -1,0 +1,699 @@
+diff --git a/test/test_box_reference_round_trips.py b/test/test_box_reference_round_trips.py
+new file mode 100644
+index 0000000..784b81b
+--- /dev/null
++++ b/test/test_box_reference_round_trips.py
+@@ -0,0 +1,336 @@
++import pickle
++import subprocess
++import sys
++from copy import deepcopy
++from pathlib import Path
++
++import pytest
++
++from box import Box, BoxList, box_from_file, box_from_string
++
++
++MAPPING_YAML = """\
++primary: &service
++  workers: 2
++replicas:
++  - *service
++"""
++
++SEQUENCE_YAML = """\
++- &regions [west]
++- rollback: *regions
++"""
++
++
++def _run_graph_probe(probe, *args):
++    # Invalid handling of a cycle can overflow the Cython call stack on base.
++    result = subprocess.run(
++        [
++            sys.executable,
++            "-c",
++            "import runpy, sys; runpy.run_path(sys.argv[1])[sys.argv[2]](*sys.argv[3:])",
++            str(Path(__file__).resolve()),
++            probe.__name__,
++            *(str(arg) for arg in args),
++        ],
++        capture_output=True,
++        text=True,
++    )
++    assert result.returncode == 0, f"{probe.__name__} exited with {result.returncode}\n{result.stdout}{result.stderr}"
++
++
++def _recursive_input(root_kind):
++    service = {"workers": 2}
++    if root_kind == "mapping":
++        source = {"primary": service, "replicas": [service]}
++    else:
++        source = [service, {"rollback": service}]
++    service["rollout"] = source
++    return source
++
++
++def _box_input(source):
++    if isinstance(source, dict):
++        return Box(source, box_preserve_refs=True)
++    return BoxList(source, box_preserve_refs=True)
++
++
++def _service_paths(root):
++    if isinstance(root, dict):
++        return root["primary"], root["replicas"][0]
++    return root[0], root[1]["rollback"]
++
++
++def _check_recursive_construction(root_kind):
++    source = _recursive_input(root_kind)
++    config = _box_input(source)
++    primary, replica = _service_paths(config)
++
++    assert primary["rollout"] is config, "The service must point back to the boxed root"
++    assert primary is replica, "Both input paths must reach the same boxed service"
++    assert primary is not _service_paths(source)[0], "Construction must produce a fresh service"
++    assert primary.workers == 2
++
++
++@pytest.mark.parametrize("root_kind", ["mapping", "sequence"])
++def test_construction_closes_a_mixed_cycle_at_the_boxed_root(root_kind):
++    _run_graph_probe(_check_recursive_construction, root_kind)
++
++
++def _check_recursive_update():
++    service = {"workers": 2}
++    replicas = [service]
++    service["replicas"] = replicas
++    config = Box(box_preserve_refs=True)
++
++    config.update({"primary": service, "replicas": replicas})
++
++    assert config.primary.replicas is config.replicas, "The list must be shared across the bulk update"
++    assert config.replicas[0] is config.primary, "The updated graph must retain the back edge"
++    assert config.primary.workers == 2
++
++
++def test_update_preserves_a_cycle_spanning_multiple_values():
++    _run_graph_probe(_check_recursive_update)
++
++
++def test_to_dict_exports_a_shared_list_independently_of_the_box_graph():
++    regions = BoxList([{"name": "west"}])
++    config = Box({"active": regions, "standby": {"regions": regions}}, box_preserve_refs=True)
++
++    native = config.to_dict()
++    native["standby"]["regions"][0]["name"] = "east"
++
++    assert type(native) is dict
++    assert type(native["active"]) is list
++    assert type(native["active"][0]) is dict
++    assert native["active"] is native["standby"]["regions"]
++    assert native["active"][0]["name"] == "east"
++    assert config.active[0].name == "west"
++
++
++def test_to_list_exports_a_shared_mapping_independently_of_the_box_graph():
++    service = Box(workers=2)
++    plan = BoxList(box_preserve_refs=True)
++    plan[:] = [service, service]
++
++    native = plan.to_list()
++    native[1]["workers"] = 4
++
++    assert type(native) is list
++    assert type(native[0]) is dict
++    assert native[0] is native[1]
++    assert native[0]["workers"] == 4
++    assert plan[0].workers == 2
++
++
++def _check_recursive_export(root_kind):
++    source = _recursive_input(root_kind)
++    config = _box_input(source)
++
++    native = config.to_dict() if root_kind == "mapping" else config.to_list()
++    primary, replica = _service_paths(native)
++
++    assert type(native) is type(source)
++    assert type(primary) is dict
++    assert primary is replica, "Native export must preserve aliases"
++    assert primary["rollout"] is native, "The native back edge must point to the exported root"
++
++
++@pytest.mark.parametrize("root_kind", ["mapping", "sequence"])
++def test_native_export_preserves_a_cycle_at_the_exported_root(root_kind):
++    _run_graph_probe(_check_recursive_export, root_kind)
++
++
++def _snapshot(value, method):
++    if method == "deepcopy":
++        return deepcopy(value)
++    return pickle.loads(pickle.dumps(value))
++
++
++def test_deepcopy_shares_mappings_in_a_nested_boxlist():
++    region = Box(name="west")
++    regions = BoxList()
++    regions[:] = [region, region]
++    config = Box({"regions": regions}, box_preserve_refs=True)
++
++    copied = deepcopy(config)
++    copied.regions[1].name = "east"
++
++    assert copied.regions[0] is copied.regions[1]
++    assert copied.regions[0].name == "east"
++    assert config.regions[0].name == "west"
++
++
++def test_pickle_shares_a_mapping_in_a_separate_boxlist_graph():
++    service = Box(workers=2)
++    plan = BoxList(box_preserve_refs=True)
++    plan[:] = [service, service]
++
++    restored = pickle.loads(pickle.dumps(plan))
++    restored[1].workers = 4
++
++    assert restored[0] is restored[1]
++    assert restored[0].workers == 4
++    assert plan[0].workers == 2
++
++
++@pytest.mark.parametrize("method", ["deepcopy", "pickle"])
++def test_snapshot_retains_box_settings_for_later_dotted_assignments(method):
++    original = Box(
++        {"environment": {}},
++        box_preserve_refs=True,
++        box_dots=True,
++        default_box=True,
++        default_box_attr="unset",
++        default_box_create_on_get=False,
++    )
++
++    restored = _snapshot(original, method)
++    service = {"workers": 2}
++    restored["environment.rollout"] = [service, service]
++
++    assert restored.environment.rollout[0] is restored["environment.rollout[1]"]
++    assert restored["environment.rollout[1].status"] == "unset"
++
++
++@pytest.mark.parametrize("method", ["deepcopy", "pickle"])
++def test_snapshot_retains_boxlist_settings_for_later_insertions(method):
++    plan = BoxList(box_dots=True, camel_killer_box=True, box_preserve_refs=True)
++
++    restored = _snapshot(plan, method)
++    service = {"WorkerCount": 2}
++    restored.extend([service, service])
++
++    assert restored["[0].worker_count"] == 2
++    assert restored[0] is restored[1]
++
++
++def _check_recursive_snapshot(method, root_kind):
++    config = _box_input(_recursive_input(root_kind))
++    original, _ = _service_paths(config)
++
++    restored = _snapshot([original, config], method)
++    root = restored[1]
++    primary, replica = _service_paths(root)
++
++    assert primary is replica, "The reconstructed Box graph must retain aliases"
++    assert primary["rollout"] is root, "The reconstructed cycle must reach the new root"
++    assert restored[0] is primary, "References from the enclosing Python graph must use the same service"
++    assert primary is not original, "The service must be reconstructed separately from the source"
++    assert primary.workers == 2
++
++
++@pytest.mark.parametrize("method", ["deepcopy", "pickle"])
++@pytest.mark.parametrize("root_kind", ["mapping", "sequence"])
++def test_snapshot_preserves_recursive_aliases_in_an_enclosing_python_graph(method, root_kind):
++    _run_graph_probe(_check_recursive_snapshot, method, root_kind)
++
++
++def test_box_from_yaml_keeps_primary_and_replica_in_sync():
++    config = Box.from_yaml(MAPPING_YAML, box_preserve_refs=True)
++
++    config.replicas[0].workers = 4
++    assert config.primary.workers == 4
++
++    config.primary.workers = 6
++    assert config.replicas[0].workers == 6
++
++
++def test_dotted_yaml_alias_write_uses_the_configured_box_class():
++    class WorkerSettings(Box):
++        def __setitem__(self, key, value):
++            if key == "workers":
++                value = int(value)
++            super().__setitem__(key, value)
++
++    config = Box.from_yaml(MAPPING_YAML, box_dots=True, box_class=WorkerSettings, box_preserve_refs=True)
++
++    config["replicas[0].workers"] = "4"
++
++    assert config.primary.workers == 4
++
++
++def test_boxlist_from_yaml_shares_a_sequence_across_paths():
++    plan = BoxList.from_yaml(SEQUENCE_YAML, box_preserve_refs=True)
++
++    plan[1].rollback.append("east")
++
++    assert plan[0] is plan[1].rollback
++    assert plan[0] == ["west", "east"]
++
++
++def test_box_from_file_keeps_equal_unaliased_mappings_separate(tmp_path):
++    path = tmp_path / "rollout.yaml"
++    path.write_text(MAPPING_YAML + "independent: {workers: 2}\n", encoding="utf-8")
++
++    config = box_from_file(path, box_preserve_refs=True)
++    config.primary.workers = 4
++
++    assert config.primary is config.replicas[0]
++    assert config.replicas[0].workers == 4
++    assert config.independent.workers == 2
++
++
++def test_box_from_file_preserves_aliases_with_a_sequence_root(tmp_path):
++    path = tmp_path / "rollout.yaml"
++    path.write_text("- &service {workers: 2}\n- *service\n", encoding="utf-8")
++
++    plan = box_from_file(path, box_preserve_refs=True)
++
++    assert isinstance(plan, BoxList)
++    assert plan[0] is plan[1]
++    assert plan[1].workers == 2
++
++
++def test_box_from_string_preserves_aliases_during_later_updates():
++    config = box_from_string(MAPPING_YAML, string_type="yaml", box_preserve_refs=True)
++    limits = {"requests": 60}
++
++    config.replicas[0].update({"current": limits, "fallback": limits})
++
++    assert config.primary.current is config.primary.fallback
++    assert config.primary.fallback.requests == 60
++
++
++def test_box_from_string_preserves_aliases_with_a_sequence_root():
++    plan = box_from_string(SEQUENCE_YAML, string_type="yaml", box_preserve_refs=True)
++
++    assert isinstance(plan, BoxList)
++    assert plan[0] is plan[1].rollback
++    assert plan[0] == ["west"]
++
++
++def _check_yaml_string_round_trip():
++    source = Box.from_yaml(
++        "&rollout\nprimary: &service\n  workers: 2\n  rollout: *rollout\nreplicas: [*service]\n",
++        box_preserve_refs=True,
++    )
++    assert source.primary.rollout is source, "The anchor must point back to the loaded root"
++
++    restored = Box.from_yaml(source.to_yaml(), box_preserve_refs=True)
++    restored.replicas[0].workers = 4
++
++    assert restored.primary.rollout is restored, "The YAML round trip must restore the root back edge"
++    assert restored.primary.workers == 4, "Editing an alias must update the restored service"
++    assert source.primary.workers == 2, "The YAML round trip must reconstruct a separate graph"
++
++
++def test_yaml_string_round_trip_repoints_the_mapping_root():
++    _run_graph_probe(_check_yaml_string_round_trip)
++
++
++def _check_yaml_file_round_trip(filename):
++    source = _box_input(_recursive_input("sequence"))
++
++    source.to_yaml(filename=filename)
++    restored = BoxList.from_yaml(filename=filename, box_preserve_refs=True)
++    restored[1].rollback.workers = 4
++
++    assert restored[0].rollout is restored, "The YAML file must restore the sequence back edge"
++    assert restored[0].workers == 4, "Editing an alias must update the restored service"
++    assert source[0].workers == 2, "Reloading the YAML file must produce a separate graph"
++
++
++def test_yaml_file_round_trip_repoints_the_sequence_root(tmp_path):
++    _run_graph_probe(_check_yaml_file_round_trip, tmp_path / "rollout.yaml")
+diff --git a/test/test_box_reference_writes.py b/test/test_box_reference_writes.py
+new file mode 100644
+index 0000000..44b42b6
+--- /dev/null
++++ b/test/test_box_reference_writes.py
+@@ -0,0 +1,351 @@
++import pytest
++
++from box import Box, BoxList
++
++
++class ScopedDefaults(Box):
++    def __init__(self, *args, box_namespace=(), **options):
++        options["default_box_attr"] = "/".join(box_namespace)
++        super().__init__(*args, box_namespace=box_namespace, **options)
++
++
++def test_box_constructor_shares_mapping_across_branches():
++    service = {"workers": 2}
++    config = Box({"primary": service, "replicas": [service]}, box_preserve_refs=True)
++
++    config.replicas[0].workers = 4
++
++    assert config.primary is config.replicas[0]
++    assert config.primary.workers == 4
++
++
++def test_box_constructor_shares_list_across_branches():
++    endpoints = ["eu-west"]
++    config = Box({"active": {"endpoints": endpoints}, "fallback": endpoints}, box_preserve_refs=True)
++
++    config.active.endpoints.append("us-east")
++
++    assert config.active.endpoints is config.fallback
++    assert config.fallback == ["eu-west", "us-east"]
++
++
++def test_box_constructor_shares_across_positional_and_keyword_arguments():
++    service = {"workers": 2}
++    config = Box({"active": service}, standby=service, box_preserve_refs=True)
++
++    assert config.active is config.standby
++    assert config.standby.workers == 2
++
++
++def test_box_constructor_shares_across_input_pairs():
++    endpoints = ["eu-west"]
++    entries = iter([("pool", {"endpoints": endpoints}), ("reserve", endpoints)])
++
++    config = Box(entries, box_preserve_refs=True)
++
++    assert config.pool.endpoints is config.reserve
++    assert config.reserve == ["eu-west"]
++
++
++def test_boxlist_constructor_shares_mapping_across_iterable_elements():
++    service = {"workers": 2}
++    entries = iter([{"service": service}, [service]])
++
++    plan = BoxList(entries, box_preserve_refs=True)
++
++    assert plan[0].service is plan[1][0]
++    assert plan[1][0].workers == 2
++
++
++def test_boxlist_constructor_keeps_equal_lists_distinct():
++    active = ["eu-west"]
++    standby = ["eu-west"]
++    plan = BoxList([active, standby, active, standby], box_preserve_refs=True)
++
++    plan[2].append("us-east")
++
++    assert plan[0] is plan[2]
++    assert plan[1] is plan[3]
++    assert plan[0] is not plan[1]
++    assert plan[0] == ["eu-west", "us-east"]
++    assert plan[1] == ["eu-west"]
++
++
++def test_each_construction_builds_a_fresh_graph():
++    service = {"workers": 2}
++    inputs = {"primary": service, "replica": service}
++    current = Box(inputs, box_preserve_refs=True)
++    next_plan = Box(inputs, box_preserve_refs=True)
++
++    current.replica.workers = 4
++
++    assert current.primary.workers == 4
++    assert next_plan.primary is next_plan.replica
++    assert next_plan.primary.workers == 2
++    assert service["workers"] == 2
++
++
++@pytest.mark.parametrize(
++    ("first_key", "expected_scope"),
++    [("groups", "deployment/groups/service"), ("direct", "deployment/direct")],
++    ids=["nested-first", "direct-first"],
++)
++def test_constructor_inherits_settings_from_the_first_depth_first_path(first_key, expected_scope):
++    service = {"workers": 2}
++    values = {"groups": {"service": service}, "direct": service}
++    first_value = values.pop(first_key)
++
++    config = Box(
++        {first_key: first_value, **values},
++        box_class=ScopedDefaults,
++        box_namespace=("deployment",),
++        default_box=True,
++        default_box_create_on_get=False,
++        box_preserve_refs=True,
++    )
++
++    assert config.direct["missing"] == expected_scope
++    assert config.groups.service is config.direct
++
++
++def test_update_inherits_settings_from_a_nested_first_path():
++    config = Box(
++        box_class=ScopedDefaults,
++        box_namespace=("deployment",),
++        default_box=True,
++        default_box_create_on_get=False,
++        box_preserve_refs=True,
++    )
++    service = {"workers": 2}
++
++    config.update({"groups": {"service": service}, "direct": service})
++
++    assert config.direct["missing"] == "deployment/groups/service"
++    assert config.groups.service is config.direct
++
++
++def test_conversion_exclusions_apply_inside_a_shared_graph():
++    class Labels(dict):
++        pass
++
++    labels = Labels(region="west")
++    service = {"labels": labels}
++    config = Box({"active": service, "standby": service}, box_intact_types=(Labels,), box_preserve_refs=True)
++
++    assert config.active is config.standby
++    assert config.active.labels is labels
++    assert config.active.labels["region"] == "west"
++
++
++def test_item_assignment_shares_a_list_inside_the_assigned_mapping():
++    regions = ["west"]
++    config = Box(box_preserve_refs=True)
++
++    config["rollout"] = {"canary": regions, "rollback": regions}
++    config.rollout.canary.append("east")
++
++    assert config.rollout.canary is config.rollout.rollback
++    assert config.rollout.rollback == ["west", "east"]
++    assert regions == ["west"]
++
++
++def test_attribute_assignment_shares_mapping_across_assigned_list_elements():
++    service = {"workers": 2}
++    config = Box(box_preserve_refs=True)
++
++    config.rollout = [service, {"fallback": service}]
++
++    assert config.rollout[0] is config.rollout[1].fallback
++    assert config.rollout[1].fallback.workers == 2
++
++
++def test_dotted_assignment_boxes_the_graph_written_to_a_list_slot():
++    service = {"workers": 2}
++    config = Box({"regions": [None]}, box_dots=True, box_preserve_refs=True)
++
++    config["regions[0]"] = {"active": service, "standby": service}
++    config.regions[0].active.workers = 4
++
++    assert config.regions[0].active is config.regions[0].standby
++    assert config["regions[0].standby.workers"] == 4
++    assert service["workers"] == 2
++
++
++def test_setdefault_returns_the_graph_with_shared_nodes_that_it_inserts():
++    service = {"workers": 2}
++    config = Box(box_preserve_refs=True)
++
++    fleet = config.setdefault("fleet", [service, service])
++    fleet[0].workers = 4
++
++    assert fleet is config.fleet
++    assert config.fleet[1].workers == 4
++
++
++def test_update_shares_mapping_between_new_and_replaced_values():
++    service = {"workers": 2}
++    config = Box({"active": {"retired": True}}, box_preserve_refs=True)
++
++    config.update({"active": service, "replicas": [service]})
++
++    assert config.active is config.replicas[0]
++    assert config.active == {"workers": 2}
++
++
++def test_update_pairs_keep_equal_mappings_distinct():
++    primary = {"workers": 2}
++    standby = {"workers": 2}
++    pairs = iter([("primary", primary), ("standby", standby), ("replicas", [primary, standby])])
++    config = Box(box_preserve_refs=True)
++
++    config.update(pairs)
++    config.replicas[0].workers = 4
++
++    assert config.primary is config.replicas[0]
++    assert config.standby is config.replicas[1]
++    assert config.primary is not config.standby
++    assert config.primary.workers == 4
++    assert config.standby.workers == 2
++
++
++def test_keyword_update_shares_across_keyword_values():
++    regions = ["west"]
++    config = Box(box_preserve_refs=True)
++
++    config.update(current={"regions": regions}, rollback=regions)
++
++    assert config.current.regions is config.rollback
++    assert config.rollback == ["west"]
++
++
++def test_updates_keep_repeated_input_independent_between_calls():
++    service = {"workers": 2}
++    config = Box(box_preserve_refs=True)
++
++    config.update({"current": service, "current_replicas": [service]})
++    config.update({"next": service, "next_replicas": [service]})
++    config.current_replicas[0].workers = 4
++
++    assert config.current.workers == 4
++    assert config.next is config.next_replicas[0]
++    assert config.next.workers == 2
++    assert service["workers"] == 2
++
++
++def test_merge_update_shares_inserted_child_from_a_reused_overlay():
++    service = {"workers": 2}
++    overlay = {"service": service}
++    config = Box({"west": {"port": 80}, "east": {"port": 81}}, box_preserve_refs=True)
++
++    config.merge_update({"west": overlay, "east": overlay})
++
++    assert (config.west.port, config.east.port) == (80, 81)
++    assert config.west.service is config.east.service
++    assert config.west.service.workers == 2
++
++
++def test_merge_update_with_extend_shares_items_added_to_different_lists():
++    service = {"workers": 2}
++    config = Box({"west": ["west-base"], "east": ["east-base"]}, box_preserve_refs=True)
++
++    config.merge_update({"west": [service], "east": [service]}, box_merge_lists="extend")
++
++    assert config.west[1] is config.east[1]
++    assert config.west[1].workers == 2
++    assert (config.west[0], config.east[0]) == ("west-base", "east-base")
++
++
++def test_boxlist_append_shares_a_list_inside_one_element():
++    regions = ["west"]
++    plan = BoxList(box_preserve_refs=True)
++
++    plan.append({"canary": regions, "rollback": regions})
++
++    assert plan[0].canary is plan[0].rollback
++    assert plan[0].rollback == ["west"]
++
++
++def test_boxlist_insert_shares_mapping_between_nested_paths():
++    service = {"workers": 2}
++    plan = BoxList(["phase-one", "phase-three"], box_preserve_refs=True)
++
++    plan.insert(1, [service, {"fallback": service}])
++
++    assert plan[1][0] is plan[1][1].fallback
++    assert plan[1][0].workers == 2
++    assert (plan[0], plan[2]) == ("phase-one", "phase-three")
++
++
++def test_boxlist_extend_shares_across_yielded_elements():
++    service = {"workers": 2}
++    batch = iter([{"service": service}, [service]])
++    plan = BoxList(["existing"], box_preserve_refs=True)
++
++    plan.extend(batch)
++
++    assert plan[1].service is plan[2][0]
++    assert plan[2][0].workers == 2
++
++
++def test_boxlist_append_calls_produce_separate_graphs():
++    service = {"workers": 2}
++    batch = [service, service]
++    plan = BoxList(box_preserve_refs=True)
++
++    plan.append(batch)
++    plan.append(batch)
++    plan[0][0].workers = 4
++
++    assert plan[0][1].workers == 4
++    assert plan[1][0] is plan[1][1]
++    assert plan[1][1].workers == 2
++    assert service["workers"] == 2
++
++
++def test_boxlist_index_assignment_boxes_the_assigned_graph():
++    service = {"workers": 2}
++    plan = BoxList([None], box_preserve_refs=True)
++
++    plan[0] = {"canary": service, "rollback": service}
++    plan[0].canary.workers = 4
++
++    assert plan[0].canary is plan[0].rollback
++    assert plan[0].rollback.workers == 4
++    assert service["workers"] == 2
++
++
++def test_boxlist_slice_assignment_shares_across_replacements():
++    service = {"workers": 2}
++    plan = BoxList(["start", "old", "end"], box_preserve_refs=True)
++
++    plan[1:2] = iter([{"service": service}, service])
++    plan[2].workers = 4
++
++    assert plan[1].service is plan[2]
++    assert plan[1].service.workers == 4
++    assert (plan[0], plan[3]) == ("start", "end")
++    assert service["workers"] == 2
++
++
++def test_boxlist_extended_slice_shares_the_assigned_list():
++    regions = ["west"]
++    plan = BoxList([None, "unchanged", None], box_preserve_refs=True)
++
++    plan[::2] = [regions, regions]
++    plan[2].append("east")
++
++    assert plan[0] is plan[2]
++    assert isinstance(plan[0], BoxList)
++    assert plan[0] == ["west", "east"]
++    assert plan[1] == "unchanged"
++    assert regions == ["west"]
++
++
++def test_boxlist_inplace_addition_shares_the_inserted_graph():
++    service = {"workers": 2}
++    plan = BoxList(["existing"], box_preserve_refs=True)
++
++    plan += [service, {"service": service}]
++
++    assert plan[1] is plan[2].service
++    assert plan[1].workers == 2

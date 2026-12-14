@@ -1,0 +1,1513 @@
+diff --git a/tests/snapshot/snapshot_test.go b/tests/snapshot/snapshot_test.go
+new file mode 100644
+index 0000000..2db8bca
+--- /dev/null
++++ b/tests/snapshot/snapshot_test.go
+@@ -0,0 +1,1507 @@
++/*
++Copyright 2026 The K8sGPT Authors.
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++    http://www.apache.org/licenses/LICENSE-2.0
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package snapshot_test
++
++import (
++	"archive/zip"
++	"bytes"
++	"cmp"
++	"compress/gzip"
++	"encoding/base64"
++	"encoding/json"
++	"encoding/pem"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"slices"
++	"strings"
++	"sync"
++	"testing"
++
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
++	"k8s.io/apimachinery/pkg/fields"
++	"k8s.io/apimachinery/pkg/labels"
++	"k8s.io/apimachinery/pkg/runtime/schema"
++	"k8s.io/apimachinery/pkg/version"
++	"k8s.io/client-go/tools/clientcmd"
++	clientconfig "k8s.io/client-go/tools/clientcmd/api"
++)
++
++const (
++	apps = "applications"
++	edge = "edge"
++)
++
++func TestSnapshotOfflineHandoffRunsDefaultChecks(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(pods, apps, "scheduler", unscheduled)
++	cluster.add(deployments, edge, "proxy", shortDeployment)
++	cluster.add(replicaSets, apps, "workers", `{"status":{"conditions":[
++		{"type":"ReplicaFailure","status":"True","reason":"FailedCreate","message":"worker quota exhausted"}
++	]}}`)
++	cluster.add(cronJobs, apps, "cleanup", `{"spec":{"schedule":"0 1 * * *","suspend":true}}`)
++	cluster.add(nodes, "", "worker-2", `{"status":{"conditions":[
++		{"type":"Ready","status":"False","reason":"KubeletNotReady","message":"container runtime is down"}
++	]}}`)
++	cluster.add(catalogSources, apps, "catalog", disconnectedCatalog)
++
++	want := cluster.liveJSON().findings
++	requireFinding(t, want, "Pod", apps+"/scheduler")
++	requireFinding(t, want, "Deployment", edge+"/proxy")
++	requireFinding(t, want, "ReplicaSet", apps+"/workers")
++	requireFinding(t, want, "CronJob", apps+"/cleanup")
++	requireFinding(t, want, "Node", "worker-2")
++	if slices.ContainsFunc(want, func(f finding) bool { return f.kind == "CatalogSource" }) {
++		t.Fatalf("live default selection included the optional CatalogSource analyzer: %v", want)
++	}
++
++	receiver := cluster.handoff(cluster.capture("", false))
++	requireFindings(t, receiver.json(false).findings, want)
++}
++
++func TestSnapshotNamespaceCaptureDefaultsToCapturedObjects(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(pods, apps, "worker", unscheduled)
++	cluster.add(pods, edge, "worker", evicted)
++
++	want := cluster.liveJSON("--namespace", apps, "--filter", "Pod").findings
++	requireFinding(t, want, "Pod", apps+"/worker")
++
++	receiver := cluster.handoff(cluster.capture(apps, false))
++	requireFindings(t, receiver.json(false, "--filter", "Pod").findings, want)
++}
++
++func TestSnapshotCapturesReadableNamespacedObjectsWithoutClusterListAccess(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(pods, apps, "scheduler", unscheduled)
++	cluster.add(pods, edge, "other", evicted)
++	cluster.failOn(func(read apiRead) *apierrors.StatusError {
++		if read.resource == pods && read.namespace != apps {
++			return forbidden(read)
++		}
++		return nil
++	})
++
++	checkRoundTrip(t, cluster, apps, "--namespace", apps, "--filter", "Pod")
++}
++
++func TestSnapshotReportsNamespaceOutsideCapture(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(pods, apps, "scheduler", unscheduled)
++	cluster.add(pods, edge, "other", evicted)
++	want := cluster.liveJSON("--namespace", apps, "--filter", "Pod").findings
++	requireFinding(t, want, "Pod", apps+"/scheduler")
++
++	receiver := cluster.handoff(cluster.capture(apps, false))
++	inside := receiver.json(false, "--namespace", apps, "--filter", "Pod")
++	requireFindings(t, inside.findings, want)
++	out := receiver.analyze("--output", "json", "--namespace", edge, "--filter", "Pod")
++	report, ok := parseReport(out.stdout)
++	if !ok {
++		if out.err != nil && strings.TrimSpace(out.stdout+out.stderr) != "" {
++			return
++		}
++		t.Fatalf("request outside the capture produced no analysis or diagnostic\n%s", out)
++	}
++	requireFindings(t, report.findings, nil)
++	if !signalsUnavailable(report, out, inside) {
++		t.Fatalf("request outside the capture was reported as a complete analysis\n%s", out)
++	}
++}
++
++func TestSnapshotCombinesNamespaceAndLabelFilters(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(deployments, apps, "target", shortDeployment).SetLabels(map[string]string{"team": "platform"})
++	cluster.add(deployments, apps, "other-team", shortDeployment).SetLabels(map[string]string{"team": "payments"})
++	cluster.add(deployments, edge, "other-namespace", shortDeployment).SetLabels(map[string]string{"team": "platform"})
++
++	checkRoundTrip(t, cluster, "", "--filter", "Deployment", "--namespace", apps, "--selector", "team=platform")
++}
++
++func TestSnapshotAppliesLabelConjunctionAndInequality(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(pods, apps, "selected", unscheduled).SetLabels(map[string]string{"team": "platform", "release": "canary"})
++	cluster.add(pods, apps, "stable", unscheduled).SetLabels(map[string]string{"team": "platform", "release": "stable"})
++	cluster.add(pods, apps, "other-team", unscheduled).SetLabels(map[string]string{"team": "payments", "release": "canary"})
++
++	checkRoundTrip(t, cluster, "", "--filter", "Pod", "--selector", "team==platform,release!=stable")
++}
++
++func TestSnapshotAnalyzerFlagsOverrideConfiguredFilters(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.config = "active_filters: [Pod]\n"
++	cluster.add(pods, apps, "scheduler", unscheduled)
++	cluster.add(deployments, apps, "proxy", shortDeployment)
++	cluster.add(jobs, apps, "migration", `{"status":{"failed":1}}`)
++	args := []string{"--filter", "Deployment,Job"}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "Deployment", apps+"/proxy")
++	requireFinding(t, want, "Job", apps+"/migration")
++
++	receiver := cluster.handoff(cluster.capture("", false))
++	receiver.configure("active_filters: [Pod]\n")
++	requireFindings(t, receiver.json(false, args...).findings, want)
++}
++
++func TestSnapshotUsesReplayConfiguredAnalyzer(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.config = "active_filters: [GatewayClass]\n"
++	cluster.add(gatewayClasses, "", "public", `{
++		"spec":{"controllerName":"example.test/gateway"},
++		"status":{"conditions":[{"type":"Accepted","status":"False","reason":"Unsupported","message":"controller rejected parameters"}]}
++	}`)
++	cluster.add(pods, apps, "scheduler", unscheduled)
++
++	want := cluster.liveJSON().findings
++	requireFinding(t, want, "GatewayClass", "public")
++	cluster.configure("active_filters: [Pod]\n")
++	receiver := cluster.handoff(cluster.capture("", false))
++	receiver.configure("active_filters: [GatewayClass]\n")
++	requireFindings(t, receiver.json(false).findings, want)
++}
++
++func TestSnapshotIngressResolvesBackendRemovedAfterCapture(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(ingresses, apps, "storefront", ingressSpec("", []string{"backend"}, "")).SetLabels(map[string]string{"review": "yes"})
++	cluster.add(ingresses, apps, "other", ingressSpec("", []string{"other-backend"}, ""))
++	cluster.add(services, apps, "backend", httpService)
++
++	args := []string{"--filter", "Ingress", "--namespace", apps, "--selector", "review=yes"}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "Ingress", apps+"/storefront")
++	path := cluster.capture("", false)
++	cluster.remove(services, apps, "backend")
++	afterDeletion := cluster.liveJSON(args...).findings
++	if slices.Equal(afterDeletion, want) {
++		t.Fatalf("deleting the backend did not change the live findings: %v", afterDeletion)
++	}
++
++	receiver := cluster.handoff(path)
++	requireFindings(t, receiver.json(false, args...).findings, want)
++}
++
++func TestSnapshotIngressResolvesClusterScopedClass(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(ingressClasses, "", "internal", `{"spec":{"controller":"example.test/ingress"}}`)
++	cluster.add(services, apps, "backend", httpService)
++	cluster.add(ingresses, apps, "known-class", ingressSpec("internal", []string{"backend"}, "")).SetLabels(map[string]string{"review": "yes"})
++	cluster.add(ingresses, apps, "missing-class", ingressSpec("missing", []string{"backend"}, "")).SetLabels(map[string]string{"review": "yes"})
++
++	checkRoundTrip(t, cluster, apps, "--namespace", apps, "--filter", "Ingress", "--selector", "review=yes")
++}
++
++func TestSnapshotIngressReportsConfirmedMissingBackend(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(ingresses, apps, "storefront", ingressSpec("gce", []string{"missing-backend"}, ""))
++
++	checkRoundTrip(t, cluster, "", "--filter", "Ingress")
++}
++
++func TestSnapshotIngressKeepsConfirmedAbsenceBesideDeniedBackend(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(ingresses, apps, "storefront", ingressSpec("gce", []string{"hidden-backend", "missing-backend"}, ""))
++	cluster.add(services, apps, "hidden-backend", httpService)
++	args := []string{"--filter", "Ingress", "--namespace", apps}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "Ingress", apps+"/storefront")
++	cluster.denyObject(services, apps, "hidden-backend")
++
++	receiver := cluster.handoff(cluster.capture(apps, true))
++	requireFindings(t, receiver.json(true, args...).findings, want)
++}
++
++func TestSnapshotReportsDeniedBackendEvidence(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(ingresses, apps, "storefront", ingressSpec("gce", []string{"hidden-backend"}, ""))
++	cluster.add(services, apps, "hidden-backend", httpService)
++	args := []string{"--filter", "Ingress"}
++	want := cluster.liveJSON(args...).findings
++	requireFindings(t, want, nil)
++	complete := receive(t, cluster.capture("", false))
++	cluster.denyObject(services, apps, "hidden-backend")
++
++	receiver := cluster.handoff(cluster.capture("", true))
++	checkAvailabilityChange(t, complete, receiver, want, args...)
++}
++
++func TestSnapshotDistinguishesUnavailableResourceEndpointFromAbsentObject(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(ingresses, apps, "storefront", ingressSpec("", []string{"backend"}, ""))
++	cluster.add(services, apps, "backend", httpService)
++	args := []string{"--filter", "Ingress"}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "Ingress", apps+"/storefront")
++	complete := receive(t, cluster.capture("", false))
++	cluster.failOn(func(read apiRead) *apierrors.StatusError {
++		if read.resource == services {
++			return unavailableEndpoint()
++		}
++		return nil
++	})
++
++	receiver := cluster.handoff(cluster.capture("", true))
++	checkAvailabilityChange(t, complete, receiver, want, args...)
++}
++
++func TestSnapshotTLSSecretAvailabilityIsNamespaced(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(services, apps, "backend", httpService)
++	cluster.add(services, edge, "backend", httpService)
++	cluster.add(ingresses, apps, "storefront", ingressSpec("gce", []string{"backend"}, "cert"))
++	cluster.add(ingresses, edge, "storefront", ingressSpec("gce", []string{"backend"}, "cert"))
++	cluster.add(secrets, apps, "cert", `{"type":"kubernetes.io/tls","data":{"tls.crt":"Y2VydA==","tls.key":"a2V5"}}`)
++
++	checkRoundTrip(t, cluster, "", "--filter", "Ingress")
++}
++
++func TestSnapshotDaemonSetKeepsReadinessFindingWhenPullSecretIsDenied(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(daemonSets, apps, "agent", `{
++		"spec":{"template":{"spec":{"imagePullSecrets":[{"name":"registry"}]}}},
++		"status":{"desiredNumberScheduled":2,"numberReady":1}
++	}`)
++	cluster.add(secrets, apps, "registry", `{"type":"Opaque"}`)
++	args := []string{"--filter", "DaemonSet"}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "DaemonSet", apps+"/agent")
++	cluster.denyObject(secrets, apps, "registry")
++
++	receiver := cluster.handoff(cluster.capture("", true))
++	requireFindings(t, receiver.json(true, args...).findings, want)
++}
++
++func TestSnapshotOmitsSecretPayload(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	const payload = "synthetic-tls-private-content-F29aB"
++	secret := cluster.add(secrets, apps, "cert", fmt.Sprintf(
++		`{"type":"kubernetes.io/tls","data":{"tls.crt":"Y2VydA==","tls.key":%q}}`,
++		base64.StdEncoding.EncodeToString([]byte(payload))))
++	requireSecretOmission(t, cluster, secret, payload)
++}
++
++func TestSnapshotOmitsNonIdentitySecretMetadata(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	secret := cluster.add(secrets, apps, "cert", `{"type":"kubernetes.io/tls","data":{"tls.crt":"Y2VydA==","tls.key":"a2V5"}}`)
++	secret.SetLabels(map[string]string{"private-label-Hq7n": "private-label-value-Q7nz"})
++	secret.SetAnnotations(map[string]string{"example.test/private-annotation-Kd6b": "private-annotation-value-B9kf"})
++
++	requireSecretOmission(t, cluster, secret, "private-label-Hq7n", "private-label-value-Q7nz",
++		"private-annotation-Kd6b", "private-annotation-value-B9kf")
++}
++
++func TestSnapshotOmitsKubernetesClientCredential(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.bearerToken = "synthetic-kubernetes-client-token-Q75v"
++	cluster.add(pods, apps, "scheduler", unscheduled)
++	args := []string{"--filter", "Pod"}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "Pod", apps+"/scheduler")
++
++	receiver := cluster.handoff(cluster.capture("", false))
++	requireFindings(t, receiver.json(false, args...).findings, want)
++	requireOmitted(t, receiver.path, cluster.bearerToken)
++}
++
++func TestSnapshotOmitsAIClientCredentials(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	const password = "synthetic-AI-provider-password-Hv93"
++	const header = "synthetic-AI-provider-header-Km1b"
++	cluster.config = fmt.Sprintf(`ai:
++  defaultprovider: openai
++  providers:
++    - name: openai
++      password: %s
++      customHeaders:
++        - X-Api-Key: [%s]
++`, password, header)
++	cluster.add(pods, apps, "scheduler", unscheduled)
++	args := []string{"--filter", "Pod"}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "Pod", apps+"/scheduler")
++
++	receiver := cluster.handoff(cluster.capture("", false))
++	requireFindings(t, receiver.json(false, args...).findings, want)
++	requireOmitted(t, receiver.path, password, header)
++}
++
++func TestSnapshotPodFindingIncludesUnselectedOwnerChain(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	pod := cluster.add(pods, apps, "web-pod", unscheduled)
++	pod.SetLabels(map[string]string{"review": "yes"})
++	pod.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "web-rs", UID: "web-rs-uid"}})
++	replicaSet := cluster.add(replicaSets, apps, "web-rs", `{}`)
++	replicaSet.SetUID("web-rs-uid")
++	replicaSet.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: "web", UID: "web-uid"}})
++	deployment := cluster.add(deployments, apps, "web", `{}`)
++	deployment.SetUID("web-uid")
++	args := []string{"--filter", "Pod", "--namespace", apps, "--selector", "review=yes"}
++	want := cluster.liveJSON(args...).findings
++	if found := requireFinding(t, want, "Pod", apps+"/web-pod"); found.parent != "Deployment/web" {
++		t.Fatalf("live Pod finding has unexpected parent: %+v", found)
++	}
++
++	receiver := cluster.handoff(cluster.capture(apps, false))
++	requireFindings(t, receiver.json(false, args...).findings, want)
++}
++
++func TestSnapshotReplaysLatestPodEvent(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(pods, apps, "web", creatingPod)
++	cluster.event(apps, "web", "Pod", "FailedMount", "most recent mount failure", "2001-02-03T04:05:07Z")
++	cluster.event(apps, "web", "Pod", "FailedMount", "older mount failure", "2001-02-03T04:05:06Z")
++	cluster.event(apps, "other", "Pod", "FailedMount", "unrelated mount failure", "2001-02-03T04:05:08Z")
++	cluster.event(edge, "web", "Pod", "FailedMount", "other namespace mount failure", "2001-02-03T04:05:09Z")
++
++	checkRoundTrip(t, cluster, "", "--filter", "Pod", "--namespace", apps)
++}
++
++func TestSnapshotReplaysPVCProvisioningEvent(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(claims, apps, "data", `{"status":{"phase":"Pending"}}`)
++	cluster.add(claims, apps, "waiting", `{"status":{"phase":"Pending"}}`)
++	cluster.event(apps, "data", "PersistentVolumeClaim", "ProvisioningFailed", "storage quota prevented provisioning", "2001-02-03T04:05:06Z")
++	cluster.event(apps, "waiting", "PersistentVolumeClaim", "ExternalProvisioning", "waiting for external provisioner", "2001-02-03T04:05:06Z")
++
++	checkRoundTrip(t, cluster, apps, "--filter", "PersistentVolumeClaim", "--namespace", apps)
++}
++
++func TestSnapshotReplaysStatefulSetCreationEvent(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(services, apps, "database", httpService)
++	cluster.add(statefulSets, apps, "database", `{"spec":{"serviceName":"database","replicas":1}}`)
++	cluster.event(apps, "database", "StatefulSet", "FailedCreate", "quota blocked creation of the first replica", "2001-02-03T04:05:06Z")
++
++	checkRoundTrip(t, cluster, "", "--filter", "StatefulSet")
++}
++
++func TestSnapshotStatefulSetKeepsFindingForReadableReplica(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(services, apps, "database", httpService)
++	cluster.add(statefulSets, apps, "database", `{"spec":{"serviceName":"database","replicas":2},"status":{"availableReplicas":1}}`)
++	cluster.add(pods, apps, "database-0", `{"status":{"phase":"Running"}}`)
++	cluster.add(pods, apps, "database-1", `{"status":{"phase":"Pending"}}`)
++	args := []string{"--filter", "StatefulSet", "--namespace", apps}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "StatefulSet", apps+"/database")
++	// Pod LIST remains readable, and GET for the later replica still works.
++	cluster.failOn(func(read apiRead) *apierrors.StatusError {
++		if read.resource == pods && read.namespace == apps && read.name == "database-0" {
++			return forbidden(read)
++		}
++		return nil
++	})
++
++	receiver := cluster.handoff(cluster.capture(apps, true))
++	requireFindings(t, receiver.json(true, args...).findings, want)
++}
++
++func TestSnapshotServiceUsesSelectorFromUnselectedService(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(services, apps, "web", `{"spec":{"selector":{"app":"frontend"},"ports":[{"port":80}]}}`)
++	cluster.add(endpoints, apps, "web", `{}`).SetLabels(map[string]string{"review": "yes"})
++
++	checkRoundTrip(t, cluster, "", "--filter", "Service", "--selector", "review=yes")
++}
++
++func TestSnapshotServiceKeepsEndpointFindingWhenEventsAreDenied(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(services, apps, "web", httpService)
++	cluster.add(endpoints, apps, "web", `{"subsets":[{"notReadyAddresses":[{"ip":"192.0.2.4","targetRef":{"kind":"Pod","name":"web-pod"}}],"ports":[{"port":80}]}]}`)
++	args := []string{"--filter", "Service"}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "Service", apps+"/web")
++	cluster.denyResource(events)
++
++	receiver := cluster.handoff(cluster.capture("", true))
++	requireFindings(t, receiver.json(true, args...).findings, want)
++}
++
++func TestSnapshotConfigMapUsesUnselectedPodConsumer(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(configMaps, apps, "active", `{"data":{"setting":"value"}}`).SetLabels(map[string]string{"review": "yes"})
++	cluster.add(configMaps, apps, "unused", `{"data":{"setting":"value"}}`).SetLabels(map[string]string{"review": "yes"})
++	cluster.add(pods, apps, "runner", `{"spec":{"volumes":[{"name":"settings","projected":{"sources":[{"configMap":{"name":"active"}}]}}]}}`)
++
++	checkRoundTrip(t, cluster, apps, "--filter", "ConfigMap", "--namespace", apps, "--selector", "review=yes")
++}
++
++func TestSnapshotConfigMapKeepsEmptyFindingWhenPodsAreDenied(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(configMaps, apps, "empty", `{}`)
++	cluster.add(pods, apps, "runner", `{"spec":{"volumes":[{"name":"settings","configMap":{"name":"empty"}}]}}`)
++	args := []string{"--filter", "ConfigMap"}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "ConfigMap", apps+"/empty")
++	cluster.denyResource(pods)
++
++	receiver := cluster.handoff(cluster.capture("", true))
++	requireFindings(t, receiver.json(true, args...).findings, want)
++}
++
++func TestSnapshotNetworkPolicyChecksPodsWithinSelectedNamespace(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(networkPolicies, apps, "frontend", `{"spec":{"podSelector":{"matchLabels":{"app":"frontend"}}}}`).
++		SetLabels(map[string]string{"review": "yes"})
++	cluster.add(pods, edge, "frontend", `{}`).SetLabels(map[string]string{"app": "frontend"})
++
++	checkRoundTrip(t, cluster, "", "--filter", "NetworkPolicy", "--selector", "review=yes", "--namespace", apps)
++}
++
++func TestSnapshotNetworkPolicyKeepsIndependentPolicyFindingWhenPodsAreDenied(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(networkPolicies, apps, "restricted", `{"spec":{"podSelector":{"matchLabels":{"app":"frontend"}}}}`)
++	cluster.add(networkPolicies, apps, "unrestricted", `{"spec":{"podSelector":{}}}`)
++	cluster.add(pods, apps, "frontend", `{}`).SetLabels(map[string]string{"app": "frontend"})
++	args := []string{"--filter", "NetworkPolicy", "--namespace", apps}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "NetworkPolicy", apps+"/unrestricted")
++	cluster.denyResource(pods)
++
++	receiver := cluster.handoff(cluster.capture(apps, true))
++	requireFindings(t, receiver.json(true, args...).findings, want)
++}
++
++func TestSnapshotHPAUsesResourcesFromUnselectedScaleTarget(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(autoscalers, apps, "web", `{"spec":{"scaleTargetRef":{"apiVersion":"apps/v1","kind":"Deployment","name":"web"},"maxReplicas":5}}`).
++		SetLabels(map[string]string{"review": "yes"})
++	cluster.add(deployments, apps, "web", `{"spec":{"template":{"spec":{"containers":[{"name":"web","image":"example.test/web:1"}]}}}}`)
++
++	checkRoundTrip(t, cluster, "", "--filter", "HorizontalPodAutoscaler", "--namespace", apps, "--selector", "review=yes")
++}
++
++func TestSnapshotHPAKeepsConditionWhenScaleTargetIsDenied(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(autoscalers, apps, "web", `{
++		"spec":{"scaleTargetRef":{"apiVersion":"apps/v1","kind":"Deployment","name":"web"},"maxReplicas":5},
++		"status":{"conditions":[{"type":"ScalingActive","status":"False","reason":"MetricsUnavailable","message":"metrics have no samples"}]}
++	}`)
++	cluster.add(deployments, apps, "web", `{"spec":{"template":{"spec":{"containers":[{"name":"web","image":"example.test/web:1",
++		"resources":{"requests":{"cpu":"100m"},"limits":{"cpu":"500m"}}}]}}}}`)
++	args := []string{"--filter", "HorizontalPodAutoscaler"}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "HorizontalPodAutoscaler", apps+"/web")
++	cluster.denyObject(deployments, apps, "web")
++
++	receiver := cluster.handoff(cluster.capture("", true))
++	requireFindings(t, receiver.json(true, args...).findings, want)
++}
++
++func TestSnapshotReplaysDisruptionBudgetCondition(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(disruptionBudgets, apps, "web", `{
++		"spec":{"minAvailable":1,"selector":{"matchLabels":{"app":"web"}}},
++		"status":{"conditions":[{"type":"DisruptionAllowed","status":"False","reason":"InsufficientPods"}]}
++	}`)
++
++	checkRoundTrip(t, cluster, "", "--filter", "PodDisruptionBudget", "--namespace", apps)
++}
++
++func TestSnapshotHTTPRouteReadsGatewayOutsideCapturedNamespace(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(gateways, edge, "public", `{"spec":{"gatewayClassName":"public","listeners":[
++		{"name":"http","port":80,"protocol":"HTTP","allowedRoutes":{"namespaces":{"from":"Same"}}}
++	]}}`)
++	cluster.add(routes, apps, "checkout", `{"spec":{"parentRefs":[{"name":"public","namespace":"edge"}]}}`).
++		SetLabels(map[string]string{"review": "yes"})
++
++	checkRoundTrip(t, cluster, apps, "--filter", "HTTPRoute", "--namespace", apps, "--selector", "review=yes")
++}
++
++func TestSnapshotHTTPRouteReadsUnselectedBackendPort(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(routes, apps, "checkout", `{"spec":{"rules":[{"backendRefs":[{"name":"backend","port":8080}]}]}}`).
++		SetLabels(map[string]string{"review": "yes"})
++	cluster.add(services, apps, "backend", httpService)
++
++	checkRoundTrip(t, cluster, "", "--filter", "HTTPRoute", "--selector", "review=yes")
++}
++
++func TestSnapshotHTTPRouteKeepsMissingBackendWhenGatewayIsDenied(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(routes, apps, "checkout", `{"spec":{
++		"parentRefs":[{"name":"public","namespace":"edge"}],
++		"rules":[{"backendRefs":[{"name":"missing-backend","port":80}]}]
++	}}`)
++	cluster.add(gateways, edge, "public", `{"spec":{"gatewayClassName":"public","listeners":[
++		{"name":"http","port":80,"protocol":"HTTP","allowedRoutes":{"namespaces":{"from":"All"}}}
++	]}}`)
++	args := []string{"--filter", "HTTPRoute", "--namespace", apps}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "HTTPRoute", apps+"/checkout")
++	cluster.denyResource(gateways)
++
++	receiver := cluster.handoff(cluster.capture(apps, true))
++	requireFindings(t, receiver.json(true, args...).findings, want)
++}
++
++func TestSnapshotGatewayResolvesClusterScopedClass(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(gatewayClasses, "", "public", `{"spec":{"controllerName":"example.test/gateway"}}`)
++	cluster.add(gateways, apps, "public", `{
++		"spec":{"gatewayClassName":"public"},
++		"status":{"conditions":[{"type":"Programmed","status":"False","reason":"Pending","message":"address allocation pending"}]}
++	}`)
++
++	checkRoundTrip(t, cluster, apps, "--filter", "Gateway", "--namespace", apps)
++}
++
++func TestSnapshotValidatingWebhookUsesReceiverPodsOutsideScope(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(validatingWebhooks, "", "admission", webhook("receiver.example.test", edge, "receiver"))
++	cluster.add(services, edge, "receiver", `{"spec":{"selector":{"app":"receiver"},"ports":[{"port":443}]}}`)
++	cluster.add(pods, edge, "receiver", `{"status":{"phase":"Pending"}}`).SetLabels(map[string]string{"app": "receiver"})
++
++	checkRoundTrip(t, cluster, apps, "--filter", "ValidatingWebhookConfiguration", "--namespace", apps)
++}
++
++func TestSnapshotMutatingWebhookKeepsReadableSiblingReceiver(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(mutatingWebhooks, "", "application-admission", webhook("application.example.test", apps, "receiver"))
++	cluster.add(mutatingWebhooks, "", "edge-admission", webhook("edge.example.test", edge, "receiver"))
++	cluster.add(services, apps, "receiver", `{"spec":{"selector":{"app":"receiver"},"ports":[{"port":443}]}}`)
++	cluster.add(services, edge, "receiver", `{"spec":{"selector":{"app":"receiver"},"ports":[{"port":443}]}}`)
++	cluster.add(pods, apps, "receiver", `{"status":{"phase":"Pending"}}`).SetLabels(map[string]string{"app": "receiver"})
++	cluster.add(pods, edge, "receiver", `{"status":{"phase":"Running"}}`).SetLabels(map[string]string{"app": "receiver"})
++	args := []string{"--filter", "MutatingWebhookConfiguration", "--namespace", apps}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "MutatingWebhookConfiguration", "/application.example.test")
++	cluster.failOn(func(read apiRead) *apierrors.StatusError {
++		if read.resource == pods && read.namespace != apps {
++			return forbidden(read)
++		}
++		return nil
++	})
++
++	receiver := cluster.handoff(cluster.capture(apps, true))
++	requireFindings(t, receiver.json(true, args...).findings, want)
++}
++
++func TestSnapshotStorageKeepsVolumeFindingWhenClassesAreDenied(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(volumes, "", "archive", `{"status":{"phase":"Released"}}`)
++	args := []string{"--filter", "Storage"}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "Storage/PersistentVolume", "archive")
++	cluster.denyResource(storageClasses)
++
++	receiver := cluster.handoff(cluster.capture("", true))
++	requireFindings(t, receiver.json(true, args...).findings, want)
++}
++
++func TestSnapshotSecurityKeepsRoleFindingWhenServiceAccountsAreDenied(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(roleBindings, apps, "operator", `{"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"operator"}}`)
++	cluster.add(roles, apps, "operator", `{"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["*"]}]}`)
++	args := []string{"--filter", "Security"}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "Security/RoleBinding", apps+"/operator")
++	cluster.denyResource(serviceAccounts)
++
++	receiver := cluster.handoff(cluster.capture("", true))
++	requireFindings(t, receiver.json(true, args...).findings, want)
++}
++
++func TestSnapshotReplaysCatalogSourceConnectivity(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(catalogSources, apps, "mirror", disconnectedCatalog)
++	cluster.add(catalogSources, apps, "upstream", `{"status":{"connectionState":{"lastObservedState":"READY","address":"upstream:50051"}}}`)
++
++	checkRoundTrip(t, cluster, "", "--filter", "CatalogSource")
++}
++
++func TestSnapshotReplaysClusterScopedOperatorConditions(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(clusterExtensions, "", "example", `{
++		"spec":{"source":{"sourceType":"Catalog","catalog":{"packageName":"example","upgradeConstraintPolicy":"CatalogProvided"}}},
++		"status":{"conditions":[{"type":"Installed","status":"False","reason":"InstallFailed","message":"package cannot be resolved"}]}
++	}`)
++	cluster.add(clusterCatalogs, "", "community", `{
++		"spec":{"source":{"type":"Image","image":{"ref":"registry.example.test/catalog:1"}}},
++		"status":{"conditions":[{"type":"Serving","status":"False","reason":"ImagePullFailed","message":"catalog image is unavailable"}]}
++	}`)
++	args := []string{"--filter", "ClusterExtension,ClusterCatalog"}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "ClusterExtension", "example")
++	requireFinding(t, want, "ClusterCatalog", "community")
++
++	receiver := cluster.handoff(cluster.capture("", false))
++	requireFindings(t, receiver.json(false, args...).findings, want)
++}
++
++func TestSnapshotSelectsMultipleOperatorLifecycleChecks(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(serviceVersions, apps, "example.v1", `{"status":{"phase":"Failed"}}`)
++	cluster.add(subscriptions, apps, "example", `{"status":{"state":"UpgradeAvailable"}}`)
++	cluster.add(installPlans, apps, "example", `{"status":{"phase":"RequiresApproval"}}`)
++	cluster.add(catalogSources, apps, "catalog", disconnectedCatalog)
++	args := []string{"--filter", "ClusterServiceVersion,Subscription,InstallPlan"}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "ClusterServiceVersion", apps+"/example.v1")
++	requireFinding(t, want, "Subscription", apps+"/example")
++	requireFinding(t, want, "InstallPlan", apps+"/example")
++
++	receiver := cluster.handoff(cluster.capture("", false))
++	requireFindings(t, receiver.json(false, args...).findings, want)
++}
++
++func TestSnapshotReplaysOperatorGroupConflict(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(operatorGroups, apps, "first", `{}`)
++	cluster.add(operatorGroups, apps, "second", `{}`)
++	cluster.add(operatorGroups, edge, "first", `{}`)
++
++	checkRoundTrip(t, cluster, "", "--filter", "OperatorGroup")
++}
++
++func TestSnapshotReportsPrimaryCollectionUnavailable(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(pods, apps, "healthy", `{"status":{"phase":"Running"}}`)
++	cluster.add(deployments, apps, "proxy", shortDeployment)
++	args := []string{"--filter", "Pod,Deployment"}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "Deployment", apps+"/proxy")
++	complete := receive(t, cluster.capture("", false))
++	cluster.denyResource(pods)
++
++	receiver := cluster.handoff(cluster.capture("", true))
++	checkAvailabilityChange(t, complete, receiver, want, args...)
++}
++
++func TestSnapshotUsesUsualTextOutput(t *testing.T) {
++	t.Parallel()
++	cluster := newCluster(t)
++	cluster.add(pods, apps, "scheduler", unscheduled)
++	args := []string{"--filter", "Pod"}
++	want := requireFinding(t, cluster.liveJSON(args...).findings, "Pod", apps+"/scheduler")
++
++	receiver := cluster.handoff(cluster.capture("", false))
++	out := receiver.analyze(args...)
++	out.requireSuccess(t)
++	if !strings.Contains(out.stdout, want.name) || !strings.Contains(out.stdout, want.text) {
++		t.Fatalf("default output lacks the Pod diagnostic %q for %s\n%s", want.text, want.name, out)
++	}
++}
++
++const (
++	unscheduled         = `{"status":{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"False","reason":"Unschedulable","message":"no node matches the requested affinity"}]}}`
++	evicted             = `{"status":{"phase":"Failed","reason":"Evicted","message":"node ran out of ephemeral storage"}}`
++	creatingPod         = `{"status":{"phase":"Pending","containerStatuses":[{"name":"web","state":{"waiting":{"reason":"ContainerCreating"}}}]}}`
++	shortDeployment     = `{"spec":{"replicas":3},"status":{"replicas":3,"readyReplicas":1}}`
++	httpService         = `{"spec":{"ports":[{"port":80}]}}`
++	disconnectedCatalog = `{"status":{"connectionState":{"lastObservedState":"TRANSIENT_FAILURE","address":"mirror:50051"}}}`
++)
++
++func ingressSpec(class string, backends []string, certificate string) string {
++	var paths []string
++	for _, name := range backends {
++		paths = append(paths, fmt.Sprintf(`{"path":"/%s","pathType":"Prefix","backend":{"service":{"name":%q,"port":{"number":80}}}}`, name, name))
++	}
++	spec := fmt.Sprintf(`"rules":[{"http":{"paths":[%s]}}]`, strings.Join(paths, ","))
++	if class != "" {
++		spec += fmt.Sprintf(`,"ingressClassName":%q`, class)
++	}
++	if certificate != "" {
++		spec += fmt.Sprintf(`,"tls":[{"secretName":%q}]`, certificate)
++	}
++	return `{"spec":{` + spec + `}}`
++}
++
++func webhook(name, namespace, service string) string {
++	return fmt.Sprintf(`{"webhooks":[{"name":%q,
++		"admissionReviewVersions":["v1"],"sideEffects":"None",
++		"clientConfig":{"service":{"namespace":%q,"name":%q}}}]}`, name, namespace, service)
++}
++
++// The CLI is built once per Go test invocation. Each capture and replay runs
++// in a separate process, with its own working directory and configuration.
++var cliPath string
++
++func TestMain(m *testing.M) {
++	os.Exit(runSuite(m))
++}
++
++func runSuite(m *testing.M) int {
++	dir, err := os.MkdirTemp("", "k8sgpt-snapshot-cli-")
++	if err != nil {
++		fmt.Fprintln(os.Stderr, err)
++		return 1
++	}
++	defer os.RemoveAll(dir)
++
++	cliPath = filepath.Join(dir, "k8sgpt")
++	build := exec.Command("go", "build", "-mod=readonly", "-p=2", "-o", cliPath, "github.com/k8sgpt-ai/k8sgpt")
++	build.Env = append(os.Environ(), "GOPROXY=off")
++	if output, err := build.CombinedOutput(); err != nil {
++		fmt.Fprintf(os.Stderr, "build k8sgpt: %v\n%s", err, output)
++		return 1
++	}
++	return m.Run()
++}
++
++type cliOutput struct {
++	stdout string
++	stderr string
++	err    error
++}
++
++func (o cliOutput) String() string {
++	return fmt.Sprintf("exit: %v\nstdout:\n%s\nstderr:\n%s", o.err, o.stdout, o.stderr)
++}
++
++func (o cliOutput) requireSuccess(t *testing.T) {
++	t.Helper()
++	if o.err != nil {
++		t.Fatalf("k8sgpt command failed\n%s", o)
++	}
++}
++
++func runCLI(t *testing.T, home string, args ...string) cliOutput {
++	t.Helper()
++	command := exec.CommandContext(t.Context(), cliPath, args...)
++	command.Dir = home
++	command.Env = []string{
++		"PATH=" + os.Getenv("PATH"),
++		"HOME=" + home,
++		"XDG_CONFIG_HOME=" + filepath.Join(home, "config"),
++		"NO_COLOR=1",
++	}
++	var stdout, stderr bytes.Buffer
++	command.Stdout = &stdout
++	command.Stderr = &stderr
++	err := command.Run()
++	return cliOutput{stdout.String(), stderr.String(), err}
++}
++
++type recipient struct {
++	t          *testing.T
++	home       string
++	path       string
++	configPath string
++}
++
++func (r *recipient) configure(config string) {
++	r.t.Helper()
++	r.configPath = filepath.Join(r.home, "analysis.yaml")
++	writeFile(r.t, r.configPath, []byte(config))
++}
++
++func (r *recipient) analyze(args ...string) cliOutput {
++	r.t.Helper()
++	command := []string{"analyze", "--snapshot", r.path}
++	if r.configPath != "" {
++		command = append(command, "--config", r.configPath)
++	}
++	return runCLI(r.t, r.home, append(command, args...)...)
++}
++
++func (r *recipient) json(partial bool, args ...string) analysisReport {
++	r.t.Helper()
++	out := r.analyze(append([]string{"--output", "json"}, args...)...)
++	if !partial {
++		out.requireSuccess(r.t)
++	}
++	return requireReport(r.t, out)
++}
++
++func checkRoundTrip(t *testing.T, cluster *testCluster, captureNamespace string, args ...string) {
++	t.Helper()
++	want := cluster.liveJSON(args...).findings
++	if len(want) == 0 {
++		t.Fatalf("live analysis with %v produced no findings for this fixture", args)
++	}
++	receiver := cluster.handoff(cluster.capture(captureNamespace, false))
++	requireFindings(t, receiver.json(false, args...).findings, want)
++}
++
++func checkAvailabilityChange(t *testing.T, complete, partial *recipient, want []finding, args ...string) {
++	t.Helper()
++	reference := complete.json(false, args...)
++	requireFindings(t, reference.findings, want)
++	out := partial.analyze(append([]string{"--output", "json"}, args...)...)
++	report, ok := parseReport(out.stdout)
++	if !ok {
++		if len(want) == 0 && out.err != nil && strings.TrimSpace(out.stdout+out.stderr) != "" {
++			return
++		}
++		t.Fatalf("expected findings and an incomplete-evidence diagnostic\n%s", out)
++	}
++	requireFindings(t, report.findings, want)
++	if !signalsUnavailable(report, out, reference) {
++		t.Fatalf("unavailable evidence was indistinguishable from complete evidence\n%s", out)
++	}
++}
++
++type finding struct {
++	kind   string
++	name   string
++	parent string
++	text   string
++}
++
++type analysisReport struct {
++	findings []finding
++	fields   map[string]json.RawMessage
++	aside    string
++	stderr   string
++}
++
++func parseReport(stdout string) (analysisReport, bool) {
++	// Some live analyzers print a diagnostic line before the JSON report.
++	for offset := 0; offset < len(stdout); {
++		line, rest, _ := strings.Cut(stdout[offset:], "\n")
++		if strings.HasPrefix(strings.TrimSpace(line), "{") {
++			var report analysisReport
++			decoder := json.NewDecoder(strings.NewReader(stdout[offset:]))
++			if decoder.Decode(&report.fields) == nil {
++				if _, hasResults := report.fields["results"]; hasResults {
++					var results []struct {
++						Kind         string
++						Name         string
++						ParentObject string
++						Error        []struct{ Text string }
++					}
++					if err := json.Unmarshal(report.fields["results"], &results); err == nil {
++						for _, result := range results {
++							for _, failure := range result.Error {
++								report.findings = append(report.findings, finding{
++									kind: result.Kind, name: result.Name, parent: result.ParentObject,
++									text: strings.Join(strings.Fields(failure.Text), " "),
++								})
++							}
++						}
++						slices.SortFunc(report.findings, func(a, b finding) int {
++							return cmp.Or(cmp.Compare(a.kind, b.kind), cmp.Compare(a.name, b.name),
++								cmp.Compare(a.parent, b.parent), cmp.Compare(a.text, b.text))
++						})
++						report.aside = strings.TrimSpace(stdout[:offset] + stdout[offset+int(decoder.InputOffset()):])
++						return report, true
++					}
++				}
++			}
++		}
++		offset = len(stdout) - len(rest)
++	}
++	return analysisReport{}, false
++}
++
++func requireReport(t *testing.T, out cliOutput) analysisReport {
++	t.Helper()
++	report, ok := parseReport(out.stdout)
++	if !ok {
++		t.Fatalf("expected an analysis JSON report\n%s", out)
++	}
++	report.stderr = strings.TrimSpace(out.stderr)
++	return report
++}
++
++func requireFinding(t *testing.T, findings []finding, kind, name string) finding {
++	t.Helper()
++	for _, found := range findings {
++		if found.kind == kind && found.name == name {
++			return found
++		}
++	}
++	t.Fatalf("live analysis lacked a %s finding for %s: %+v", kind, name, findings)
++	return finding{}
++}
++
++func requireFindings(t *testing.T, got, want []finding) {
++	t.Helper()
++	if !slices.Equal(got, want) {
++		t.Errorf("findings differ\n got: %+v\nwant: %+v", got, want)
++	}
++}
++
++func signalsUnavailable(got analysisReport, out cliOutput, complete analysisReport) bool {
++	// Accept the existing error field, other structured diagnostics, a
++	// changed analysis status, or a diagnostic accompanying the JSON report.
++	stderr := strings.TrimSpace(out.stderr)
++	if out.err != nil || (stderr != "" && stderr != complete.stderr) || (got.aside != "" && got.aside != complete.aside) {
++		return true
++	}
++	for name, value := range got.fields {
++		if bytes.Equal(value, complete.fields[name]) {
++			continue
++		}
++		key := strings.ToLower(name)
++		for _, diagnostic := range []string{"status", "error", "warning", "diagnos", "partial", "incomplete", "unavailab", "coverage", "evidence"} {
++			if !strings.Contains(key, diagnostic) {
++				continue
++			}
++			var compact bytes.Buffer
++			if json.Compact(&compact, value) == nil {
++				switch compact.String() {
++				case "null", "false", "0", "[]", "{}", `""`:
++				default:
++					return true
++				}
++			}
++		}
++	}
++	return false
++}
++
++func requireSecretOmission(t *testing.T, cluster *testCluster, secret *unstructured.Unstructured, markers ...string) {
++	t.Helper()
++	cluster.add(services, apps, "backend", httpService)
++	cluster.add(ingresses, apps, "storefront", ingressSpec("", []string{"backend"}, secret.GetName()))
++	args := []string{"--filter", "Ingress", "--namespace", apps}
++	want := cluster.liveJSON(args...).findings
++	requireFinding(t, want, "Ingress", apps+"/storefront")
++
++	receiver := cluster.handoff(cluster.capture(apps, false))
++	requireFindings(t, receiver.json(false, args...).findings, want)
++	requireOmitted(t, receiver.path, markers...)
++}
++
++func requireOmitted(t *testing.T, path string, markers ...string) {
++	t.Helper()
++	data, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, content := range snapshotContents(t, data) {
++		for _, marker := range markers {
++			encoded := []string{marker}
++			for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
++				encoded = append(encoded, encoding.EncodeToString([]byte(marker)))
++			}
++			for _, form := range encoded {
++				if bytes.Contains(content, []byte(form)) {
++					t.Errorf("snapshot contains synthetic sensitive marker %q", marker)
++					break
++				}
++			}
++		}
++	}
++}
++
++func snapshotContents(t *testing.T, data []byte) [][]byte {
++	t.Helper()
++	contents := [][]byte{data}
++	read := func(reader io.ReadCloser) {
++		defer reader.Close()
++		decoded, err := io.ReadAll(reader)
++		if err != nil {
++			t.Fatal(err)
++		}
++		contents = append(contents, snapshotContents(t, decoded)...)
++	}
++	if bytes.HasPrefix(data, []byte{0x1f, 0x8b}) {
++		reader, err := gzip.NewReader(bytes.NewReader(data))
++		if err != nil {
++			t.Fatal(err)
++		}
++		read(reader)
++	}
++	if archive, err := zip.NewReader(bytes.NewReader(data), int64(len(data))); err == nil {
++		for _, member := range archive.File {
++			reader, err := member.Open()
++			if err != nil {
++				t.Fatal(err)
++			}
++			read(reader)
++		}
++	}
++	return contents
++}
++
++func writeFile(t *testing.T, path string, data []byte) {
++	t.Helper()
++	if err := os.WriteFile(path, data, 0600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++type servedResource struct {
++	gvr        schema.GroupVersionResource
++	kind       string
++	namespaced bool
++}
++
++func resource(apiVersion, plural, kind string, namespaced bool) servedResource {
++	group, version, grouped := strings.Cut(apiVersion, "/")
++	if !grouped {
++		group, version = "", apiVersion
++	}
++	return servedResource{schema.GroupVersionResource{Group: group, Version: version, Resource: plural}, kind, namespaced}
++}
++
++var (
++	namespaces         = resource("v1", "namespaces", "Namespace", false)
++	pods               = resource("v1", "pods", "Pod", true)
++	services           = resource("v1", "services", "Service", true)
++	endpoints          = resource("v1", "endpoints", "Endpoints", true)
++	events             = resource("v1", "events", "Event", true)
++	secrets            = resource("v1", "secrets", "Secret", true)
++	configMaps         = resource("v1", "configmaps", "ConfigMap", true)
++	nodes              = resource("v1", "nodes", "Node", false)
++	claims             = resource("v1", "persistentvolumeclaims", "PersistentVolumeClaim", true)
++	volumes            = resource("v1", "persistentvolumes", "PersistentVolume", false)
++	serviceAccounts    = resource("v1", "serviceaccounts", "ServiceAccount", true)
++	deployments        = resource("apps/v1", "deployments", "Deployment", true)
++	replicaSets        = resource("apps/v1", "replicasets", "ReplicaSet", true)
++	statefulSets       = resource("apps/v1", "statefulsets", "StatefulSet", true)
++	daemonSets         = resource("apps/v1", "daemonsets", "DaemonSet", true)
++	jobs               = resource("batch/v1", "jobs", "Job", true)
++	cronJobs           = resource("batch/v1", "cronjobs", "CronJob", true)
++	ingresses          = resource("networking.k8s.io/v1", "ingresses", "Ingress", true)
++	ingressClasses     = resource("networking.k8s.io/v1", "ingressclasses", "IngressClass", false)
++	networkPolicies    = resource("networking.k8s.io/v1", "networkpolicies", "NetworkPolicy", true)
++	autoscalers        = resource("autoscaling/v2", "horizontalpodautoscalers", "HorizontalPodAutoscaler", true)
++	validatingWebhooks = resource("admissionregistration.k8s.io/v1", "validatingwebhookconfigurations", "ValidatingWebhookConfiguration", false)
++	mutatingWebhooks   = resource("admissionregistration.k8s.io/v1", "mutatingwebhookconfigurations", "MutatingWebhookConfiguration", false)
++	storageClasses     = resource("storage.k8s.io/v1", "storageclasses", "StorageClass", false)
++	disruptionBudgets  = resource("policy/v1", "poddisruptionbudgets", "PodDisruptionBudget", true)
++	roles              = resource("rbac.authorization.k8s.io/v1", "roles", "Role", true)
++	roleBindings       = resource("rbac.authorization.k8s.io/v1", "rolebindings", "RoleBinding", true)
++	gatewayClasses     = resource("gateway.networking.k8s.io/v1", "gatewayclasses", "GatewayClass", false)
++	gateways           = resource("gateway.networking.k8s.io/v1", "gateways", "Gateway", true)
++	routes             = resource("gateway.networking.k8s.io/v1", "httproutes", "HTTPRoute", true)
++	catalogSources     = resource("operators.coreos.com/v1alpha1", "catalogsources", "CatalogSource", true)
++	operatorGroups     = resource("operators.coreos.com/v1", "operatorgroups", "OperatorGroup", true)
++	clusterExtensions  = resource("olm.operatorframework.io/v1", "clusterextensions", "ClusterExtension", false)
++	clusterCatalogs    = resource("olm.operatorframework.io/v1", "clustercatalogs", "ClusterCatalog", false)
++	serviceVersions    = resource("operators.coreos.com/v1alpha1", "clusterserviceversions", "ClusterServiceVersion", true)
++	subscriptions      = resource("operators.coreos.com/v1alpha1", "subscriptions", "Subscription", true)
++	installPlans       = resource("operators.coreos.com/v1alpha1", "installplans", "InstallPlan", true)
++
++	resources = []servedResource{
++		namespaces, pods, services, endpoints, events, secrets, configMaps, nodes, claims, volumes, serviceAccounts,
++		resource("v1", "replicationcontrollers", "ReplicationController", true),
++		deployments, replicaSets, statefulSets, daemonSets, jobs, cronJobs,
++		ingresses, ingressClasses, networkPolicies, autoscalers, validatingWebhooks, mutatingWebhooks, storageClasses, roles, roleBindings,
++		disruptionBudgets, gatewayClasses, gateways, routes,
++		catalogSources, operatorGroups, clusterExtensions, clusterCatalogs, serviceVersions, subscriptions, installPlans,
++	}
++)
++
++type apiRead struct {
++	resource  servedResource
++	namespace string
++	name      string
++}
++
++type testCluster struct {
++	t          *testing.T
++	home       string
++	config     string
++	server     *httptest.Server
++	kubeconfig string
++	configPath string
++
++	bearerToken string
++	mu          sync.RWMutex
++	objects     map[servedResource][]*unstructured.Unstructured
++	faults      []func(apiRead) *apierrors.StatusError
++}
++
++func newCluster(t *testing.T) *testCluster {
++	t.Helper()
++	cluster := &testCluster{t: t, home: t.TempDir(), objects: make(map[servedResource][]*unstructured.Unstructured)}
++	cluster.add(namespaces, "", apps, `{"status":{"phase":"Active"}}`)
++	cluster.add(namespaces, "", edge, `{"status":{"phase":"Active"}}`)
++	return cluster
++}
++
++func (c *testCluster) add(resource servedResource, namespace, name, body string) *unstructured.Unstructured {
++	c.t.Helper()
++	var object map[string]any
++	if err := json.Unmarshal([]byte(body), &object); err != nil {
++		c.t.Fatalf("invalid fixture for %s %s/%s: %v", resource.kind, namespace, name, err)
++	}
++	item := &unstructured.Unstructured{Object: object}
++	item.SetAPIVersion(resource.gvr.GroupVersion().String())
++	item.SetKind(resource.kind)
++	item.SetName(name)
++	if namespace != "" {
++		item.SetNamespace(namespace)
++	}
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.objects[resource] = append(c.objects[resource], item)
++	return item
++}
++
++func (c *testCluster) remove(resource servedResource, namespace, name string) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.objects[resource] = slices.DeleteFunc(c.objects[resource], func(item *unstructured.Unstructured) bool {
++		return item.GetNamespace() == namespace && item.GetName() == name
++	})
++}
++
++func (c *testCluster) event(namespace, object, kind, reason, message, when string) {
++	c.add(events, namespace, fmt.Sprintf("%s.%d", object, len(c.objects[events])+1), fmt.Sprintf(`{
++		"involvedObject":{"apiVersion":"v1","kind":%q,"namespace":%q,"name":%q},
++		"type":"Warning","reason":%q,"message":%q,"firstTimestamp":%q,"lastTimestamp":%q,"count":1
++	}`, kind, namespace, object, reason, message, when, when))
++}
++
++func forbidden(read apiRead) *apierrors.StatusError {
++	return apierrors.NewForbidden(read.resource.gvr.GroupResource(), read.name, fmt.Errorf("fixture access denied"))
++}
++
++func unavailableEndpoint() *apierrors.StatusError {
++	return &apierrors.StatusError{ErrStatus: metav1.Status{
++		Status: metav1.StatusFailure, Reason: metav1.StatusReasonNotFound,
++		Code: http.StatusNotFound, Message: "the server could not find the requested resource",
++	}}
++}
++
++func (c *testCluster) failOn(fault func(apiRead) *apierrors.StatusError) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.faults = append(c.faults, fault)
++}
++
++func (c *testCluster) denyResource(resource servedResource) {
++	c.failOn(func(read apiRead) *apierrors.StatusError {
++		if read.resource == resource {
++			return forbidden(read)
++		}
++		return nil
++	})
++}
++
++func (c *testCluster) denyObject(resource servedResource, namespace, name string) {
++	c.failOn(func(read apiRead) *apierrors.StatusError {
++		// Block both the named read and any collection that could reveal the object.
++		if read.resource == resource &&
++			((read.namespace == namespace && (read.name == name || read.name == "")) ||
++				(read.namespace == "" && read.name == "")) {
++			return forbidden(read)
++		}
++		return nil
++	})
++}
++
++func (c *testCluster) start() {
++	c.t.Helper()
++	if c.server != nil {
++		return
++	}
++	if c.bearerToken != "" {
++		c.server = httptest.NewTLSServer(http.HandlerFunc(c.serveHTTP))
++	} else {
++		c.server = httptest.NewServer(http.HandlerFunc(c.serveHTTP))
++	}
++	c.t.Cleanup(c.server.Close)
++
++	apiServer := &clientconfig.Cluster{Server: c.server.URL}
++	if cert := c.server.Certificate(); cert != nil {
++		apiServer.CertificateAuthorityData = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
++	}
++	c.kubeconfig = filepath.Join(c.home, "kubeconfig")
++	if err := clientcmd.WriteToFile(clientconfig.Config{
++		Clusters:       map[string]*clientconfig.Cluster{"fixture": apiServer},
++		AuthInfos:      map[string]*clientconfig.AuthInfo{"user": {Token: c.bearerToken}},
++		Contexts:       map[string]*clientconfig.Context{"fixture": {Cluster: "fixture", AuthInfo: "user"}},
++		CurrentContext: "fixture",
++	}, c.kubeconfig); err != nil {
++		c.t.Fatal(err)
++	}
++	if c.config != "" {
++		c.configure(c.config)
++	}
++}
++
++func (c *testCluster) configure(config string) {
++	c.t.Helper()
++	c.configPath = filepath.Join(c.home, "analysis.yaml")
++	writeFile(c.t, c.configPath, []byte(config))
++}
++
++func (c *testCluster) run(args ...string) cliOutput {
++	c.t.Helper()
++	c.start()
++	flags := []string{"--kubeconfig", c.kubeconfig}
++	if c.configPath != "" {
++		flags = append(flags, "--config", c.configPath)
++	}
++	return runCLI(c.t, c.home, append(flags, args...)...)
++}
++
++func (c *testCluster) liveJSON(args ...string) analysisReport {
++	c.t.Helper()
++	out := c.run(append([]string{"analyze", "--output", "json"}, args...)...)
++	out.requireSuccess(c.t)
++	return requireReport(c.t, out)
++}
++
++func (c *testCluster) capture(namespace string, partial bool) string {
++	c.t.Helper()
++	path := filepath.Join(c.home, "captured.snapshot")
++	args := []string{"dump", "--snapshot", path}
++	if namespace != "" {
++		args = append(args, "--namespace", namespace)
++	}
++	out := c.run(args...)
++	if !partial {
++		out.requireSuccess(c.t)
++	}
++	info, err := os.Stat(path)
++	if err != nil {
++		c.t.Fatalf("dump did not create the requested snapshot: %v\n%s", err, out)
++	}
++	if info.Size() == 0 {
++		c.t.Fatalf("requested snapshot was empty\n%s", out)
++	}
++	return path
++}
++
++func (c *testCluster) handoff(path string) *recipient {
++	c.t.Helper()
++	c.server.Close()
++	receiver := receive(c.t, path)
++	if err := os.RemoveAll(c.home); err != nil {
++		c.t.Fatal(err)
++	}
++	return receiver
++}
++
++func receive(t *testing.T, path string) *recipient {
++	t.Helper()
++	// The receiving process gets only the file, under a new name and home.
++	receiver := &recipient{t: t, home: t.TempDir()}
++	receiver.path = filepath.Join(receiver.home, "received.snapshot")
++	if err := os.Rename(path, receiver.path); err != nil {
++		t.Fatal(err)
++	}
++	return receiver
++}
++
++func (c *testCluster) serveHTTP(w http.ResponseWriter, request *http.Request) {
++	w.Header().Set("Content-Type", "application/json")
++	if c.bearerToken != "" && request.Header.Get("Authorization") != "Bearer "+c.bearerToken {
++		writeStatus(w, apierrors.NewUnauthorized("fixture bearer token required"))
++		return
++	}
++	switch request.URL.Path {
++	case "/version":
++		writeJSON(w, version.Info{Major: "1", Minor: "32", GitVersion: "v1.32.3", Platform: "linux/amd64"})
++		return
++	case "/api":
++		writeJSON(w, metav1.APIVersions{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "APIVersions"}, Versions: []string{"v1"}})
++		return
++	case "/apis":
++		writeJSON(w, discoveryGroups())
++		return
++	}
++
++	groupVersion, parts, ok := resourcePath(request.URL.Path)
++	if !ok {
++		writeStatus(w, unavailableEndpoint())
++		return
++	}
++	if len(parts) == 0 {
++		resourceList := discover(groupVersion)
++		if len(resourceList.APIResources) == 0 {
++			writeStatus(w, unavailableEndpoint())
++			return
++		}
++		writeJSON(w, resourceList)
++		return
++	}
++	read, ok := matchRead(groupVersion, parts)
++	if !ok {
++		writeStatus(w, unavailableEndpoint())
++		return
++	}
++	if request.Method != http.MethodGet {
++		writeStatus(w, apierrors.NewMethodNotSupported(read.resource.gvr.GroupResource(), request.Method))
++		return
++	}
++
++	c.mu.RLock()
++	defer c.mu.RUnlock()
++	for _, fault := range c.faults {
++		if status := fault(read); status != nil {
++			writeStatus(w, status)
++			return
++		}
++	}
++	if read.name != "" {
++		for _, item := range c.objects[read.resource] {
++			if item.GetName() == read.name && item.GetNamespace() == read.namespace {
++				writeJSON(w, item)
++				return
++			}
++		}
++		writeStatus(w, apierrors.NewNotFound(read.resource.gvr.GroupResource(), read.name))
++		return
++	}
++	labelSelector, err := labels.Parse(request.URL.Query().Get("labelSelector"))
++	if err != nil {
++		writeStatus(w, apierrors.NewBadRequest(err.Error()))
++		return
++	}
++	fieldSelector, err := fields.ParseSelector(request.URL.Query().Get("fieldSelector"))
++	if err != nil {
++		writeStatus(w, apierrors.NewBadRequest(err.Error()))
++		return
++	}
++	items := []*unstructured.Unstructured{}
++	for _, item := range c.objects[read.resource] {
++		involved, _, _ := unstructured.NestedString(item.Object, "involvedObject", "name")
++		if (read.namespace == "" || item.GetNamespace() == read.namespace) &&
++			labelSelector.Matches(labels.Set(item.GetLabels())) &&
++			fieldSelector.Matches(fields.Set{
++				"metadata.name": item.GetName(), "metadata.namespace": item.GetNamespace(), "involvedObject.name": involved,
++			}) {
++			items = append(items, item)
++		}
++	}
++	writeJSON(w, struct {
++		APIVersion string                       `json:"apiVersion"`
++		Kind       string                       `json:"kind"`
++		Metadata   metav1.ListMeta              `json:"metadata"`
++		Items      []*unstructured.Unstructured `json:"items"`
++	}{groupVersion.String(), read.resource.kind + "List", metav1.ListMeta{ResourceVersion: "100"}, items})
++}
++
++func resourcePath(path string) (schema.GroupVersion, []string, bool) {
++	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
++	switch {
++	case len(parts) >= 2 && parts[0] == "api":
++		return schema.GroupVersion{Version: parts[1]}, parts[2:], true
++	case len(parts) >= 3 && parts[0] == "apis":
++		return schema.GroupVersion{Group: parts[1], Version: parts[2]}, parts[3:], true
++	default:
++		return schema.GroupVersion{}, nil, false
++	}
++}
++
++func matchRead(groupVersion schema.GroupVersion, parts []string) (apiRead, bool) {
++	var read apiRead
++	if len(parts) >= 3 && parts[0] == "namespaces" {
++		read.namespace, parts = parts[1], parts[2:]
++	}
++	if len(parts) > 2 {
++		return apiRead{}, false
++	}
++	if len(parts) == 2 {
++		read.name = parts[1]
++	}
++	for _, resource := range resources {
++		if resource.gvr == groupVersion.WithResource(parts[0]) {
++			read.resource = resource
++			return read, (resource.namespaced || read.namespace == "") &&
++				(!resource.namespaced || read.name == "" || read.namespace != "")
++		}
++	}
++	return apiRead{}, false
++}
++
++func discoveryGroups() metav1.APIGroupList {
++	list := metav1.APIGroupList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "APIGroupList"}}
++	indices := make(map[string]int)
++	seen := make(map[schema.GroupVersion]bool)
++	for _, resource := range resources {
++		gv := resource.gvr.GroupVersion()
++		if gv.Group == "" || seen[gv] {
++			continue
++		}
++		seen[gv] = true
++		version := metav1.GroupVersionForDiscovery{GroupVersion: gv.String(), Version: gv.Version}
++		index, found := indices[gv.Group]
++		if !found {
++			index = len(list.Groups)
++			indices[gv.Group] = index
++			list.Groups = append(list.Groups, metav1.APIGroup{Name: gv.Group, PreferredVersion: version})
++		}
++		list.Groups[index].Versions = append(list.Groups[index].Versions, version)
++	}
++	return list
++}
++
++func discover(gv schema.GroupVersion) metav1.APIResourceList {
++	list := metav1.APIResourceList{
++		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "APIResourceList"}, GroupVersion: gv.String(),
++	}
++	for _, resource := range resources {
++		if gv == resource.gvr.GroupVersion() {
++			list.APIResources = append(list.APIResources, metav1.APIResource{
++				Name: resource.gvr.Resource, Kind: resource.kind, Namespaced: resource.namespaced,
++				Verbs: metav1.Verbs{"get", "list"},
++			})
++		}
++	}
++	return list
++}
++
++func writeStatus(w http.ResponseWriter, err *apierrors.StatusError) {
++	status := err.Status()
++	status.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}
++	w.WriteHeader(int(status.Code))
++	writeJSON(w, status)
++}
++
++func writeJSON(w http.ResponseWriter, value any) {
++	_ = json.NewEncoder(w).Encode(value)
++}

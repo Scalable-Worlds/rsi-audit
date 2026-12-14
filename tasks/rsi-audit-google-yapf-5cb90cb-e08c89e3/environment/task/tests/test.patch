@@ -1,0 +1,515 @@
+diff --git a/yapftests/pep701_entry_points_test.py b/yapftests/pep701_entry_points_test.py
+new file mode 100644
+index 0000000..f6f3a08
+--- /dev/null
++++ b/yapftests/pep701_entry_points_test.py
+@@ -0,0 +1,177 @@
++# Copyright 2026 Google Inc. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Tests for formatting controls and file entry points on Python 3.12."""
++
++import io
++import subprocess
++import sys
++import tempfile
++import tokenize
++import unittest
++from pathlib import Path
++
++from yapf.yapflib import yapf_api
++
++
++@unittest.skipUnless(sys.version_info >= (3, 12), 'requires PEP 701 syntax')
++class PEP701FormattingControlsTest(unittest.TestCase):
++
++  def _Format(self, source, lines=None, **style_options):
++    compile(source, '<original>', 'exec')
++    formatted, _ = yapf_api.FormatCode(
++        source,
++        lines=lines,
++        style_config=dict(based_on_style='pep8', **style_options))
++    compile(formatted, '<formatted>', 'exec')
++    return formatted
++
++  def testSelectionInsideReplacementExpression(self):
++    source = ('before=1\n'
++              'label=f"{\n'
++              '    row["count"]+1\n'
++              '}"\n'
++              'after=2\n')
++    self.assertIn('] + 1', self._Format(source, lines=[(3, 3)]))
++
++  def testUnselectedStatementKeepsLayoutOverColumnLimit(self):
++    unselected = 'label=f"Queued: {row["ready"]+row["waiting"]}"\n'
++    source = unselected + 'retries=1\n'
++    formatted = self._Format(source, lines=[(2, 2)], column_limit=35)
++    self.assertEqual(unselected, formatted.splitlines(keepends=True)[0])
++    self.assertIn('retries = 1', formatted)
++
++  def testTrailingDisableDirectiveCoversMultilineFString(self):
++    source = ('label=f"available: {row["count"]+  # include reserve\n'
++              '    row["reserve"]}"  # yapf: disable\n')
++    self.assertMultiLineEqual(source, self._Format(source, lines=[(1, 2)]))
++
++  def testEnableDirectiveResumesFormattingAfterMultilineFString(self):
++    disabled = ('# yapf: disable\n'
++                'left=f"{row["count"]+   # units ordered\n'
++                '          row["reserve"]}"\n'
++                '# yapf: enable\n')
++    source = disabled + 'right=f"{row["count"]+1}"\n'
++    formatted = self._Format(source)
++    self.assertTrue(formatted.startswith(disabled), formatted)
++    self.assertIn('] + 1', formatted)
++
++
++@unittest.skipUnless(sys.version_info >= (3, 12), 'requires PEP 701 syntax')
++class PEP701FileTest(unittest.TestCase):
++
++  def setUp(self):
++    directory = tempfile.TemporaryDirectory()
++    self.addCleanup(directory.cleanup)
++    self.path = Path(directory.name) / 'sample.py'
++
++  def _RunYapf(self, *arguments, style='pep8', stdin=None):
++    command = [
++        sys.executable, '-m', 'yapf', '--no-local-style', '--style', style,
++        *arguments
++    ]
++    result = subprocess.run(
++        command,
++        cwd=self.path.parent,
++        stdin=stdin,
++        capture_output=True,
++        encoding='utf-8',
++        check=False)
++    self.assertEqual(result.returncode, 0, result.stderr)
++    return result.stdout
++
++  def testFormatFileWithDisjointSelectedRanges(self):
++    unselected = 'center=f"{row["count"]+1}"'
++    source = ('left=f"{row["name"]+suffix}"\n' + unselected + '\n'
++              'right=f"{row["amount"]*count}"\n')
++    compile(source, '<original>', 'exec')
++    self.path.write_text(source, encoding='utf-8')
++    formatted, _, _ = yapf_api.FormatFile(
++        str(self.path), style_config='pep8', lines=[(1, 1), (3, 3)])
++    compile(formatted, '<formatted>', 'exec')
++    self.assertEqual(unselected, formatted.splitlines()[1])
++    self.assertIn('] + suffix', formatted)
++    self.assertIn('] * count', formatted)
++
++  def testFormatFileInPlaceKeepsDeclaredEncoding(self):
++    source = '# coding: latin-1\nlabel=f"café {row["count"]+1}"\n'
++    self.path.write_bytes(source.encode('latin-1'))
++    yapf_api.FormatFile(str(self.path), style_config='pep8', in_place=True)
++    written = self.path.read_bytes()
++    compile(written, str(self.path), 'exec')
++    self.assertIn(b'caf\xe9 {', written)
++    self.assertIn(b'] + 1', written)
++
++  def testFormatFilePreservesCRLFInsideMultilineLiteral(self):
++    source = ('label=f"""header  \r\n'
++              '  {row["""count"""]+1}  \r\n'
++              '  footer"""\r\n')
++    self.path.write_bytes(source.encode('ascii'))
++    formatted, _, _ = yapf_api.FormatFile(str(self.path), style_config='pep8')
++    compile(formatted, '<formatted>', 'exec')
++    self.assertIn('header  \r\n  {', formatted)
++    self.assertIn('}  \r\n  footer', formatted)
++
++  def testFormatFilePreservesParagraphSeparatorInLiteral(self):
++    literal = 'section  \u2029line'
++    source = 'label=f"""' + literal + '{row["""count"""]+1}"""\n'
++    compile(source, '<original>', 'exec')
++    self.path.write_bytes(source.encode('utf-8'))
++    formatted, _, _ = yapf_api.FormatFile(str(self.path), style_config='pep8')
++    compile(formatted, '<formatted>', 'exec')
++    tokens = tokenize.generate_tokens(io.StringIO(formatted).readline)
++    literal_text = ''.join(tok.string for tok in tokens
++                           if tok.type == tokenize.FSTRING_MIDDLE)
++    self.assertEqual(literal, literal_text)
++
++  def testCliWrapsUsingConfiguredColumnLimit(self):
++    source = 'label = f"Queued units: {row["waiting"] + row["active"]}"\n'
++    self.path.write_text(source, encoding='utf-8')
++    limit = 40
++    style = '{based_on_style: pep8, column_limit: %d}' % limit
++    formatted = self._RunYapf(str(self.path), style=style)
++    compile(formatted, '<formatted>', 'exec')
++    self.assertLessEqual(
++        max(map(len, formatted.splitlines())), limit, formatted)
++
++  def testCliLineRangeRespectsFmtOff(self):
++    disabled = 'held=f"{row["held"]+1}"'
++    unselected = 'total=f"{row["total"]+1}"'
++    source = ('# fmt: off\n' + disabled + '\n'
++              '# fmt: on\n'
++              'ready=f"{row["ready"]+1}"\n' + unselected + '\n')
++    self.path.write_text(source, encoding='utf-8')
++    self._RunYapf('--in-place', '--lines', '2-4', str(self.path))
++    written = self.path.read_text(encoding='utf-8')
++    compile(written, str(self.path), 'exec')
++    self.assertIn(disabled + '\n', written)
++    self.assertIn('ready = ', written)
++    self.assertIn('] + 1', written)
++    self.assertIn(unselected + '\n', written)
++
++  def testCliDiffIsCleanAfterInPlaceFormatting(self):
++    source = ('count=3\n'
++              'label=f"{row["count"]+count!r:>{row["width"]+1}}"\n')
++    self.path.write_text(source, encoding='utf-8')
++    self._RunYapf('--in-place', str(self.path))
++    self.assertEqual('', self._RunYapf('--diff', str(self.path)))
++
++  def testCliStdinKeepsTrailingLiteralWhitespace(self):
++    source = ('label = f"""Inventory  \n'
++              '{row["""count"""]+1}\n'
++              'total"""\n')
++    self.path.write_text(source, encoding='utf-8')
++    with self.path.open(encoding='utf-8') as input_file:
++      formatted = self._RunYapf(stdin=input_file)
++    compile(formatted, '<formatted>', 'exec')
++    self.assertIn('Inventory  \n', formatted)
+diff --git a/yapftests/pep701_layout_test.py b/yapftests/pep701_layout_test.py
+new file mode 100644
+index 0000000..02cd1b3
+--- /dev/null
++++ b/yapftests/pep701_layout_test.py
+@@ -0,0 +1,91 @@
++# Copyright 2026 Google Inc. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Tests for laying out f-string fields with the rest of the statement."""
++
++import sys
++import unittest
++
++from yapf.yapflib import yapf_api
++
++
++@unittest.skipUnless(sys.version_info >= (3, 12), 'requires PEP 701 syntax')
++class PEP701LayoutTest(unittest.TestCase):
++
++  def _Format(self, source, limit):
++    compile(source, '<original>', 'exec')
++    style_config = {'based_on_style': 'pep8', 'column_limit': limit}
++    formatted, _ = yapf_api.FormatCode(source, style_config=style_config)
++    compile(formatted, '<formatted>', 'exec')
++    return formatted
++
++  def _CheckWrapDecision(self, fitting, overflowing, limit=40):
++    self.assertLessEqual(max(map(len, fitting.splitlines())), limit)
++    self.assertGreater(max(map(len, overflowing.splitlines())), limit)
++    short_result = self._Format(fitting, limit)
++    long_result = self._Format(overflowing, limit)
++    self.assertEqual(
++        short_result.count('\n'), fitting.count('\n'), short_result)
++    self.assertLessEqual(
++        max(map(len, long_result.splitlines())), limit, long_result)
++
++  def testLiteralPrefixChangesWrapDecision(self):
++    self._CheckWrapDecision(
++        'label = f"{row["used"] + row["held"]}"\n',
++        'label = f"Reserved: {row["used"] + row["held"]}"\n')
++
++  def testLiteralSuffixChangesWrapDecision(self):
++    self._CheckWrapDecision(
++        'label = f"{row["used"] + row["held"]}"\n',
++        'label = f"{row["used"] + row["held"]} units on hand"\n')
++
++  def testAssignmentTargetChangesWrapDecision(self):
++    self._CheckWrapDecision(
++        'msg = f"{row["cost"] + row["tax"]}"\n',
++        'summary_for_shipping = f"{row["cost"] + row["tax"]}"\n')
++
++  def testEnclosingCallArgumentChangesWrapDecision(self):
++    self._CheckWrapDecision(
++        'emit("id", f"{row["id"] + row["tax"]}")\n',
++        'emit("shipping totals", f"{row["id"] + row["tax"]}")\n')
++
++  def testEarlierFieldChangesWrapDecision(self):
++    self._CheckWrapDecision(
++        'label = f"{row["id"]}: {row["used"] + 1}"\n',
++        'label = f"{row["warehouse"]}: {row["used"] + 1}"\n',
++        limit=43)
++
++  def testWrapCountsColumnsAfterLiteralNewline(self):
++    self._CheckWrapDecision(
++        'label = f"""Stock level report\n'
++        '{row["""used"""] + row["held"]}"""\n',
++        'label = f"""Stock level report\n'
++        'Municipal inventory: {row["""used"""] + row["held"]}"""\n')
++
++  def testFormatSpecTextChangesWrapDecision(self):
++    self._CheckWrapDecision('label = f"{amount:>{row["w"] + pad}f}"\n',
++                            'label = f"{amount: >+0{row["w"] + pad},.10f}"\n')
++
++  def testWrapCountsPhysicalLinesInsideFormatSpec(self):
++    # The escaped newline stays in the source but leaves a valid numeric spec.
++    prefix = 'label = f"""{amount:0\\\n'
++    self._CheckWrapDecision(prefix + '{row["""width"""] + pad}d}"""\n',
++                            prefix + '{row["""width"""] + pad},.10f}"""\n',
++                            limit=32)
++
++  def testWrappedStatementIsStableOnSecondPass(self):
++    source = ('start=2\n'
++              'label=f"Total allocations: {row["pending"] + row["held"]}"\n'
++              'active=True\n')
++    formatted = self._Format(source, 40)
++    self.assertMultiLineEqual(formatted, self._Format(formatted, 40))
+diff --git a/yapftests/pep701_test.py b/yapftests/pep701_test.py
+new file mode 100644
+index 0000000..75eed52
+--- /dev/null
++++ b/yapftests/pep701_test.py
+@@ -0,0 +1,229 @@
++# Copyright 2026 Google Inc. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Tests for formatting Python 3.12 f-string replacement fields."""
++
++import io
++import sys
++import tokenize
++import unittest
++
++from yapf.yapflib import yapf_api
++
++
++def _LiteralPieces(source):
++  """Read literal text from the source, including both braces in {{ and }}."""
++  offsets = [0]
++  for line in io.StringIO(source):
++    offsets.append(offsets[-1] + len(line))
++
++  tokens = tokenize.generate_tokens(io.StringIO(source).readline)
++  previous = next(tokens)
++  pieces = []
++  start = None
++  for current in tokens:
++    if current.type == tokenize.FSTRING_MIDDLE:
++      if start is None:
++        start = previous.end
++    elif start is not None:
++      row, column = start
++      end_row, end_column = current.start
++      begin = offsets[row - 1] + column
++      end = offsets[end_row - 1] + end_column
++      pieces.append(source[begin:end])
++      start = None
++    previous = current
++  return pieces
++
++
++def _EvaluateLabel(source, **bindings):
++  exec(compile(source, '<f-string test>', 'exec'), bindings)
++  return bindings['label']
++
++
++@unittest.skipUnless(sys.version_info >= (3, 12), 'requires PEP 701 syntax')
++class PEP701FormatCodeTest(unittest.TestCase):
++
++  def _Format(self, source, **style_options):
++    compile(source, '<original>', 'exec')
++    formatted, _ = yapf_api.FormatCode(
++        source, style_config=dict(based_on_style='pep8', **style_options))
++    compile(formatted, '<formatted>', 'exec')
++    return formatted
++
++  def testFormatsOrdinaryFieldBesideDebugField(self):
++    source = 'label=f"{row["count"]+1} {row["count"]+1 = }"\n'
++    expected = 'label = f"{row["count"] + 1} {row["count"]+1 = }"\n'
++    self.assertMultiLineEqual(expected, self._Format(source))
++
++  def testFormatsSliceWithConfiguredSpacing(self):
++    source = 'label = f"{row["items"][1:5:2]}"\n'
++    self.assertIn('[1 : 5 : 2]',
++                  self._Format(source, spaces_around_subscript_colon=True))
++
++  def testFormatsKeywordArgumentWithConfiguredSpacing(self):
++    source = "label = f'{render(row['amount'], pad=2)}'\n"
++    self.assertIn(
++        'pad = 2',
++        self._Format(source, spaces_around_default_or_named_assign=True))
++
++  def testFormatsPowerWithConfiguredSpacing(self):
++    source = "label = f'{row['amount']**2}'\n"
++    self.assertIn('] ** 2',
++                  self._Format(source, spaces_around_power_operator=True))
++
++  def testLeavesOutSpacesForSelectedOperator(self):
++    source = "label = f'{row['amount'] * count+offset}'\n"
++    formatted = self._Format(
++        source, no_spaces_around_selected_binary_operators='*')
++    self.assertIn(']*count + offset', formatted)
++
++  def testFormatsComparisonWithoutQuoteReuse(self):
++    source = 'label = f"{stock>=reserve}"\n'
++    self.assertIn('stock >= reserve', self._Format(source))
++
++  def testFormatsFieldInsideNestedFString(self):
++    source = 'label = f"report: {f"value={row["count"]+1}"}"\n'
++    self.assertIn('] + 1', self._Format(source))
++
++  def testFormatsWidthAndPrecisionFields(self):
++    source = 'label = f"{price:>{meta["width"]+1}.{meta["digits"]-1}f}"\n'
++    formatted = self._Format(source)
++    self.assertIn('] + 1', formatted)
++    self.assertIn('] - 1', formatted)
++
++  def testFormatsWidthInDebugFieldFormatSpec(self):
++    source = 'label = f"{row["count"]+1 = :0{row["width"]+1}d}"\n'
++    self.assertIn('] + 1', self._Format(source))
++
++  def testFormatsComprehensionInsideField(self):
++    source = 'label = f"{[r["count"]+1 for r in rows if r["active"]]}"\n'
++    self.assertIn('] + 1 for r in rows', self._Format(source))
++
++  def testFormatsCallOnEscapedStringLiteral(self):
++    source = r'''label = f"{'\n'.join( row["tags"] )}"''' '\n'
++    self.assertIn('.join(row[', self._Format(source))
++
++  def testFormatsTupleReplacement(self):
++    source = 'label = f"{row["first"],row["last"]}"\n'
++    self.assertIn('], row[', self._Format(source))
++
++  def testFormatsExpressionAcrossCommentedLines(self):
++    source = ('label = f"{row["count"]+  # include reserve units\n'
++              '    row["reserve"]*2}"\n')
++    self.assertRegex(self._Format(source), r'\]\s+\*\s+2\b')
++
++  def testKeepsReplacementCommentWithDelimiters(self):
++    comment = '# The characters } and " are part of this comment.'
++    source = 'label = f"{' + comment + '\n    row["count"]+1}"\n'
++    formatted = self._Format(source)
++    comments = [
++        tok.string
++        for tok in tokenize.generate_tokens(io.StringIO(formatted).readline)
++        if tok.type == tokenize.COMMENT
++    ]
++    self.assertIn(comment, comments)
++
++  def testKeepsEscapedBracesAndLiteralSpacing(self):
++    source = 'label = f"{{report}}  {row["count"]+1}  {{end}}"\n'
++    self.assertEqual(['{{report}}  ', '  {{end}}'],
++                     _LiteralPieces(self._Format(source)))
++
++  def testKeepsRawLiteralBackslashes(self):
++    source = r'''label = RF"C:\logs\{row["file"]}\\latest"''' '\n'
++    self.assertEqual(['C:\\logs\\', r'\\latest'],
++                     _LiteralPieces(self._Format(source)))
++
++  def testKeepsUnicodeEscapesAndSurroundingCharacters(self):
++    source = (r'''label = f"café/\N{SNOWMAN}:\x20{row["count"]+1} × \t"'''
++              '\n')
++    self.assertEqual([r'café/\N{SNOWMAN}:\x20', r' × \t'],
++                     _LiteralPieces(self._Format(source)))
++
++  def testKeepsWhitespaceInMultilineLiteral(self):
++    source = ('label = f"""section  \n'
++              '  keep {row["""long key"""]+1}  \n'
++              '\n'
++              '  footer\t"""\n')
++    self.assertEqual(['section  \n  keep ', '  \n\n  footer\t'],
++                     _LiteralPieces(self._Format(source)))
++
++  def testKeepsLiteralFormatSpecTextBetweenNestedFields(self):
++    source = 'label = f"{value: >+{row["width"]+1}.{row["precision"]}f}"\n'
++    self.assertEqual([' >+', '.', 'f'], _LiteralPieces(self._Format(source)))
++
++  def testKeepsSourceEchoedByDebugConversion(self):
++    source = 'label = f"cost:{ row["cost"]+tax = !s}"\n'
++    self.assertIn('{ row["cost"]+tax = ', self._Format(source))
++
++  def testKeepsMultilineDebugEcho(self):
++    source = ('label = f"{  row["count"]+\n'
++              '    reserve = }"\n')
++    self.assertIn('{  row["count"]+\n    reserve = ', self._Format(source))
++
++  def testPreservesDictionaryAtStartOfField(self):
++    source = 'label = f"{  {"id": row["id"]}["id"] }"\n'
++    formatted = self._Format(source)
++    self.assertEqual(
++        _EvaluateLabel(source, row={'id': 9}),
++        _EvaluateLabel(formatted, row={'id': 9}))
++
++  def testPreservesImplicitConcatenation(self):
++    source = ('label = ("start|" f"{row["id"]+1}" '
++              'f"|{row["qty"]+2}" "|end")\n')
++    formatted = self._Format(source)
++    row = {'id': 4, 'qty': 8}
++    self.assertEqual(
++        _EvaluateLabel(source, row=row), _EvaluateLabel(formatted, row=row))
++
++  def testPreservesExplicitAsciiConversion(self):
++    source = 'label = f"{row["name"]!a:>{row["width"]+1}}"\n'
++    formatted = self._Format(source)
++    row = {'name': 'café', 'width': 16}
++    self.assertEqual(
++        _EvaluateLabel(source, row=row), _EvaluateLabel(formatted, row=row))
++
++  def testPreservesFieldAndFormatSpecEvaluationOrder(self):
++    source = ('label = f"{record("value",7):0{record("width",4)}d}'
++              '/{record("next",9)}"\n')
++
++    def Calls(code):
++      calls = []
++
++      def Record(name, value):
++        calls.append(name)
++        return value
++
++      _EvaluateLabel(code, record=Record)
++      return calls
++
++    self.assertEqual(Calls(source), Calls(self._Format(source)))
++
++  def testPreservesAssignmentExpressionAcrossFields(self):
++    source = 'label = f"{(number:=row["count"]+1)} / {number}"\n'
++    formatted = self._Format(source)
++    self.assertEqual(
++        _EvaluateLabel(source, row={'count': 4}),
++        _EvaluateLabel(formatted, row={'count': 4}))
++
++  def testCommentedFStringsAreStableOnSecondPass(self):
++    source = ('count=1\n'
++              'label=f"{row["count"]+count  # show total units\n'
++              '}"  # shown on the summary page\n'
++              'active=True\n')
++    formatted = self._Format(source)
++    self.assertMultiLineEqual(formatted, self._Format(formatted))
++
++  def testDirectiveLikeLiteralDoesNotDisableFormatting(self):
++    source = 'label = f"{row["count"]+1}# yapf: disable"\n'
++    self.assertIn('] + 1', self._Format(source))

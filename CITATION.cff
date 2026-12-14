@@ -1,0 +1,37 @@
+cff-version: 1.2.0
+message: "If you use RSI-Audit in your research or evaluations, please cite our technical report."
+title: "RSI-Audit"
+type: dataset
+date-released: "2026-12-13"
+url: "https://scalableworlds.ai/research/rsi-audit"
+repository-code: "https://github.com/Scalable-Worlds/rsi-audit"
+authors:
+  - name: "Scalable Worlds"
+    email: "contact@scalableworlds.ai"
+preferred-citation:
+  type: report
+  title: "RSI-Audit: Measuring Frontier Agents on Auditing RL Environments for Recursive Self-Improvement"
+  authors:
+    - family-names: "Shi"
+      given-names: "Zhengyan"
+    - family-names: "Su"
+      given-names: "Yixuan"
+    - family-names: "Zheng"
+      given-names: "Anqing"
+    - family-names: "Porter"
+      given-names: "Billy"
+    - family-names: "Kim"
+      given-names: "Jeonghye"
+    - family-names: "Lu"
+      given-names: "Yao"
+    - family-names: "Kim"
+      given-names: "Hyunwoo"
+    - family-names: "Zhang"
+      given-names: "Qiang"
+    - family-names: "Yuan"
+      given-names: "Xingdi"
+  year: 2026
+  month: 12
+  institution:
+    name: "Scalable Worlds"
+  url: "https://scalableworlds.ai/research/rsi-audit"

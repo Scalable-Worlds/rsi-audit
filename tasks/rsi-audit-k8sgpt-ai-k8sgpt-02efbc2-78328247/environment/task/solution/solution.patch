@@ -1,0 +1,1508 @@
+diff --git a/README.md b/README.md
+index 082225f..0c09538 100644
+--- a/README.md
++++ b/README.md
+@@ -460,6 +460,19 @@ To collect diagnostic information use the following command to create a `dump_<t
+ k8sgpt dump
+ ```
+ 
++_Offline analysis_
++
++Capture cluster evidence while you have Kubernetes access, then replay the built-in object and event checks from the file on another machine.
++
++```sh
++k8sgpt dump --snapshot incident.json --namespace shop
++k8sgpt analyze --snapshot incident.json --filter Ingress --selector app=checkout --output json
++```
++
++Replay uses the captured namespace by default. Omit `--namespace` during capture for a cluster-wide snapshot. Replay applies the same filters as the live checks within the captured scope. The snapshot includes dependencies the checks read, such as an unlabelled backend Service.
++
++Replay requires only the snapshot file. Unavailable evidence appears as a warning alongside any supported findings. With warnings and zero findings, JSON output reports `Incomplete`. Secret records contain only names, namespaces, and availability. Other captured evidence includes workload specifications, status messages, and event text.
++
+ </details>
+ 
+ ## LLM AI Backends
+diff --git a/cmd/analyze/analyze.go b/cmd/analyze/analyze.go
+index ace3433..0a70c4c 100644
+--- a/cmd/analyze/analyze.go
++++ b/cmd/analyze/analyze.go
+@@ -42,6 +42,7 @@ var (
+ 	customAnalysis  bool
+ 	customHeaders   []string
+ 	withStats       bool
++	snapshotPath    string
+ )
+ 
+ // AnalyzeCmd represents the problems command
+@@ -50,23 +51,38 @@ var AnalyzeCmd = &cobra.Command{
+ 	Aliases: []string{"analyse"},
+ 	Short:   "This command will find problems within your Kubernetes cluster",
+ 	Long: `This command will find problems within your Kubernetes cluster and
+-	provide you with a list of issues that need to be resolved`,
+-	Run: func(cmd *cobra.Command, args []string) {
+-		// Create analysis configuration first.
+-		config, err := analysis.NewAnalysis(
+-			backend,
+-			language,
+-			filters,
+-			namespace,
+-			labelSelector,
+-			nocache,
+-			explain,
+-			maxConcurrency,
+-			withDoc,
+-			interactiveMode,
+-			customHeaders,
+-			withStats,
+-		)
++	provide you with a list of issues that need to be resolved.
++Use --snapshot FILE to analyze captured cluster evidence offline.`,
++	RunE: func(cmd *cobra.Command, args []string) error {
++		var config *analysis.Analysis
++		var err error
++		if cmd.Flags().Changed("snapshot") {
++			if snapshotPath == "" {
++				return fmt.Errorf("--snapshot requires a file path")
++			}
++			if explain || customAnalysis {
++				return fmt.Errorf("--snapshot cannot be combined with --explain or --custom-analysis")
++			}
++			config, err = analysis.NewSnapshotAnalysis(cmd.Context(), snapshotPath, namespace, labelSelector, filters, maxConcurrency, withDoc, withStats)
++			if err != nil {
++				return err
++			}
++		} else {
++			config, err = analysis.NewAnalysis(
++				backend,
++				language,
++				filters,
++				namespace,
++				labelSelector,
++				nocache,
++				explain,
++				maxConcurrency,
++				withDoc,
++				interactiveMode,
++				customHeaders,
++				withStats,
++			)
++		}
+ 
+ 		verbose := viper.GetBool("verbose")
+ 		if verbose {
+@@ -143,10 +159,12 @@ var AnalyzeCmd = &cobra.Command{
+ 				}
+ 			}
+ 		}
++		return nil
+ 	},
+ }
+ 
+ func init() {
++	AnalyzeCmd.Flags().StringVar(&snapshotPath, "snapshot", "", "Analyze captured cluster evidence from this file")
+ 	// namespace flag
+ 	AnalyzeCmd.Flags().StringVarP(&namespace, "namespace", "n", "", "Namespace to analyze")
+ 	// no cache flag
+diff --git a/cmd/dump/dump.go b/cmd/dump/dump.go
+index 61e2076..d4f792f 100644
+--- a/cmd/dump/dump.go
++++ b/cmd/dump/dump.go
+@@ -23,9 +23,11 @@ import (
+ 	"github.com/fatih/color"
+ 	"github.com/k8sgpt-ai/k8sgpt/pkg/ai"
+ 	"github.com/k8sgpt-ai/k8sgpt/pkg/kubernetes"
++	"github.com/k8sgpt-ai/k8sgpt/pkg/snapshot"
+ 	"github.com/spf13/cobra"
+ 	"github.com/spf13/viper"
+ 	"k8s.io/apimachinery/pkg/version"
++	"k8s.io/client-go/dynamic"
+ )
+ 
+ type K8sGPTInfo struct {
+@@ -40,11 +42,35 @@ type DumpOut struct {
+ 	K8sGPTInfo             K8sGPTInfo
+ }
+ 
++var snapshotPath, namespace string
++
+ var DumpCmd = &cobra.Command{
+ 	Use:   "dump",
+ 	Short: "Creates a dumpfile for debugging issues with K8sGPT",
+-	Long:  `The dump command will create a dump.*.json which will contain K8sGPT non-sensitive configuration information.`,
+-	Run: func(cmd *cobra.Command, args []string) {
++	Long: `The dump command creates a JSON file with K8sGPT configuration information.
++Use --snapshot FILE to capture cluster evidence for offline analysis.`,
++	RunE: func(cmd *cobra.Command, args []string) error {
++		if cmd.Flags().Changed("snapshot") {
++			if snapshotPath == "" {
++				return fmt.Errorf("--snapshot requires a file path")
++			}
++			config, err := kubernetes.LoadConfig(viper.GetString("kubecontext"), viper.GetString("kubeconfig"))
++			if err != nil {
++				return fmt.Errorf("initialising kubernetes client: %w", err)
++			}
++			client, err := dynamic.NewForConfig(config)
++			if err != nil {
++				return fmt.Errorf("initialising kubernetes client: %w", err)
++			}
++			if err := snapshot.Capture(cmd.Context(), client, namespace, snapshotPath); err != nil {
++				return fmt.Errorf("capturing snapshot: %w", err)
++			}
++			fmt.Fprintf(cmd.OutOrStdout(), "Snapshot created: %s\n", snapshotPath)
++			return nil
++		}
++		if cmd.Flags().Changed("namespace") {
++			return fmt.Errorf("--namespace requires --snapshot")
++		}
+ 
+ 		// Fetch the configuration object(s)
+ 		// get ai configuration
+@@ -105,9 +131,11 @@ var DumpCmd = &cobra.Command{
+ 			os.Exit(1)
+ 		}
+ 		color.Green("Dump created successfully: %s", f)
++		return nil
+ 	},
+ }
+ 
+ func init() {
+-
++	DumpCmd.Flags().StringVar(&snapshotPath, "snapshot", "", "Capture cluster evidence for offline analysis in this file")
++	DumpCmd.Flags().StringVarP(&namespace, "namespace", "n", "", "Scope primary snapshot objects to this namespace")
+ }
+diff --git a/pkg/analysis/analysis.go b/pkg/analysis/analysis.go
+index 42a5fd0..4c73e3c 100644
+--- a/pkg/analysis/analysis.go
++++ b/pkg/analysis/analysis.go
+@@ -32,11 +32,13 @@ import (
+ 	"github.com/k8sgpt-ai/k8sgpt/pkg/common"
+ 	"github.com/k8sgpt-ai/k8sgpt/pkg/custom"
+ 	"github.com/k8sgpt-ai/k8sgpt/pkg/kubernetes"
++	"github.com/k8sgpt-ai/k8sgpt/pkg/snapshot"
+ 	"github.com/k8sgpt-ai/k8sgpt/pkg/util"
+ 	"github.com/schollz/progressbar/v3"
+ 	"github.com/spf13/viper"
+ 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/labels"
+ )
+ 
+ type Analysis struct {
+@@ -56,6 +58,7 @@ type Analysis struct {
+ 	WithDoc            bool
+ 	WithStats          bool
+ 	Stats              []common.AnalysisStats
++	snapshot           *snapshot.Replay
+ }
+ 
+ type (
+@@ -66,6 +69,7 @@ type (
+ const (
+ 	StateOK              AnalysisStatus = "OK"
+ 	StateProblemDetected AnalysisStatus = "ProblemDetected"
++	StateIncomplete      AnalysisStatus = "Incomplete"
+ )
+ 
+ type JsonOutput struct {
+@@ -76,6 +80,33 @@ type JsonOutput struct {
+ 	Results  []common.Result `json:"results"`
+ }
+ 
++func NewSnapshotAnalysis(
++	ctx context.Context,
++	path, namespace, labelSelector string,
++	filters []string,
++	maxConcurrency int,
++	withDoc, withStats bool,
++) (*Analysis, error) {
++	if _, err := labels.Parse(labelSelector); err != nil {
++		return nil, fmt.Errorf("invalid label selector: %w", err)
++	}
++	replay, err := snapshot.Open(path, namespace)
++	if err != nil {
++		return nil, err
++	}
++	return &Analysis{
++		Context:        ctx,
++		Client:         replay.Client,
++		Namespace:      replay.Namespace,
++		LabelSelector:  labelSelector,
++		Filters:        filters,
++		MaxConcurrency: maxConcurrency,
++		WithDoc:        withDoc,
++		WithStats:      withStats,
++		snapshot:       replay,
++	}, nil
++}
++
+ func NewAnalysis(
+ 	backend string,
+ 	language string,
+@@ -351,6 +382,11 @@ func (a *Analysis) RunCustomAnalysis() {
+ }
+ 
+ func (a *Analysis) RunAnalysis() {
++	if a.snapshot != nil {
++		defer func() {
++			a.Errors = append(a.Errors, a.snapshot.Warnings()...)
++		}()
++	}
+ 	// Validate namespace if specified; otherwise a typo'd namespace silently
+ 	// yields empty results from every analyzer, misreporting a clean cluster.
+ 	// Only abort on a confirmed NotFound: a service account scoped to a single
+@@ -368,11 +404,18 @@ func (a *Analysis) RunAnalysis() {
+ 	activeFilters := viper.GetStringSlice("active_filters")
+ 	verbose := viper.GetBool("verbose")
+ 
+-	coreAnalyzerMap, analyzerMap := analyzer.GetAnalyzerMap()
++	var coreAnalyzerMap, analyzerMap map[string]common.IAnalyzer
++	if a.snapshot != nil {
++		coreAnalyzerMap, analyzerMap = analyzer.SnapshotAnalyzers()
++	} else {
++		coreAnalyzerMap, analyzerMap = analyzer.GetAnalyzerMap()
++	}
+ 
+ 	// we get the openapi schema from the server only if required by the flag "with-doc"
+ 	openapiSchema := &openapi_v2.Document{}
+-	if a.WithDoc {
++	if a.WithDoc && a.snapshot != nil {
++		a.Errors = append(a.Errors, "[KubernetesDoc] OpenAPI documentation was not captured in the snapshot")
++	} else if a.WithDoc {
+ 		var openApiErr error
+ 
+ 		if verbose {
+@@ -394,6 +437,7 @@ func (a *Analysis) RunAnalysis() {
+ 		LabelSelector: a.LabelSelector,
+ 		AIClient:      a.AIClient,
+ 		OpenapiSchema: openapiSchema,
++		Snapshot:      a.snapshot != nil,
+ 	}
+ 
+ 	// Set a reasonable maximum for concurrency to prevent excessive memory allocation
+@@ -433,7 +477,13 @@ func (a *Analysis) RunAnalysis() {
+ 				wg.Add(1)
+ 				go a.executeAnalyzer(analyzer, filter, analyzerConfig, semaphore, &wg, &mutex)
+ 			} else {
+-				a.Errors = append(a.Errors, fmt.Sprintf("\"%s\" filter does not exist. Please run k8sgpt filters list.", filter))
++				mutex.Lock()
++				if a.snapshot != nil {
++					a.Errors = append(a.Errors, fmt.Sprintf("[%s] analyzer unavailable in snapshot analysis", filter))
++				} else {
++					a.Errors = append(a.Errors, fmt.Sprintf("\"%s\" filter does not exist. Please run k8sgpt filters list.", filter))
++				}
++				mutex.Unlock()
+ 			}
+ 		}
+ 		wg.Wait()
+@@ -449,6 +499,10 @@ func (a *Analysis) RunAnalysis() {
+ 			semaphore <- struct{}{}
+ 			wg.Add(1)
+ 			go a.executeAnalyzer(analyzer, filter, analyzerConfig, semaphore, &wg, &mutex)
++		} else if a.snapshot != nil {
++			mutex.Lock()
++			a.Errors = append(a.Errors, fmt.Sprintf("[%s] analyzer unavailable in snapshot analysis", filter))
++			mutex.Unlock()
+ 		}
+ 	}
+ 	wg.Wait()
+@@ -471,7 +525,7 @@ func (a *Analysis) executeAnalyzer(analyzer common.IAnalyzer, filter string, ana
+ 		fmt.Printf("Debug: %s launched.\n", reflect.TypeOf(analyzer).Name())
+ 	}
+ 	results, err := analyzer.Analyze(analyzerConfig)
+-	if err != nil {
++	if err != nil && a.snapshot == nil {
+ 		fmt.Println(err)
+ 	}
+ 	// Measure the time taken
+@@ -486,19 +540,20 @@ func (a *Analysis) executeAnalyzer(analyzer common.IAnalyzer, filter string, ana
+ 	mutex.Lock()
+ 	defer mutex.Unlock()
+ 
++	if a.WithStats {
++		a.Stats = append(a.Stats, stat)
++	}
++	if err == nil || a.snapshot != nil {
++		a.Results = append(a.Results, results...)
++	}
+ 	if err != nil {
+-		if a.WithStats {
+-			a.Stats = append(a.Stats, stat)
++		if a.snapshot == nil || !snapshot.IsUnavailable(err) {
++			a.Errors = append(a.Errors, fmt.Sprintf("[%s] %s", filter, err))
+ 		}
+-		a.Errors = append(a.Errors, fmt.Sprintf("[%s] %s", filter, err))
+ 		if verbose {
+ 			fmt.Printf("Debug: %s completed with errors.\n", reflect.TypeOf(analyzer).Name())
+ 		}
+ 	} else {
+-		if a.WithStats {
+-			a.Stats = append(a.Stats, stat)
+-		}
+-		a.Results = append(a.Results, results...)
+ 		if verbose {
+ 			fmt.Printf("Debug: %s completed without errors.\n", reflect.TypeOf(analyzer).Name())
+ 		}
+diff --git a/pkg/analysis/output.go b/pkg/analysis/output.go
+index 4684aad..0fb243b 100644
+--- a/pkg/analysis/output.go
++++ b/pkg/analysis/output.go
+@@ -37,6 +37,8 @@ func (a *Analysis) jsonOutput() ([]byte, error) {
+ 	}
+ 	if problems > 0 {
+ 		status = StateProblemDetected
++	} else if a.snapshot != nil && len(a.Errors) > 0 {
++		status = StateIncomplete
+ 	} else {
+ 		status = StateOK
+ 	}
+@@ -86,7 +88,11 @@ func (a *Analysis) textOutput() ([]byte, error) {
+ 	}
+ 	output.WriteString("\n")
+ 	if len(a.Results) == 0 {
+-		output.WriteString(color.GreenString("No problems detected\n"))
++		if a.snapshot != nil && len(a.Errors) > 0 {
++			output.WriteString(color.YellowString("No problems detected in the available evidence\n"))
++		} else {
++			output.WriteString(color.GreenString("No problems detected\n"))
++		}
+ 		return []byte(output.String()), nil
+ 	}
+ 	for n, result := range a.Results {
+diff --git a/pkg/analyzer/analyzer.go b/pkg/analyzer/analyzer.go
+index 94fdb0c..2e3502e 100644
+--- a/pkg/analyzer/analyzer.go
++++ b/pkg/analyzer/analyzer.go
+@@ -22,6 +22,7 @@ import (
+ 	"github.com/k8sgpt-ai/k8sgpt/pkg/integration"
+ 	"github.com/prometheus/client_golang/prometheus"
+ 	"github.com/prometheus/client_golang/prometheus/promauto"
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
+ )
+ 
+ var (
+@@ -96,8 +97,7 @@ func ListFilters() ([]string, []string, []string) {
+ 	return coreKeys, additionalKeys, integrationAnalyzers
+ }
+ 
+-func GetAnalyzerMap() (map[string]common.IAnalyzer, map[string]common.IAnalyzer) {
+-
++func builtinAnalyzers() (map[string]common.IAnalyzer, map[string]common.IAnalyzer) {
+ 	coreAnalyzer := make(map[string]common.IAnalyzer)
+ 	mergedAnalyzerMap := make(map[string]common.IAnalyzer)
+ 
+@@ -111,6 +111,18 @@ func GetAnalyzerMap() (map[string]common.IAnalyzer, map[string]common.IAnalyzer)
+ 	for key, value := range additionalAnalyzerMap {
+ 		mergedAnalyzerMap[key] = value
+ 	}
++	return coreAnalyzer, mergedAnalyzerMap
++}
++
++// SnapshotAnalyzers returns the built-in checks that only read objects and events.
++func SnapshotAnalyzers() (map[string]common.IAnalyzer, map[string]common.IAnalyzer) {
++	coreAnalyzer, mergedAnalyzerMap := builtinAnalyzers()
++	delete(mergedAnalyzerMap, "Log")
++	return coreAnalyzer, mergedAnalyzerMap
++}
++
++func GetAnalyzerMap() (map[string]common.IAnalyzer, map[string]common.IAnalyzer) {
++	coreAnalyzer, mergedAnalyzerMap := builtinAnalyzers()
+ 
+ 	integrationProvider := integration.NewIntegration()
+ 
+@@ -132,3 +144,8 @@ func GetAnalyzerMap() (map[string]common.IAnalyzer, map[string]common.IAnalyzer)
+ 
+ 	return coreAnalyzer, mergedAnalyzerMap
+ }
++
++func dependencyMissing(a common.Analyzer, name string, err error) bool {
++	// An empty reference cannot identify a Kubernetes object.
++	return err != nil && (!a.Snapshot || name == "" || apierrors.IsNotFound(err))
++}
+diff --git a/pkg/analyzer/clustercatalog.go b/pkg/analyzer/clustercatalog.go
+index 2e6d3e3..917d45e 100644
+--- a/pkg/analyzer/clustercatalog.go
++++ b/pkg/analyzer/clustercatalog.go
+@@ -60,7 +60,9 @@ func (ClusterCatalogAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error
+ 		if err != nil {
+ 			continue
+ 		}
+-		fmt.Printf("ClusterCatalog: %s | Source: %s\n", catalog.Name, catalog.Spec.Source.Image.Ref)
++		if !a.Snapshot && catalog.Spec.Source.Image != nil {
++			fmt.Printf("ClusterCatalog: %s | Source: %s\n", catalog.Name, catalog.Spec.Source.Image.Ref)
++		}
+ 		failures, err = ValidateClusterCatalog(failures, catalog)
+ 		if err != nil {
+ 			continue
+@@ -128,16 +130,18 @@ func addCatalogFailure(failures []common.Failure, catalogName string, err error)
+ }
+ 
+ func ValidateClusterCatalog(failures []common.Failure, catalog *common.ClusterCatalog) ([]common.Failure, error) {
+-	if !isValidImageRef(catalog.Spec.Source.Image.Ref) {
++	if catalog.Spec.Source.Image == nil {
++		failures = addCatalogFailure(failures, catalog.Name, fmt.Errorf("missing spec.source.image"))
++	} else if !isValidImageRef(catalog.Spec.Source.Image.Ref) {
+ 		failures = addCatalogFailure(failures, catalog.Name, fmt.Errorf("invalid image ref format in spec.source.image.ref: %s", catalog.Spec.Source.Image.Ref))
+ 	}
+ 
+ 	// Check status.resolvedSource.image.ref ends with @sha256:...
+ 	if catalog.Status.ResolvedSource != nil {
+-		if catalog.Status.ResolvedSource.Image.Ref == "" {
++		if catalog.Status.ResolvedSource.Image == nil || catalog.Status.ResolvedSource.Image.Ref == "" {
+ 			failures = addCatalogFailure(failures, catalog.Name, fmt.Errorf("missing status.resolvedSource.image.ref"))
+ 		}
+-		if !regexp.MustCompile(`@sha256:[a-f0-9]{64}$`).MatchString(catalog.Status.ResolvedSource.Image.Ref) {
++		if catalog.Status.ResolvedSource.Image != nil && !regexp.MustCompile(`@sha256:[a-f0-9]{64}$`).MatchString(catalog.Status.ResolvedSource.Image.Ref) {
+ 			failures = addCatalogFailure(failures, catalog.Name, fmt.Errorf("status.resolvedSource.image.ref must end with @sha256:<digest>"))
+ 		}
+ 	}
+diff --git a/pkg/analyzer/clusterextension.go b/pkg/analyzer/clusterextension.go
+index dcf2cc1..81156d9 100644
+--- a/pkg/analyzer/clusterextension.go
++++ b/pkg/analyzer/clusterextension.go
+@@ -59,7 +59,9 @@ func (ClusterExtensionAnalyzer) Analyze(a common.Analyzer) ([]common.Result, err
+ 		if err != nil {
+ 			continue
+ 		}
+-		fmt.Printf("ClusterExtension: %s | Source: %s\n", extension.Name, extension.Spec.Source.Catalog.PackageName)
++		if !a.Snapshot && extension.Spec.Source.Catalog != nil {
++			fmt.Printf("ClusterExtension: %s | Source: %s\n", extension.Name, extension.Spec.Source.Catalog.PackageName)
++		}
+ 		failures, err = ValidateClusterExtension(failures, extension)
+ 		if err != nil {
+ 			continue
+diff --git a/pkg/analyzer/configmap.go b/pkg/analyzer/configmap.go
+index 4aeb06d..c1dbed3 100644
+--- a/pkg/analyzer/configmap.go
++++ b/pkg/analyzer/configmap.go
+@@ -39,9 +39,12 @@ func (ConfigMapAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 	}
+ 
+ 	// Get all Pods to check ConfigMap usage
+-	pods, err := a.Client.GetClient().CoreV1().Pods(a.Namespace).List(a.Context, metav1.ListOptions{})
+-	if err != nil {
+-		return nil, err
++	pods, podErr := a.Client.GetClient().CoreV1().Pods(a.Namespace).List(a.Context, metav1.ListOptions{})
++	if podErr != nil {
++		if !a.Snapshot {
++			return nil, podErr
++		}
++		pods = &v1.PodList{}
+ 	}
+ 
+ 	var results []common.Result
+@@ -118,7 +121,7 @@ func (ConfigMapAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 		}
+ 
+ 		// Check for unused ConfigMaps
+-		if !usedConfigMaps[cm.Name] {
++		if podErr == nil && !usedConfigMaps[cm.Name] {
+ 			failures = append(failures, common.Failure{
+ 				Text:      fmt.Sprintf("ConfigMap %s is not used by any pods in the namespace", cm.Name),
+ 				Sensitive: []common.Sensitive{},
+diff --git a/pkg/analyzer/daemonset.go b/pkg/analyzer/daemonset.go
+index 92e9497..aa87f1e 100644
+--- a/pkg/analyzer/daemonset.go
++++ b/pkg/analyzer/daemonset.go
+@@ -57,7 +57,7 @@ func (DaemonSetAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 		}
+ 		for _, imagePullSecret := range ds.Spec.Template.Spec.ImagePullSecrets {
+ 			_, err := a.Client.GetClient().CoreV1().Secrets(ds.Namespace).Get(context.Background(), imagePullSecret.Name, metav1.GetOptions{})
+-			if err != nil {
++			if dependencyMissing(a, imagePullSecret.Name, err) {
+ 				failures = append(failures, common.Failure{
+ 					Text: fmt.Sprintf("DaemonSet %s/%s references non-existent ImagePullSecret %s", ds.Namespace, ds.Name, imagePullSecret.Name),
+ 					Sensitive: []common.Sensitive{
+diff --git a/pkg/analyzer/hpa.go b/pkg/analyzer/hpa.go
+index 95a3186..2c4f9e9 100644
+--- a/pkg/analyzer/hpa.go
++++ b/pkg/analyzer/hpa.go
+@@ -94,25 +94,30 @@ func (HpaAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 		// check ScaleTargetRef exist
+ 		scaleTargetRef := hpa.Spec.ScaleTargetRef
+ 		var podInfo PodInfo
++		var targetErr error
+ 
+ 		switch scaleTargetRef.Kind {
+ 		case "Deployment":
+ 			deployment, err := a.Client.GetClient().AppsV1().Deployments(hpa.Namespace).Get(a.Context, scaleTargetRef.Name, metav1.GetOptions{})
++			targetErr = err
+ 			if err == nil {
+ 				podInfo = DeploymentInfo{deployment}
+ 			}
+ 		case "ReplicationController":
+ 			rc, err := a.Client.GetClient().CoreV1().ReplicationControllers(hpa.Namespace).Get(a.Context, scaleTargetRef.Name, metav1.GetOptions{})
++			targetErr = err
+ 			if err == nil {
+ 				podInfo = ReplicationControllerInfo{rc}
+ 			}
+ 		case "ReplicaSet":
+ 			rs, err := a.Client.GetClient().AppsV1().ReplicaSets(hpa.Namespace).Get(a.Context, scaleTargetRef.Name, metav1.GetOptions{})
++			targetErr = err
+ 			if err == nil {
+ 				podInfo = ReplicaSetInfo{rs}
+ 			}
+ 		case "StatefulSet":
+ 			ss, err := a.Client.GetClient().AppsV1().StatefulSets(hpa.Namespace).Get(a.Context, scaleTargetRef.Name, metav1.GetOptions{})
++			targetErr = err
+ 			if err == nil {
+ 				podInfo = StatefulSetInfo{ss}
+ 			}
+@@ -123,7 +128,7 @@ func (HpaAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 			})
+ 		}
+ 
+-		if podInfo == nil {
++		if podInfo == nil && (targetErr == nil || dependencyMissing(a, scaleTargetRef.Name, targetErr)) {
+ 			doc := apiDoc.GetApiDocV2("spec.scaleTargetRef")
+ 
+ 			failures = append(failures, common.Failure{
+@@ -136,7 +141,7 @@ func (HpaAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 					},
+ 				},
+ 			})
+-		} else {
++		} else if podInfo != nil {
+ 			containers := len(podInfo.GetPodSpec().Containers)
+ 			for _, container := range podInfo.GetPodSpec().Containers {
+ 				if container.Resources.Requests == nil || container.Resources.Limits == nil {
+@@ -206,6 +211,9 @@ type ReplicationControllerInfo struct {
+ }
+ 
+ func (rc ReplicationControllerInfo) GetPodSpec() corev1.PodSpec {
++	if rc.Spec.Template == nil {
++		return corev1.PodSpec{}
++	}
+ 	return rc.Spec.Template.Spec
+ }
+ 
+diff --git a/pkg/analyzer/httproute.go b/pkg/analyzer/httproute.go
+index 7a8e21d..947d6ac 100644
+--- a/pkg/analyzer/httproute.go
++++ b/pkg/analyzer/httproute.go
+@@ -76,10 +76,10 @@ func (HTTPRouteAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 						},
+ 					},
+ 				})
+-			} else {
++			} else if err == nil || !a.Snapshot {
+ 				// Check if the aforementioned Gateway allows the HTTPRoutes from the route's namespace
+ 				for _, listener := range gtw.Spec.Listeners {
+-					if listener.AllowedRoutes.Namespaces != nil {
++					if listener.AllowedRoutes != nil && listener.AllowedRoutes.Namespaces != nil && listener.AllowedRoutes.Namespaces.From != nil {
+ 						switch allow := listener.AllowedRoutes.Namespaces.From; {
+ 						case *allow == gtwapi.NamespacesFromSame:
+ 							// check if Gateway is in the same namespace
+@@ -113,7 +113,8 @@ func (HTTPRouteAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 							}
+ 						case *allow == gtwapi.NamespacesFromSelector:
+ 							// check if our route include the same selector Label
+-							if !util.LabelsIncludeAny(listener.AllowedRoutes.Namespaces.Selector.MatchLabels, route.Labels) {
++							selector := listener.AllowedRoutes.Namespaces.Selector
++							if selector != nil && !util.LabelsIncludeAny(selector.MatchLabels, route.Labels) {
+ 								failures = append(failures, common.Failure{
+ 									Text: fmt.Sprintf(
+ 										"HTTPRoute '%s/%s' can't be attached on Gateway '%s/%s', selector labels do not match HTTProute's labels.",
+@@ -172,7 +173,7 @@ func (HTTPRouteAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 							},
+ 						},
+ 					})
+-				} else {
++				} else if err == nil || !a.Snapshot {
+ 					// Port is optional on a backendRef; skip the port check when
+ 					// it is unset rather than dereferencing a nil pointer.
+ 					if backend.Port == nil {
+diff --git a/pkg/analyzer/ingress.go b/pkg/analyzer/ingress.go
+index 3b778f1..bea9e3a 100644
+--- a/pkg/analyzer/ingress.go
++++ b/pkg/analyzer/ingress.go
+@@ -83,7 +83,7 @@ func (IngressAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 			// an IngressClass resource (they are recognized by the GKE ingress controller)
+ 			if !isGKEBuiltInIngressClass(*ingressClassName) {
+ 				_, err := a.Client.GetClient().NetworkingV1().IngressClasses().Get(a.Context, *ingressClassName, metav1.GetOptions{})
+-				if err != nil {
++				if dependencyMissing(a, *ingressClassName, err) {
+ 					doc := apiDoc.GetApiDocV2("spec.ingressClassName")
+ 
+ 					failures = append(failures, common.Failure{
+@@ -111,7 +111,7 @@ func (IngressAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 						continue
+ 					}
+ 					_, err := a.Client.GetClient().CoreV1().Services(ing.Namespace).Get(a.Context, path.Backend.Service.Name, metav1.GetOptions{})
+-					if err != nil {
++					if dependencyMissing(a, path.Backend.Service.Name, err) {
+ 						doc := apiDoc.GetApiDocV2("spec.rules.http.paths.backend.service")
+ 
+ 						failures = append(failures, common.Failure{
+@@ -138,7 +138,7 @@ func (IngressAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 				continue
+ 			}
+ 			_, err := a.Client.GetClient().CoreV1().Secrets(ing.Namespace).Get(a.Context, tls.SecretName, metav1.GetOptions{})
+-			if err != nil {
++			if dependencyMissing(a, tls.SecretName, err) {
+ 				doc := apiDoc.GetApiDocV2("spec.tls.secretName")
+ 
+ 				failures = append(failures, common.Failure{
+diff --git a/pkg/analyzer/mutating_webhook.go b/pkg/analyzer/mutating_webhook.go
+index 38f5f7c..2651c85 100644
+--- a/pkg/analyzer/mutating_webhook.go
++++ b/pkg/analyzer/mutating_webhook.go
+@@ -59,7 +59,7 @@ func (MutatingWebhookAnalyzer) Analyze(a common.Analyzer) ([]common.Result, erro
+ 			svc := webhook.ClientConfig.Service
+ 			// Get the service
+ 			service, err := a.Client.GetClient().CoreV1().Services(svc.Namespace).Get(context.Background(), svc.Name, v1.GetOptions{})
+-			if err != nil {
++			if dependencyMissing(a, svc.Name, err) {
+ 				// If the service is not found, we can't check the pods
+ 				failures = append(failures, common.Failure{
+ 					Text:          fmt.Sprintf("Service %s not found as mapped to by Mutating Webhook %s", svc.Name, webhook.Name),
+@@ -82,6 +82,9 @@ func (MutatingWebhookAnalyzer) Analyze(a common.Analyzer) ([]common.Result, erro
+ 				AnalyzerErrorsMetric.WithLabelValues(kind, webhook.Name, webhookConfig.Namespace).Set(float64(len(failures)))
+ 				continue
+ 			}
++			if err != nil {
++				continue
++			}
+ 
+ 			// When Service selectors are empty we defer to service analyser
+ 			if len(service.Spec.Selector) == 0 {
+@@ -92,6 +95,9 @@ func (MutatingWebhookAnalyzer) Analyze(a common.Analyzer) ([]common.Result, erro
+ 				LabelSelector: util.MapToString(service.Spec.Selector),
+ 			})
+ 			if err != nil {
++				if a.Snapshot {
++					continue
++				}
+ 				return nil, err
+ 			}
+ 
+diff --git a/pkg/analyzer/netpol.go b/pkg/analyzer/netpol.go
+index 0ac5a6b..eb1da10 100644
+--- a/pkg/analyzer/netpol.go
++++ b/pkg/analyzer/netpol.go
+@@ -71,6 +71,9 @@ func (NetworkPolicyAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error)
+ 			// Check if policy is not applied to any pods
+ 			podList, err := util.GetPodListByLabels(a.Client.GetClient(), a.Namespace, policy.Spec.PodSelector.MatchLabels)
+ 			if err != nil {
++				if a.Snapshot {
++					continue
++				}
+ 				return nil, err
+ 			}
+ 			if len(podList.Items) == 0 {
+diff --git a/pkg/analyzer/security.go b/pkg/analyzer/security.go
+index 527fe75..0f18fc2 100644
+--- a/pkg/analyzer/security.go
++++ b/pkg/analyzer/security.go
+@@ -33,21 +33,21 @@ func (SecurityAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 
+ 	// Analyze ServiceAccounts
+ 	saResults, err := analyzeServiceAccounts(a)
+-	if err != nil {
++	if err != nil && !a.Snapshot {
+ 		return nil, err
+ 	}
+ 	results = append(results, saResults...)
+ 
+ 	// Analyze RoleBindings
+ 	rbResults, err := analyzeRoleBindings(a)
+-	if err != nil {
++	if err != nil && !a.Snapshot {
+ 		return nil, err
+ 	}
+ 	results = append(results, rbResults...)
+ 
+ 	// Analyze Pod Security Contexts
+ 	podResults, err := analyzePodSecurityContexts(a)
+-	if err != nil {
++	if err != nil && !a.Snapshot {
+ 		return nil, err
+ 	}
+ 	results = append(results, podResults...)
+diff --git a/pkg/analyzer/service.go b/pkg/analyzer/service.go
+index 6000b30..65d4c27 100644
+--- a/pkg/analyzer/service.go
++++ b/pkg/analyzer/service.go
+@@ -62,28 +62,32 @@ func (ServiceAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 			}
+ 
+ 			svc, err := a.Client.GetClient().CoreV1().Services(ep.Namespace).Get(a.Context, ep.Name, metav1.GetOptions{})
+-			if err != nil {
+-				color.Yellow("Service %s/%s does not exist", ep.Namespace, ep.Name)
++			if dependencyMissing(a, ep.Name, err) {
++				if !a.Snapshot {
++					color.Yellow("Service %s/%s does not exist", ep.Namespace, ep.Name)
++				}
+ 				continue
+ 			}
+ 
+-			for k, v := range svc.Spec.Selector {
+-				doc := apiDoc.GetApiDocV2("spec.selector")
+-
+-				failures = append(failures, common.Failure{
+-					Text:          fmt.Sprintf("Service has no endpoints, expected label %s=%s", k, v),
+-					KubernetesDoc: doc,
+-					Sensitive: []common.Sensitive{
+-						{
+-							Unmasked: k,
+-							Masked:   util.MaskString(k),
+-						},
+-						{
+-							Unmasked: v,
+-							Masked:   util.MaskString(v),
++			if err == nil {
++				for k, v := range svc.Spec.Selector {
++					doc := apiDoc.GetApiDocV2("spec.selector")
++
++					failures = append(failures, common.Failure{
++						Text:          fmt.Sprintf("Service has no endpoints, expected label %s=%s", k, v),
++						KubernetesDoc: doc,
++						Sensitive: []common.Sensitive{
++							{
++								Unmasked: k,
++								Masked:   util.MaskString(k),
++							},
++							{
++								Unmasked: v,
++								Masked:   util.MaskString(v),
++							},
+ 						},
+-					},
+-				})
++					})
++				}
+ 			}
+ 		} else {
+ 			count := 0
+@@ -119,14 +123,16 @@ func (ServiceAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 				FieldSelector: "involvedObject.name=" + ep.Name,
+ 			})
+ 
+-		if err != nil {
++		if err != nil && !a.Snapshot {
+ 			return nil, err
+ 		}
+-		for _, event := range events.Items {
+-			if event.Type != "Normal" {
+-				failures = append(failures, common.Failure{
+-					Text: fmt.Sprintf("Service %s/%s has event %s", ep.Namespace, ep.Name, event.Message),
+-				})
++		if err == nil {
++			for _, event := range events.Items {
++				if event.Type != "Normal" {
++					failures = append(failures, common.Failure{
++						Text: fmt.Sprintf("Service %s/%s has event %s", ep.Namespace, ep.Name, event.Message),
++					})
++				}
+ 			}
+ 		}
+ 		if len(failures) > 0 {
+diff --git a/pkg/analyzer/statefulset.go b/pkg/analyzer/statefulset.go
+index 7093ee2..c2658f4 100644
+--- a/pkg/analyzer/statefulset.go
++++ b/pkg/analyzer/statefulset.go
+@@ -54,7 +54,7 @@ func (StatefulSetAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 		// get serviceName
+ 		serviceName := sts.Spec.ServiceName
+ 		_, err := a.Client.GetClient().CoreV1().Services(sts.Namespace).Get(a.Context, serviceName, metav1.GetOptions{})
+-		if err != nil {
++		if dependencyMissing(a, serviceName, err) {
+ 			doc := apiDoc.GetApiDocV2("spec.serviceName")
+ 
+ 			failures = append(failures, common.Failure{
+@@ -80,7 +80,7 @@ func (StatefulSetAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 			for _, volumeClaimTemplate := range sts.Spec.VolumeClaimTemplates {
+ 				if volumeClaimTemplate.Spec.StorageClassName != nil {
+ 					_, err := a.Client.GetClient().StorageV1().StorageClasses().Get(a.Context, *volumeClaimTemplate.Spec.StorageClassName, metav1.GetOptions{})
+-					if err != nil {
++					if dependencyMissing(a, *volumeClaimTemplate.Spec.StorageClassName, err) {
+ 						failures = append(failures, common.Failure{
+ 							Text: fmt.Sprintf("StatefulSet uses the storage class %s which does not exist.", *volumeClaimTemplate.Spec.StorageClassName),
+ 							Sensitive: []common.Sensitive{
+@@ -99,7 +99,12 @@ func (StatefulSetAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 				podName := sts.Name + "-" + fmt.Sprint(i)
+ 				pod, err := a.Client.GetClient().CoreV1().Pods(sts.Namespace).Get(a.Context, podName, metav1.GetOptions{})
+ 				if err != nil {
+-					if errors.IsNotFound(err) && i == 0 {
++					missing := errors.IsNotFound(err)
++					if a.Snapshot && !missing {
++						// Later replicas can still provide evidence when this read failed.
++						continue
++					}
++					if missing && i == 0 {
+ 						evt, err := util.FetchLatestEvent(a.Context, a.Client, sts.Namespace, sts.Name)
+ 						if err != nil || evt == nil || evt.Type == "Normal" {
+ 							break
+diff --git a/pkg/analyzer/storage.go b/pkg/analyzer/storage.go
+index a6bc822..0e13d77 100644
+--- a/pkg/analyzer/storage.go
++++ b/pkg/analyzer/storage.go
+@@ -35,21 +35,21 @@ func (StorageAnalyzer) Analyze(a common.Analyzer) ([]common.Result, error) {
+ 
+ 	// Analyze StorageClasses
+ 	scResults, err := analyzeStorageClasses(a)
+-	if err != nil {
++	if err != nil && !a.Snapshot {
+ 		return nil, err
+ 	}
+ 	results = append(results, scResults...)
+ 
+ 	// Analyze PersistentVolumes
+ 	pvResults, err := analyzePersistentVolumes(a)
+-	if err != nil {
++	if err != nil && !a.Snapshot {
+ 		return nil, err
+ 	}
+ 	results = append(results, pvResults...)
+ 
+ 	// Analyze PVCs with enhanced checks
+ 	pvcResults, err := analyzePersistentVolumeClaims(a)
+-	if err != nil {
++	if err != nil && !a.Snapshot {
+ 		return nil, err
+ 	}
+ 	results = append(results, pvcResults...)
+diff --git a/pkg/analyzer/validating_webhook.go b/pkg/analyzer/validating_webhook.go
+index 215d42a..d35eda9 100644
+--- a/pkg/analyzer/validating_webhook.go
++++ b/pkg/analyzer/validating_webhook.go
+@@ -57,7 +57,7 @@ func (ValidatingWebhookAnalyzer) Analyze(a common.Analyzer) ([]common.Result, er
+ 			svc := webhook.ClientConfig.Service
+ 			// Get the service
+ 			service, err := a.Client.GetClient().CoreV1().Services(svc.Namespace).Get(context.Background(), svc.Name, v1.GetOptions{})
+-			if err != nil {
++			if dependencyMissing(a, svc.Name, err) {
+ 				// If the service is not found, we can't check the pods
+ 				failures = append(failures, common.Failure{
+ 					Text:          fmt.Sprintf("Service %s not found as mapped to by Validating Webhook %s", svc.Name, webhook.Name),
+@@ -80,6 +80,9 @@ func (ValidatingWebhookAnalyzer) Analyze(a common.Analyzer) ([]common.Result, er
+ 				AnalyzerErrorsMetric.WithLabelValues(kind, webhook.Name, webhookConfig.Namespace).Set(float64(len(failures)))
+ 				continue
+ 			}
++			if err != nil {
++				continue
++			}
+ 
+ 			// When Service selectors are empty we defer to service analyser
+ 			if len(service.Spec.Selector) == 0 {
+@@ -90,6 +93,9 @@ func (ValidatingWebhookAnalyzer) Analyze(a common.Analyzer) ([]common.Result, er
+ 				LabelSelector: util.MapToString(service.Spec.Selector),
+ 			})
+ 			if err != nil {
++				if a.Snapshot {
++					continue
++				}
+ 				return nil, err
+ 			}
+ 
+diff --git a/pkg/common/types.go b/pkg/common/types.go
+index 75d54da..b9197f3 100644
+--- a/pkg/common/types.go
++++ b/pkg/common/types.go
+@@ -45,6 +45,8 @@ type Analyzer struct {
+ 	PreAnalysis   map[string]PreAnalysis
+ 	Results       []Result
+ 	OpenapiSchema *openapi_v2.Document
++	// Snapshot clients report unavailable reads alongside analyzer findings.
++	Snapshot bool
+ }
+ 
+ type PreAnalysis struct {
+diff --git a/pkg/kubernetes/kubernetes.go b/pkg/kubernetes/kubernetes.go
+index 490f3d4..8436253 100644
+--- a/pkg/kubernetes/kubernetes.go
++++ b/pkg/kubernetes/kubernetes.go
+@@ -41,8 +41,8 @@ func (c *Client) GetDynamicClient() dynamic.Interface {
+ 	return c.DynamicClient
+ }
+ 
+-func NewClient(kubecontext string, kubeconfig string) (*Client, error) {
+-	var config *rest.Config
++// LoadConfig resolves Kubernetes connection settings for in-cluster or kubeconfig access.
++func LoadConfig(kubecontext string, kubeconfig string) (*rest.Config, error) {
+ 	config, err := rest.InClusterConfig()
+ 	if kubeconfig != "" || err != nil {
+ 		loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
+@@ -56,11 +56,15 @@ func NewClient(kubecontext string, kubeconfig string) (*Client, error) {
+ 			&clientcmd.ConfigOverrides{
+ 				CurrentContext: kubecontext,
+ 			})
+-		// create the clientset
+-		config, err = clientConfig.ClientConfig()
+-		if err != nil {
+-			return nil, err
+-		}
++		return clientConfig.ClientConfig()
++	}
++	return config, nil
++}
++
++func NewClient(kubecontext string, kubeconfig string) (*Client, error) {
++	config, err := LoadConfig(kubecontext, kubeconfig)
++	if err != nil {
++		return nil, err
+ 	}
+ 	clientSet, err := kubernetes.NewForConfig(config)
+ 	if err != nil {
+diff --git a/pkg/snapshot/snapshot.go b/pkg/snapshot/snapshot.go
+new file mode 100644
+index 0000000..baac390
+--- /dev/null
++++ b/pkg/snapshot/snapshot.go
+@@ -0,0 +1,200 @@
++/*
++Copyright 2026 The K8sGPT Authors.
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++    http://www.apache.org/licenses/LICENSE-2.0
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Package snapshot captures the Kubernetes reads of the built-in analyzers and
++// serves them back to the same analyzers without a connection to the cluster.
++package snapshot
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"maps"
++	"net/http"
++	"os"
++	"path/filepath"
++	"slices"
++	"time"
++
++	openapi "github.com/google/gnostic/openapiv2"
++	"github.com/k8sgpt-ai/k8sgpt/pkg/analyzer"
++	"github.com/k8sgpt-ai/k8sgpt/pkg/common"
++	"github.com/k8sgpt-ai/k8sgpt/pkg/kubernetes"
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/api/meta"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/runtime"
++	"k8s.io/apimachinery/pkg/runtime/schema"
++	"k8s.io/client-go/dynamic"
++	clientset "k8s.io/client-go/kubernetes"
++	"k8s.io/client-go/rest"
++	ctrl "sigs.k8s.io/controller-runtime/pkg/client"
++	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
++)
++
++const formatVersion = 1
++
++type snapshotFile struct {
++	Version    int                 `json:"version"`
++	CapturedAt time.Time           `json:"capturedAt"`
++	Namespace  string              `json:"namespace"`
++	Reads      map[string]evidence `json:"reads"`
++}
++
++// Capture runs the object and event checks without a label selector so the
++// snapshot covers later selections. Running the checks also discovers their
++// dependent reads, including any outside the primary namespace.
++func Capture(ctx context.Context, source dynamic.Interface, namespace, path string) error {
++	data := snapshotFile{
++		Version:    formatVersion,
++		CapturedAt: time.Now().UTC(),
++		Namespace:  namespace,
++		Reads:      make(map[string]evidence),
++	}
++	transport := &evidenceTransport{reads: data.Reads, captureNamespace: namespace, source: source, captureContext: ctx}
++	client, err := newClient(transport)
++	if err != nil {
++		return err
++	}
++
++	// Capture namespace validation for replay, including later narrowing of a
++	// cluster-wide snapshot. Analysis can proceed if this evidence is unavailable.
++	namespaces := client.Client.CoreV1().Namespaces()
++	if namespace == "" {
++		_, _ = namespaces.List(ctx, metav1.ListOptions{})
++	} else {
++		_, _ = namespaces.Get(ctx, namespace, metav1.GetOptions{})
++	}
++
++	config := common.Analyzer{
++		Client: client, Context: ctx, Namespace: namespace,
++		OpenapiSchema: &openapi.Document{}, Snapshot: true,
++	}
++	_, checks := analyzer.SnapshotAnalyzers()
++	for _, name := range slices.Sorted(maps.Keys(checks)) {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		// The transport records successful and unsuccessful reads. Analyzer
++		// findings are computed on replay using the requested filters.
++		_, _ = checks[name].Analyze(config)
++	}
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++	return writeFile(path, data)
++}
++
++func writeFile(path string, data snapshotFile) error {
++	file, err := os.CreateTemp(filepath.Dir(path), ".k8sgpt-snapshot-*")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(file.Name())
++
++	writeErr := json.NewEncoder(file).Encode(data)
++	closeErr := file.Close()
++	if writeErr != nil {
++		return writeErr
++	}
++	if closeErr != nil {
++		return closeErr
++	}
++	return os.Rename(file.Name(), path)
++}
++
++// Replay supplies a Kubernetes client and the namespace selected from a snapshot.
++type Replay struct {
++	Client    *kubernetes.Client
++	Namespace string
++	transport *evidenceTransport
++}
++
++// Open validates the file and configures a Kubernetes client backed solely by
++// its contents. A namespace-scoped file defaults to that same scope on replay.
++func Open(path, namespace string) (*Replay, error) {
++	file, err := os.Open(path)
++	if err != nil {
++		return nil, err
++	}
++	defer file.Close()
++	decoder := json.NewDecoder(file)
++	var data snapshotFile
++	if err := decoder.Decode(&data); err != nil {
++		return nil, fmt.Errorf("reading snapshot: %w", err)
++	}
++	if data.Version != formatVersion {
++		return nil, fmt.Errorf("unsupported snapshot version %d", data.Version)
++	}
++	if data.Reads == nil {
++		return nil, fmt.Errorf("snapshot is missing its evidence records")
++	}
++	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
++		return nil, fmt.Errorf("unexpected data after snapshot")
++	}
++	if data.Namespace != "" {
++		if namespace != "" && namespace != data.Namespace {
++			return nil, fmt.Errorf("namespace %q is outside the captured namespace %q", namespace, data.Namespace)
++		}
++		namespace = data.Namespace
++	}
++	transport := &evidenceTransport{reads: data.Reads, captureNamespace: data.Namespace, warnings: make(map[string]struct{})}
++	client, err := newClient(transport)
++	if err != nil {
++		return nil, err
++	}
++	return &Replay{Client: client, Namespace: namespace, transport: transport}, nil
++}
++
++// Warnings returns the unavailable evidence encountered by this replay's reads.
++func (r *Replay) Warnings() []string {
++	r.transport.mu.Lock()
++	defer r.transport.mu.Unlock()
++	return slices.Sorted(maps.Keys(r.transport.warnings))
++}
++
++func newClient(transport http.RoundTripper) (*kubernetes.Client, error) {
++	// These clients make local calls. The capture source applies its own rate limit.
++	config := &rest.Config{Host: "http://snapshot.invalid", QPS: -1}
++	httpClient := &http.Client{Transport: transport}
++	typed, err := clientset.NewForConfigAndClient(config, httpClient)
++	if err != nil {
++		return nil, err
++	}
++	dynamicClient, err := dynamic.NewForConfigAndClient(config, httpClient)
++	if err != nil {
++		return nil, err
++	}
++
++	// The built-in controller-runtime checks use these types. A static mapper
++	// lets them use the same client methods without server discovery.
++	scheme := runtime.NewScheme()
++	if err := corev1.AddToScheme(scheme); err != nil {
++		return nil, err
++	}
++	if err := gatewayv1.Install(scheme); err != nil {
++		return nil, err
++	}
++	mapper := meta.NewDefaultRESTMapper(scheme.PrioritizedVersionsAllGroups())
++	mapper.Add(corev1.SchemeGroupVersion.WithKind("Service"), meta.RESTScopeNamespace)
++	gatewayVersion := schema.GroupVersion(gatewayv1.GroupVersion)
++	mapper.AddSpecific(gatewayVersion.WithKind("Gateway"), gatewayVersion.WithResource("gateways"), gatewayVersion.WithResource("gateway"), meta.RESTScopeNamespace)
++	mapper.Add(gatewayVersion.WithKind("HTTPRoute"), meta.RESTScopeNamespace)
++	mapper.Add(gatewayVersion.WithKind("GatewayClass"), meta.RESTScopeRoot)
++	controllerClient, err := ctrl.New(config, ctrl.Options{HTTPClient: httpClient, Scheme: scheme, Mapper: mapper})
++	if err != nil {
++		return nil, err
++	}
++	return &kubernetes.Client{Client: typed, DynamicClient: dynamicClient, CtrlClient: controllerClient}, nil
++}
+diff --git a/pkg/snapshot/transport.go b/pkg/snapshot/transport.go
+new file mode 100644
+index 0000000..6ded67c
+--- /dev/null
++++ b/pkg/snapshot/transport.go
+@@ -0,0 +1,351 @@
++/*
++Copyright 2026 The K8sGPT Authors.
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++    http://www.apache.org/licenses/LICENSE-2.0
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package snapshot
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"strings"
++	"sync"
++
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
++	"k8s.io/apimachinery/pkg/fields"
++	"k8s.io/apimachinery/pkg/labels"
++	"k8s.io/apimachinery/pkg/runtime/schema"
++	"k8s.io/client-go/dynamic"
++)
++
++type evidence struct {
++	Object      *unstructured.Unstructured     `json:"object,omitempty"`
++	List        *unstructured.UnstructuredList `json:"list,omitempty"`
++	Absent      bool                           `json:"absent,omitempty"`
++	Unavailable metav1.StatusReason            `json:"unavailable,omitempty"`
++}
++
++type readRequest struct {
++	resource  schema.GroupVersionResource
++	namespace string
++	name      string
++	labels    labels.Selector
++	fields    fields.Selector
++}
++
++func parseRead(request *http.Request, captureNamespace string) (readRequest, error) {
++	var read readRequest
++	parts := strings.Split(strings.TrimPrefix(request.URL.Path, "/"), "/")
++	switch {
++	case len(parts) >= 3 && parts[0] == "api":
++		read.resource.Version, parts = parts[1], parts[2:]
++	case len(parts) >= 4 && parts[0] == "apis":
++		read.resource.Group, read.resource.Version, parts = parts[1], parts[2], parts[3:]
++	default:
++		return read, fmt.Errorf("unsupported Kubernetes path %q", request.URL.Path)
++	}
++	if len(parts) >= 3 && parts[0] == "namespaces" {
++		read.namespace, parts = parts[1], parts[2:]
++	}
++	if request.Method != http.MethodGet || len(parts) > 2 {
++		return read, fmt.Errorf("unsupported Kubernetes request %s %q", request.Method, request.URL.Path)
++	}
++	read.resource.Resource = parts[0]
++	if len(parts) == 2 {
++		read.name = parts[1]
++	}
++	if captureNamespace != "" && read.name == "" && read.namespace == "" {
++		// Bound these analyzers' all-namespace primary lists to the capture
++		// scope and keep explicitly namespaced dependency requests intact.
++		switch read.resource.GroupResource() {
++		case schema.GroupResource{Group: "gateway.networking.k8s.io", Resource: "gateways"},
++			schema.GroupResource{Group: "gateway.networking.k8s.io", Resource: "httproutes"},
++			schema.GroupResource{Group: "operators.coreos.com", Resource: "catalogsources"},
++			schema.GroupResource{Group: "operators.coreos.com", Resource: "clusterserviceversions"},
++			schema.GroupResource{Group: "operators.coreos.com", Resource: "installplans"},
++			schema.GroupResource{Group: "operators.coreos.com", Resource: "operatorgroups"},
++			schema.GroupResource{Group: "operators.coreos.com", Resource: "subscriptions"}:
++			read.namespace = captureNamespace
++		}
++	}
++	query := request.URL.Query()
++	var err error
++	read.labels, err = labels.Parse(query.Get("labelSelector"))
++	if err != nil {
++		return read, err
++	}
++	read.fields, err = fields.ParseSelector(query.Get("fieldSelector"))
++	if err != nil {
++		return read, err
++	}
++	for _, requirement := range read.fields.Requirements() {
++		if read.resource.GroupResource() != (schema.GroupResource{Resource: "events"}) || requirement.Field != "involvedObject.name" {
++			return read, fmt.Errorf("unsupported field selector %q for %s", requirement.Field, read.resource.GroupResource())
++		}
++	}
++	return read, nil
++}
++
++func (r readRequest) key() string {
++	path := "/api/" + r.resource.Version
++	if r.resource.Group != "" {
++		path = "/apis/" + r.resource.Group + "/" + r.resource.Version
++	}
++	if r.namespace != "" {
++		path += "/namespaces/" + r.namespace
++	}
++	path += "/" + r.resource.Resource
++	if r.name != "" {
++		return path + "/" + r.name
++	}
++	query := url.Values{}
++	if !r.labels.Empty() {
++		query.Set("labelSelector", r.labels.String())
++	}
++	if !r.fields.Empty() {
++		query.Set("fieldSelector", r.fields.String())
++	}
++	if len(query) != 0 {
++		path += "?" + query.Encode()
++	}
++	return path
++}
++
++func (r readRequest) unfiltered() readRequest {
++	r.labels = labels.Everything()
++	r.fields = fields.Everything()
++	return r
++}
++
++func (r readRequest) selectItems(list *unstructured.UnstructuredList) *unstructured.UnstructuredList {
++	if r.namespace == "" && r.labels.Empty() && r.fields.Empty() {
++		return list
++	}
++	selected := &unstructured.UnstructuredList{Object: list.Object, Items: []unstructured.Unstructured{}}
++	for _, item := range list.Items {
++		if (r.namespace != "" && r.namespace != item.GetNamespace()) || !r.labels.Matches(labels.Set(item.GetLabels())) {
++			continue
++		}
++		if !r.fields.Empty() {
++			name, _, _ := unstructured.NestedString(item.Object, "involvedObject", "name")
++			if !r.fields.Matches(fields.Set{"involvedObject.name": name}) {
++				continue
++			}
++		}
++		selected.Items = append(selected.Items, item)
++	}
++	return selected
++}
++
++type evidenceTransport struct {
++	// Capture runs analyzers sequentially. On replay, reads is immutable and
++	// the analyzers can share its evidence concurrently.
++	reads            map[string]evidence
++	captureNamespace string
++	source           dynamic.Interface
++	captureContext   context.Context
++	mu               sync.Mutex
++	warnings         map[string]struct{}
++}
++
++func (t *evidenceTransport) RoundTrip(request *http.Request) (*http.Response, error) {
++	read, err := parseRead(request, t.captureNamespace)
++	if err != nil {
++		return statusResponse(request, apierrors.NewBadRequest(err.Error()).Status())
++	}
++	stored := t.lookup(read)
++	switch {
++	case read.name != "" && stored.Object != nil:
++		return jsonResponse(request, http.StatusOK, stored.Object)
++	case read.name == "" && stored.List != nil:
++		return jsonResponse(request, http.StatusOK, read.selectItems(stored.List))
++	case read.name != "" && stored.Absent:
++		return statusResponse(request, apierrors.NewNotFound(read.resource.GroupResource(), read.name).Status())
++	default:
++		return t.unavailable(request, read, stored.Unavailable)
++	}
++}
++
++func (t *evidenceTransport) lookup(read readRequest) evidence {
++	if recorded, ok := t.reads[read.key()]; ok {
++		return recorded
++	}
++	if read.name != "" {
++		if t.source != nil {
++			return t.record(read)
++		}
++		collection := read
++		collection.name = ""
++		covered := t.coveringList(collection)
++		if covered.List == nil {
++			return covered
++		}
++		for _, item := range covered.List.Items {
++			if item.GetName() == read.name && item.GetNamespace() == read.namespace {
++				return evidence{Object: &item}
++			}
++		}
++		return evidence{Absent: true}
++	}
++	covered := t.coveringList(read)
++	if covered.List != nil || t.source == nil {
++		return covered
++	}
++	// One unfiltered Event list can serve many involvedObject.name queries.
++	// Try the precise read if the broader one was unavailable.
++	if !read.fields.Empty() {
++		unfiltered := read.unfiltered()
++		if _, tried := t.reads[unfiltered.key()]; !tried {
++			if recorded := t.record(unfiltered); recorded.List != nil {
++				return recorded
++			}
++		}
++	}
++	return t.record(read)
++}
++
++// A query can narrow a complete list by scope or selectors. A missing or
++// unsuccessful list cannot be used to infer an empty collection.
++func (t *evidenceTransport) coveringList(read readRequest) evidence {
++	unfiltered := read.unfiltered()
++	allNamespaces, allUnfiltered := read, unfiltered
++	allNamespaces.namespace, allUnfiltered.namespace = "", ""
++	var unavailable evidence
++	for _, candidate := range []readRequest{read, unfiltered, allNamespaces, allUnfiltered} {
++		stored := t.reads[candidate.key()]
++		if stored.List != nil {
++			return stored
++		}
++		if unavailable.Unavailable == "" && stored.Unavailable != "" {
++			unavailable = stored
++		}
++	}
++	return unavailable
++}
++
++func (t *evidenceTransport) record(read readRequest) evidence {
++	result, err := t.fetch(read)
++	if err != nil {
++		result = failedRead(read, err)
++	}
++	t.reads[read.key()] = result
++	return result
++}
++
++func (t *evidenceTransport) fetch(read readRequest) (evidence, error) {
++	resource := t.source.Resource(read.resource).Namespace(read.namespace)
++	secret := read.resource.GroupResource() == (schema.GroupResource{Resource: "secrets"})
++	if read.name != "" {
++		object, err := resource.Get(t.captureContext, read.name, metav1.GetOptions{})
++		if err != nil {
++			return evidence{}, err
++		}
++		if secret {
++			object = &unstructured.Unstructured{}
++			object.SetAPIVersion("v1")
++			object.SetKind("Secret")
++			object.SetNamespace(read.namespace)
++			object.SetName(read.name)
++		}
++		return evidence{Object: object}, nil
++	}
++	if secret {
++		return evidence{}, fmt.Errorf("only named Secret reads are captured")
++	}
++	opts := metav1.ListOptions{LabelSelector: read.labels.String(), FieldSelector: read.fields.String()}
++	list, err := resource.List(t.captureContext, opts)
++	if err != nil {
++		return evidence{}, err
++	}
++	for list.GetContinue() != "" {
++		opts.Continue = list.GetContinue()
++		page, err := resource.List(t.captureContext, opts)
++		if err != nil {
++			return evidence{}, err
++		}
++		if page.GetContinue() == opts.Continue {
++			return evidence{}, fmt.Errorf("repeated list continuation token")
++		}
++		list.Items = append(list.Items, page.Items...)
++		list.SetContinue(page.GetContinue())
++	}
++	list.SetRemainingItemCount(nil)
++	return evidence{List: read.selectItems(list)}, nil
++}
++
++func failedRead(read readRequest, err error) evidence {
++	var status apierrors.APIStatus
++	if read.name != "" && apierrors.IsNotFound(err) && errors.As(err, &status) {
++		// An API endpoint can itself return 404. The status details of a
++		// Kubernetes object NotFound identify the requested resource and name.
++		if details := status.Status().Details; details != nil && details.Name == read.name &&
++			details.Group == read.resource.Group && details.Kind == read.resource.Resource {
++			return evidence{Absent: true}
++		}
++	}
++	// Status messages and response bodies can include client information.
++	// Persist only a recognized reason.
++	switch reason := apierrors.ReasonForError(err); reason {
++	case metav1.StatusReasonForbidden, metav1.StatusReasonUnauthorized, metav1.StatusReasonNotFound,
++		metav1.StatusReasonTimeout, metav1.StatusReasonServerTimeout, metav1.StatusReasonTooManyRequests,
++		metav1.StatusReasonServiceUnavailable, metav1.StatusReasonInternalError:
++		return evidence{Unavailable: reason}
++	default:
++		return evidence{Unavailable: "ReadFailed"}
++	}
++}
++
++const unavailableCause metav1.CauseType = "SnapshotEvidenceUnavailable"
++
++// IsUnavailable reports whether the replay client has already recorded a warning for err.
++func IsUnavailable(err error) bool {
++	return apierrors.HasStatusCause(err, unavailableCause)
++}
++
++func (t *evidenceTransport) unavailable(request *http.Request, read readRequest, reason metav1.StatusReason) (*http.Response, error) {
++	message := fmt.Sprintf("snapshot evidence for %s was not captured", read.key())
++	if reason != "" {
++		message = fmt.Sprintf("snapshot evidence for %s was unavailable at capture (%s)", read.key(), reason)
++	}
++	if t.warnings != nil {
++		t.mu.Lock()
++		t.warnings[message] = struct{}{}
++		t.mu.Unlock()
++	}
++	status := apierrors.NewServiceUnavailable(message).Status()
++	status.Details = &metav1.StatusDetails{Causes: []metav1.StatusCause{{Type: unavailableCause}}}
++	return statusResponse(request, status)
++}
++
++func statusResponse(request *http.Request, status metav1.Status) (*http.Response, error) {
++	status.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}
++	return jsonResponse(request, int(status.Code), status)
++}
++
++func jsonResponse(request *http.Request, code int, value any) (*http.Response, error) {
++	body, err := json.Marshal(value)
++	if err != nil {
++		return nil, err
++	}
++	return &http.Response{
++		StatusCode: code, ContentLength: int64(len(body)),
++		Header: http.Header{"Content-Type": {"application/json"}},
++		Body:   io.NopCloser(bytes.NewReader(body)), Request: request,
++	}, nil
++}

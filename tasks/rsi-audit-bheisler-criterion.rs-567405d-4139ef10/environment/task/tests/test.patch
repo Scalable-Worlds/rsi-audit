@@ -1,0 +1,1378 @@
+diff --git a/tests/named_baseline_publication.rs b/tests/named_baseline_publication.rs
+new file mode 100644
+index 0000000..481cd54
+--- /dev/null
++++ b/tests/named_baseline_publication.rs
+@@ -0,0 +1,1372 @@
++#[derive(Clone, Copy)]
++enum Bench {
++    First,
++    Peer,
++    Beta,
++    Gamma,
++}
++
++impl Bench {
++    fn id(self) -> &'static str {
++        match self {
++            Self::First => "suite/first",
++            Self::Peer => "suite/peer",
++            Self::Beta => "second/beta",
++            Self::Gamma => "third/gamma",
++        }
++    }
++
++    fn cost(self, costs: Costs) -> u64 {
++        costs[self as usize]
++    }
++}
++
++type Costs = [u64; 4];
++
++// Cargo builds this same file as a standalone benchmark executable for the tests below.
++#[cfg(not(test))]
++mod fixture {
++    use super::{Bench, Costs};
++    use criterion::{criterion_group, Bencher, Criterion, SamplingMode};
++    use std::env;
++    use std::io::{self, Read, Write};
++    use std::panic::{self, AssertUnwindSafe};
++    use std::time::Duration;
++
++    fn checkpoint(event: &str) {
++        if env::var("FIXTURE_PAUSES")
++            .unwrap_or_default()
++            .split(',')
++            .any(|pause| pause == event)
++        {
++            println!("fixture paused {event}");
++            io::stdout().flush().unwrap();
++            io::stdin().read_exact(&mut [0]).unwrap();
++        }
++    }
++
++    fn configured() -> Criterion {
++        Criterion::default()
++            .sample_size(10)
++            .warm_up_time(Duration::from_nanos(1))
++            .measurement_time(Duration::from_nanos(1))
++            .nresamples(256)
++    }
++
++    fn sample(bench: Bench) -> impl FnMut(&mut Bencher<'_>) {
++        let costs: Vec<_> = env::var("FIXTURE_COSTS")
++            .unwrap()
++            .split(',')
++            .map(|cost| cost.parse::<u64>().unwrap())
++            .collect();
++        let mean = bench.cost(Costs::try_from(costs).unwrap());
++        let id = bench.id();
++        let mut first = true;
++        let mut above_mean = false;
++        let panic = env::var("FIXTURE_PANIC").as_deref() == Ok(id);
++        let zero = env::var("FIXTURE_ZERO").as_deref() == Ok(id);
++        move |bencher| {
++            bencher.iter_custom(|iters| {
++                if first {
++                    first = false;
++                    checkpoint(&format!("measuring {id}"));
++                    if panic {
++                        println!("fixture panicked {id}");
++                        panic!("fixture benchmark panic");
++                    }
++                    if zero {
++                        println!("fixture returned zero {id}");
++                    }
++                }
++                // Advance the warmup clock even though the reported cost is synthetic. The ten
++                // flat samples alternate on either side of the mean, regardless of warmup.
++                for _ in 0..128 {
++                    std::hint::spin_loop();
++                }
++                above_mean = !above_mean;
++                let cost = if above_mean { mean + 2 } else { mean - 2 };
++                Duration::from_nanos(if zero { 0 } else { iters.saturating_mul(cost) })
++            });
++        }
++    }
++
++    fn suite(c: &mut Criterion) {
++        let mut group = c.benchmark_group("suite");
++        group.sampling_mode(SamplingMode::Flat);
++        group.bench_function("first", sample(Bench::First));
++        checkpoint("after first");
++        group.bench_function("peer", sample(Bench::Peer));
++    }
++
++    fn later_benchmark(c: &mut Criterion, bench: Bench) {
++        let mut other = env::var("FIXTURE_LATER_REFERENCE").ok().map(|name| {
++            configured()
++                .configure_from_args()
++                .retain_baseline(name, true)
++        });
++        let c = other.as_mut().unwrap_or(c);
++        let (group, function) = bench.id().split_once('/').unwrap();
++        let mut run = || {
++            let mut group = c.benchmark_group(group);
++            group.sampling_mode(SamplingMode::Flat);
++            group.bench_function(function, sample(bench));
++        };
++        if env::var("FIXTURE_CATCH").as_deref() == Ok(bench.id()) {
++            assert!(panic::catch_unwind(AssertUnwindSafe(run)).is_err());
++        } else {
++            run();
++        }
++        checkpoint(&format!("after {}", bench.id()));
++    }
++
++    fn beta(c: &mut Criterion) {
++        later_benchmark(c, Bench::Beta);
++    }
++
++    fn gamma(c: &mut Criterion) {
++        later_benchmark(c, Bench::Gamma);
++    }
++
++    pub fn finish() {
++        checkpoint("before return");
++        if env::var("FIXTURE_PANIC").as_deref() == Ok("return") {
++            println!("fixture panicked at return");
++            panic!("fixture harness panic");
++        }
++    }
++
++    criterion_group!(name = first_group; config = configured(); targets = suite);
++    criterion_group!(name = second_group; config = configured(); targets = beta);
++    criterion_group!(name = third_group; config = configured(); targets = gamma);
++}
++
++#[cfg(not(test))]
++criterion::criterion_main!(
++    fixture::first_group,
++    fixture::second_group,
++    fixture::third_group,
++    fixture::finish
++);
++
++#[cfg(test)]
++mod tests {
++    use super::{Bench, Bench::*, Costs};
++    use serde_json::json;
++    use std::fs;
++    use std::io::{self, BufRead, BufReader, Write};
++    use std::path::{Path, PathBuf};
++    use std::process::{Child, Command, ExitStatus, Stdio};
++    use std::sync::{mpsc, OnceLock};
++    use std::thread;
++    use std::time::{Duration, Instant};
++    use tempfile::{tempdir, NamedTempFile, TempDir};
++
++    const REFERENCE: &str = "reference";
++    const CONTROL: &str = "control";
++    const ORIGINAL: Costs = [100, 160, 200, 240];
++    const FIRST: Costs = [400, 430, 460, 490];
++    const SECOND: Costs = [620, 650, 680, 710];
++    const THIRD: Costs = [760, 790, 820, 850];
++    const LIVE: Costs = [310, 330, 350, 370];
++    const WATCHDOG: Duration = Duration::from_secs(25);
++    const MEASURING_BETA: &str = "measuring second/beta";
++    const MEASURING_GAMMA: &str = "measuring third/gamma";
++    const AFTER_BETA: &str = "after second/beta";
++
++    fn write_once(path: &Path, bytes: &[u8]) {
++        if !path.exists() {
++            let mut file = NamedTempFile::new_in(path.parent().unwrap()).unwrap();
++            file.write_all(bytes).unwrap();
++            if let Err(error) = file.persist_noclobber(path) {
++                assert_eq!(error.error.kind(), io::ErrorKind::AlreadyExists, "{error}");
++            }
++        }
++    }
++
++    fn executable() -> &'static Path {
++        static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
++        EXECUTABLE.get_or_init(|| {
++            let root = Path::new(env!("CARGO_MANIFEST_DIR"));
++            let (directory, features) = if cfg!(feature = "stable") {
++                ("baseline-cli-stable", "[\"stable\"]")
++            } else {
++                ("baseline-cli", "[]")
++            };
++            let project = Path::new(env!("CARGO_TARGET_TMPDIR")).join(directory);
++            fs::create_dir_all(&project).unwrap();
++            let manifest = project.join("Cargo.toml");
++            let dependency = serde_json::to_string(root.to_str().unwrap()).unwrap();
++            let source = serde_json::to_string(root.join(file!()).to_str().unwrap()).unwrap();
++            write_once(
++                &manifest,
++                format!(
++                    "[package]\nname = 'baseline-cli'\nversion = '0.0.0'\nedition = '2021'\n\
++                     [dependencies]\ncriterion = {{ path = {dependency}, features = {features} }}\n\
++                     [[bin]]\nname = 'baseline-cli'\npath = {source}\n\
++                     [workspace]\n"
++                )
++                .as_bytes(),
++            );
++            write_once(
++                &project.join("Cargo.lock"),
++                &fs::read(root.join("Cargo.lock")).unwrap(),
++            );
++            // Share only Cargo's build cache across test processes. Every test can build the
++            // binary itself and uses its own output directory for all benchmark invocations.
++            let target = project.join("target");
++            let output = Command::new(env!("CARGO"))
++                .args(["build", "--offline", "--manifest-path"])
++                .arg(&manifest)
++                .arg("--target-dir")
++                .arg(&target)
++                .current_dir(root)
++                .output()
++                .unwrap();
++            assert!(
++                output.status.success(),
++                "could not build the standalone fixture:\n{}",
++                String::from_utf8_lossy(&output.stderr)
++            );
++            target
++                .join("debug")
++                .join(format!("baseline-cli{}", std::env::consts::EXE_SUFFIX))
++        })
++    }
++
++    struct Invocation(Command);
++
++    impl Invocation {
++        fn costs(mut self, costs: Costs) -> Self {
++            self.0.env(
++                "FIXTURE_COSTS",
++                costs.map(|cost| cost.to_string()).join(","),
++            );
++            self
++        }
++
++        fn pauses(mut self, events: &[&str]) -> Self {
++            self.0.env("FIXTURE_PAUSES", events.join(","));
++            self
++        }
++
++        fn env(mut self, key: &str, value: &str) -> Self {
++            self.0.env(key, value);
++            self
++        }
++
++        fn start(mut self) -> Running {
++            let stderr = NamedTempFile::new().unwrap();
++            let mut child = self
++                .0
++                .stdin(Stdio::piped())
++                .stdout(Stdio::piped())
++                .stderr(stderr.reopen().unwrap())
++                .spawn()
++                .unwrap();
++            let stdout = child.stdout.take().unwrap();
++            let (send, lines) = mpsc::channel();
++            thread::spawn(move || {
++                for line in BufReader::new(stdout).lines() {
++                    if send.send(line).is_err() {
++                        break;
++                    }
++                }
++            });
++            Running {
++                child,
++                lines,
++                stdout: String::new(),
++                stderr,
++            }
++        }
++
++        fn run(self) -> RunOutput {
++            self.start().finish()
++        }
++    }
++
++    struct Running {
++        child: Child,
++        lines: mpsc::Receiver<io::Result<String>>,
++        stdout: String,
++        stderr: NamedTempFile,
++    }
++
++    impl Running {
++        fn next_line(&mut self, deadline: Instant) -> Option<String> {
++            match self
++                .lines
++                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
++            {
++                Ok(line) => {
++                    let line = line.unwrap();
++                    self.stdout.push_str(&line);
++                    self.stdout.push('\n');
++                    Some(line)
++                }
++                Err(mpsc::RecvTimeoutError::Disconnected) => None,
++                Err(mpsc::RecvTimeoutError::Timeout) => panic!(
++                    "standalone benchmark stopped making progress\n{}\n{}",
++                    self.stdout,
++                    self.errors()
++                ),
++            }
++        }
++
++        fn errors(&self) -> String {
++            fs::read_to_string(self.stderr.path()).unwrap()
++        }
++
++        fn reaches(&mut self, event: &str) -> bool {
++            let marker = format!("fixture paused {event}");
++            let deadline = Instant::now() + WATCHDOG;
++            while let Some(line) = self.next_line(deadline) {
++                if line == marker {
++                    return true;
++                }
++            }
++            false
++        }
++
++        fn at(&mut self, event: &str) {
++            assert!(
++                self.reaches(event),
++                "harness exited before {event}\n{}\n{}",
++                self.stdout,
++                self.errors()
++            );
++        }
++
++        fn resume(&mut self) {
++            self.child.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
++        }
++
++        fn finish(mut self) -> RunOutput {
++            let deadline = Instant::now() + WATCHDOG;
++            while self.next_line(deadline).is_some() {}
++            RunOutput {
++                status: self.child.wait().unwrap(),
++                stdout: std::mem::take(&mut self.stdout),
++                stderr: self.errors(),
++            }
++        }
++    }
++
++    impl Drop for Running {
++        fn drop(&mut self) {
++            if matches!(self.child.try_wait(), Ok(None)) {
++                let _ = self.child.kill();
++                let _ = self.child.wait();
++            }
++        }
++    }
++
++    struct RunOutput {
++        status: ExitStatus,
++        stdout: String,
++        stderr: String,
++    }
++
++    impl RunOutput {
++        fn success(&self) {
++            assert!(
++                self.status.success(),
++                "harness failed ({})\n{}\n{}",
++                self.status,
++                self.stdout,
++                self.stderr
++            );
++        }
++
++        fn failure(&self, reason: &str) {
++            assert!(
++                !self.status.success(),
++                "harness succeeded {reason}\n{}",
++                self.stdout
++            );
++        }
++
++        fn panicked(&self, marker: &str) {
++            self.failure("after the fixture panic");
++            self.saw(marker);
++        }
++
++        fn saw(&self, event: &str) {
++            assert!(
++                self.stdout.lines().any(|line| line == event),
++                "fixture did not reach {event}\n{}\n{}",
++                self.stdout,
++                self.stderr
++            );
++        }
++
++        // Use the CLI's point estimates. Confidence bounds and significance depend on resampling.
++        fn result(&self, bench: Bench) -> (f64, Option<f64>) {
++            fn interval(report: &str) -> Vec<&str> {
++                let (_, bounds) = report.split_once('[').unwrap();
++                bounds
++                    .split_once(']')
++                    .unwrap()
++                    .0
++                    .split_whitespace()
++                    .collect()
++            }
++
++            let mut lines = self.stdout.lines();
++            while let Some(line) = lines.next() {
++                let Some((id, estimate)) = line.split_once("time:") else {
++                    continue;
++                };
++                if id.trim() != bench.id() {
++                    continue;
++                }
++                let fields = interval(estimate);
++                let point = fields[2].parse::<f64>().unwrap();
++                let nanos = match fields[3] {
++                    "ps" => point / 1_000.0,
++                    "ns" => point,
++                    "µs" => point * 1_000.0,
++                    "ms" => point * 1_000_000.0,
++                    "s" => point * 1_000_000_000.0,
++                    unit => panic!("unrecognized time unit {unit}"),
++                };
++                let change = lines
++                    .take_while(|line| !line.contains("time:"))
++                    .find_map(|line| line.trim().strip_prefix("change:"))
++                    .map(|estimate| {
++                        let fields = interval(estimate);
++                        fields[1]
++                            .trim_end_matches('%')
++                            .replace('−', "-")
++                            .parse()
++                            .unwrap()
++                    });
++                return (nanos, change);
++            }
++            panic!(
++                "no result for {}\n{}\n{}",
++                bench.id(),
++                self.stdout,
++                self.stderr
++            );
++        }
++
++        fn times(&self, expected: &[(Bench, Costs)]) {
++            self.success();
++            for &(bench, costs) in expected {
++                let (actual, _) = self.result(bench);
++                let expected = bench.cost(costs) as f64;
++                assert!(
++                    (actual - expected).abs() < 1.0,
++                    "replay of {} returned {actual} ns, expected {expected} ns",
++                    bench.id()
++                );
++            }
++        }
++
++        fn change(&self, bench: Bench, measured: Costs, reference: Costs) {
++            self.success();
++            let (_, change) = self.result(bench);
++            let actual = change.unwrap_or_else(|| {
++                panic!(
++                    "no comparison for {}\n{}\n{}",
++                    bench.id(),
++                    self.stdout,
++                    self.stderr
++                )
++            });
++            let expected =
++                (bench.cost(measured) as f64 / bench.cost(reference) as f64 - 1.0) * 100.0;
++            assert!(
++                (actual - expected).abs() < 1.0,
++                "comparison of {} reported {actual}%, expected {expected:.3}%",
++                bench.id()
++            );
++        }
++
++        fn no_change(&self, bench: Bench) {
++            self.success();
++            assert_eq!(
++                self.result(bench).1,
++                None,
++                "unexpected comparison for {}",
++                bench.id()
++            );
++        }
++    }
++
++    struct Case(TempDir);
++
++    impl Case {
++        fn new() -> Self {
++            Self(tempdir().unwrap())
++        }
++
++        fn invoke(&self, args: &[&str], selected: &[Bench]) -> Invocation {
++            let mut command = Command::new(executable());
++            command
++                .args(["--bench", "--noplot", "--color", "never"])
++                .args(args)
++                .env("CRITERION_HOME", self.0.path())
++                .env("RAYON_NUM_THREADS", "1")
++                .env_remove("CARGO_CRITERION_PORT")
++                .env_remove("CRITERION_DEBUG");
++            if !selected.is_empty() {
++                let ids: Vec<_> = selected.iter().map(|bench| bench.id()).collect();
++                command.arg(format!("^({})$", ids.join("|")));
++            }
++            Invocation(command).costs(LIVE)
++        }
++
++        fn save(&self, name: &str, selected: &[Bench], costs: Costs) -> Invocation {
++            self.invoke(&["--save-baseline", name], selected)
++                .costs(costs)
++        }
++
++        fn seed(&self, name: &str, selected: &[Bench]) {
++            self.save(name, selected, ORIGINAL).run().success();
++        }
++
++        fn strict(&self, name: &str, selected: &[Bench]) -> Invocation {
++            self.invoke(&["--baseline", name], selected)
++        }
++
++        fn lenient(&self, name: &str, selected: &[Bench]) -> Invocation {
++            self.invoke(&["--baseline-lenient", name], selected)
++        }
++
++        fn replay(&self, source: &str, reference: &str, selected: &[Bench]) -> Invocation {
++            self.invoke(
++                &["--load-baseline", source, "--baseline", reference],
++                selected,
++            )
++        }
++
++        fn saved(&self, name: &str, expected: &[(Bench, Costs)]) {
++            let selected: Vec<_> = expected.iter().map(|&(bench, _)| bench).collect();
++            self.replay(name, name, &selected).run().times(expected);
++        }
++
++        // Seed the documented per-benchmark legacy layout, using the v0.7 artifact schema.
++        // No assertions about the filesystem layout of subsequent saves are made.
++        fn legacy(&self, name: &str, selected: &[Bench]) {
++            for &bench in selected {
++                let id = bench.id();
++                let (group, function) = id
++                    .split_once('/')
++                    .map_or((id, None), |(group, func)| (group, Some(func)));
++                let dir = self.0.path().join(id).join(name);
++                fs::create_dir_all(&dir).unwrap();
++                let mean = bench.cost(ORIGINAL) as f64;
++                let times: Vec<_> = (0..10)
++                    .map(|i| if i % 2 == 0 { mean - 2.0 } else { mean + 2.0 })
++                    .collect();
++                let estimate = |point, lower, upper| {
++                    json!({
++                        "confidence_interval": { "confidence_level": 0.95, "lower_bound": lower, "upper_bound": upper },
++                        "point_estimate": point, "standard_error": 0.5
++                    })
++                };
++                let typical = estimate(mean, mean - 2.0, mean + 2.0);
++                let iters = [1; 10];
++                let documents = [
++                    (
++                        "sample.json",
++                        json!({ "sampling_mode": "Flat", "iters": iters, "times": times }),
++                    ),
++                    (
++                        "estimates.json",
++                        json!({
++                            "mean": typical, "median": typical, "median_abs_dev": estimate(2.0, 0.0, 2.0),
++                            "std_dev": estimate(2.1, 1.0, 2.2), "slope": null
++                        }),
++                    ),
++                    (
++                        "tukey.json",
++                        json!([mean - 14.0, mean - 8.0, mean + 8.0, mean + 14.0]),
++                    ),
++                    (
++                        "benchmark.json",
++                        json!({
++                            "group_id": group, "function_id": function, "value_str": null, "throughput": null,
++                            "full_id": id, "directory_name": id, "title": id
++                        }),
++                    ),
++                ];
++                for (file, value) in documents {
++                    fs::write(dir.join(file), serde_json::to_vec(&value).unwrap()).unwrap();
++                }
++                let mut csv = String::from("group,function,value,throughput_num,throughput_type,sample_measured_value,unit,iteration_count\n");
++                for time in times {
++                    csv.push_str(&format!(
++                        "{group},{},,,,{time},ns,1\n",
++                        function.unwrap_or("")
++                    ));
++                }
++                fs::write(dir.join("raw.csv"), csv).unwrap();
++            }
++        }
++    }
++
++    #[test]
++    fn replay_while_refresh_measures_uses_previous_results() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta]);
++        let mut writer = case
++            .save(REFERENCE, &[First, Beta], FIRST)
++            .pauses(&[MEASURING_BETA])
++            .start();
++        writer.at(MEASURING_BETA);
++        case.saved(REFERENCE, &[(First, ORIGINAL), (Beta, ORIGINAL)]);
++        writer.resume();
++        writer.finish().success();
++    }
++
++    #[test]
++    fn strict_comparison_while_refresh_measures_uses_previous_reference() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta]);
++        let mut writer = case
++            .save(REFERENCE, &[First, Beta], FIRST)
++            .pauses(&[MEASURING_BETA])
++            .start();
++        writer.at(MEASURING_BETA);
++        case.strict(REFERENCE, &[First])
++            .run()
++            .change(First, LIVE, ORIGINAL);
++        writer.resume();
++        writer.finish().success();
++    }
++
++    #[test]
++    fn lenient_comparison_skips_unpublished_additions() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[Peer]);
++        let mut writer = case
++            .save(REFERENCE, &[First, Beta], FIRST)
++            .pauses(&[MEASURING_BETA])
++            .start();
++        writer.at(MEASURING_BETA);
++        let comparison = case.lenient(REFERENCE, &[First, Peer]).run();
++        comparison.change(Peer, LIVE, ORIGINAL);
++        comparison.no_change(First);
++        writer.resume();
++        writer.finish().success();
++    }
++
++    #[test]
++    fn replay_cannot_load_first_save_before_commit() {
++        let case = Case::new();
++        case.seed(CONTROL, &[First]);
++        let mut writer = case
++            .save(REFERENCE, &[First, Beta], FIRST)
++            .pauses(&[MEASURING_BETA])
++            .start();
++        writer.at(MEASURING_BETA);
++        case.replay(REFERENCE, CONTROL, &[First])
++            .run()
++            .failure("with an unpublished sample");
++        writer.resume();
++        writer.finish().success();
++        case.replay(REFERENCE, CONTROL, &[First])
++            .run()
++            .times(&[(First, FIRST)]);
++    }
++
++    #[test]
++    fn strict_comparison_requires_the_first_save_to_finish() {
++        let case = Case::new();
++        let mut writer = case
++            .save(REFERENCE, &[First, Beta], FIRST)
++            .pauses(&["before return"])
++            .start();
++        writer.at("before return");
++        case.strict(REFERENCE, &[First, Beta])
++            .run()
++            .failure("before the first save finished");
++        writer.resume();
++        writer.finish().success();
++        case.strict(REFERENCE, &[First, Beta])
++            .run()
++            .change(Beta, LIVE, FIRST);
++    }
++
++    #[test]
++    fn filtered_results_are_published_on_successful_harness_return() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[]);
++        let mut writer = case
++            .save(REFERENCE, &[First, Gamma], FIRST)
++            .env("FIXTURE_ZERO", Beta.id())
++            .pauses(&["before return"])
++            .start();
++        writer.at("before return");
++        let old = case.replay(REFERENCE, REFERENCE, &[]).run();
++        writer.resume();
++        writer.finish().success();
++        old.times(&[
++            (First, ORIGINAL),
++            (Peer, ORIGINAL),
++            (Beta, ORIGINAL),
++            (Gamma, ORIGINAL),
++        ]);
++        case.saved(
++            REFERENCE,
++            &[
++                (First, FIRST),
++                (Peer, ORIGINAL),
++                (Beta, ORIGINAL),
++                (Gamma, FIRST),
++            ],
++        );
++    }
++
++    #[test]
++    fn a_saved_name_new_survives_ordinary_comparison_output() {
++        let case = Case::new();
++        case.seed(CONTROL, &[First]);
++        case.save("new", &[First], FIRST).run().success();
++        case.strict(CONTROL, &[First])
++            .run()
++            .change(First, LIVE, ORIGINAL);
++        case.saved("new", &[(First, FIRST)]);
++    }
++
++    #[test]
++    fn panic_in_next_criterion_group_keeps_previous_results() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta]);
++        case.save(REFERENCE, &[First, Beta], FIRST)
++            .env("FIXTURE_PANIC", Beta.id())
++            .run()
++            .panicked("fixture panicked second/beta");
++        case.saved(REFERENCE, &[(First, ORIGINAL), (Beta, ORIGINAL)]);
++    }
++
++    #[test]
++    fn panic_inside_a_benchmark_group_keeps_previous_results() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Peer]);
++        case.save(REFERENCE, &[First, Peer], FIRST)
++            .env("FIXTURE_PANIC", Peer.id())
++            .run()
++            .panicked("fixture panicked suite/peer");
++        case.saved(REFERENCE, &[(First, ORIGINAL), (Peer, ORIGINAL)]);
++    }
++
++    #[test]
++    fn late_harness_panic_keeps_previous_results() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[]);
++        case.save(REFERENCE, &[], FIRST)
++            .env("FIXTURE_PANIC", "return")
++            .run()
++            .panicked("fixture panicked at return");
++        case.saved(
++            REFERENCE,
++            &[
++                (First, ORIGINAL),
++                (Peer, ORIGINAL),
++                (Beta, ORIGINAL),
++                (Gamma, ORIGINAL),
++            ],
++        );
++    }
++
++    #[test]
++    fn terminated_refresh_keeps_previous_results() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta]);
++        let mut writer = case
++            .save(REFERENCE, &[First, Beta], FIRST)
++            .pauses(&[MEASURING_BETA])
++            .start();
++        writer.at(MEASURING_BETA);
++        writer.child.kill().unwrap();
++        writer.finish().failure("despite being terminated");
++        case.saved(REFERENCE, &[(First, ORIGINAL), (Beta, ORIGINAL)]);
++    }
++
++    #[test]
++    fn first_save_panicking_leaves_name_absent() {
++        let case = Case::new();
++        case.seed(CONTROL, &[First]);
++        case.save(REFERENCE, &[First, Beta], FIRST)
++            .env("FIXTURE_PANIC", Beta.id())
++            .run()
++            .panicked("fixture panicked second/beta");
++        case.replay(REFERENCE, CONTROL, &[First])
++            .run()
++            .failure("after the first save panicked");
++    }
++
++    #[test]
++    fn zero_measurement_at_end_keeps_previous_results() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta]);
++        case.save(REFERENCE, &[First, Beta], FIRST)
++            .env("FIXTURE_ZERO", Beta.id())
++            .run()
++            .saw("fixture returned zero second/beta");
++        case.saved(REFERENCE, &[(First, ORIGINAL), (Beta, ORIGINAL)]);
++    }
++
++    #[test]
++    fn zero_measurement_at_start_blocks_later_publication() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta]);
++        case.save(REFERENCE, &[First, Beta], FIRST)
++            .env("FIXTURE_ZERO", First.id())
++            .run()
++            .saw("fixture returned zero suite/first");
++        case.saved(REFERENCE, &[(First, ORIGINAL), (Beta, ORIGINAL)]);
++    }
++
++    #[test]
++    fn zero_measurement_between_results_prevents_publication() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta, Gamma]);
++        case.save(REFERENCE, &[First, Beta, Gamma], FIRST)
++            .env("FIXTURE_ZERO", Beta.id())
++            .run()
++            .saw("fixture returned zero second/beta");
++        case.saved(
++            REFERENCE,
++            &[(First, ORIGINAL), (Beta, ORIGINAL), (Gamma, ORIGINAL)],
++        );
++    }
++
++    #[test]
++    fn zero_measurement_in_first_save_leaves_name_absent() {
++        let case = Case::new();
++        case.save(REFERENCE, &[First, Beta], FIRST)
++            .env("FIXTURE_ZERO", Beta.id())
++            .run()
++            .saw("fixture returned zero second/beta");
++        case.strict(REFERENCE, &[First])
++            .run()
++            .failure("after first save yielded no result for a selected benchmark");
++    }
++
++    #[test]
++    fn caught_benchmark_panic_prevents_publication() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta, Gamma]);
++        case.save(REFERENCE, &[First, Beta, Gamma], FIRST)
++            .env("FIXTURE_PANIC", Beta.id())
++            .env("FIXTURE_CATCH", Beta.id())
++            .run()
++            .saw("fixture panicked second/beta");
++        case.saved(
++            REFERENCE,
++            &[(First, ORIGINAL), (Beta, ORIGINAL), (Gamma, ORIGINAL)],
++        );
++    }
++
++    #[test]
++    fn retry_compares_against_last_successful_save() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta]);
++        case.save(REFERENCE, &[First, Beta], FIRST)
++            .env("FIXTURE_PANIC", Beta.id())
++            .run()
++            .panicked("fixture panicked second/beta");
++        case.save(REFERENCE, &[First, Beta], SECOND)
++            .run()
++            .change(First, SECOND, ORIGINAL);
++    }
++
++    #[test]
++    fn disjoint_saves_publish_their_filtered_results_at_each_commit() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[]);
++        let mut early = case
++            .save(REFERENCE, &[First, Beta], FIRST)
++            .pauses(&[MEASURING_BETA])
++            .start();
++        early.at(MEASURING_BETA);
++        let mut late = case
++            .save(REFERENCE, &[Peer, Gamma], SECOND)
++            .pauses(&[MEASURING_GAMMA])
++            .start();
++        late.at(MEASURING_GAMMA);
++        late.resume();
++        late.finish().success();
++        case.saved(
++            REFERENCE,
++            &[
++                (First, ORIGINAL),
++                (Peer, SECOND),
++                (Beta, ORIGINAL),
++                (Gamma, SECOND),
++            ],
++        );
++        early.resume();
++        early.finish().success();
++        case.saved(
++            REFERENCE,
++            &[
++                (First, FIRST),
++                (Peer, SECOND),
++                (Beta, FIRST),
++                (Gamma, SECOND),
++            ],
++        );
++    }
++
++    #[test]
++    fn overlapping_result_comes_from_last_commit() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[]);
++        let mut early = case
++            .save(REFERENCE, &[First, Beta], FIRST)
++            .pauses(&[MEASURING_BETA])
++            .start();
++        early.at(MEASURING_BETA);
++        let mut late = case
++            .save(REFERENCE, &[First, Gamma], SECOND)
++            .pauses(&[MEASURING_GAMMA])
++            .start();
++        late.at(MEASURING_GAMMA);
++        late.resume();
++        late.finish().success();
++        early.resume();
++        early.finish().success();
++        case.saved(
++            REFERENCE,
++            &[
++                (First, FIRST),
++                (Peer, ORIGINAL),
++                (Beta, FIRST),
++                (Gamma, SECOND),
++            ],
++        );
++    }
++
++    #[test]
++    fn concurrent_first_saves_expose_only_committed_additions() {
++        let case = Case::new();
++        let mut early = case
++            .save(REFERENCE, &[First, Beta], FIRST)
++            .pauses(&[MEASURING_BETA])
++            .start();
++        early.at(MEASURING_BETA);
++        let mut late = case
++            .save(REFERENCE, &[Peer, Gamma], SECOND)
++            .pauses(&[MEASURING_GAMMA])
++            .start();
++        late.at(MEASURING_GAMMA);
++        late.resume();
++        late.finish().success();
++        case.saved(REFERENCE, &[(Peer, SECOND), (Gamma, SECOND)]);
++        case.strict(REFERENCE, &[First])
++            .run()
++            .failure("with a result from the pending first save");
++        early.resume();
++        early.finish().success();
++        case.saved(
++            REFERENCE,
++            &[
++                (First, FIRST),
++                (Peer, SECOND),
++                (Beta, FIRST),
++                (Gamma, SECOND),
++            ],
++        );
++    }
++
++    #[test]
++    fn save_merges_into_latest_of_two_intervening_commits() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Gamma]);
++        let mut early = case
++            .save(REFERENCE, &[First, Gamma], FIRST)
++            .pauses(&[MEASURING_GAMMA])
++            .start();
++        early.at(MEASURING_GAMMA);
++        case.save(REFERENCE, &[First, Beta], SECOND).run().success();
++        case.save(REFERENCE, &[Peer, Beta], THIRD).run().success();
++        early.resume();
++        early.finish().success();
++        case.saved(
++            REFERENCE,
++            &[(First, FIRST), (Peer, THIRD), (Beta, THIRD), (Gamma, FIRST)],
++        );
++    }
++
++    #[test]
++    fn failed_save_preserves_an_overlapping_successful_commit() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[]);
++        let mut early = case
++            .save(REFERENCE, &[First, Beta, Gamma], FIRST)
++            .env("FIXTURE_PANIC", Gamma.id())
++            .pauses(&[MEASURING_GAMMA])
++            .start();
++        early.at(MEASURING_GAMMA);
++        case.save(REFERENCE, &[First, Peer], SECOND).run().success();
++        early.resume();
++        early.finish().panicked("fixture panicked third/gamma");
++        case.saved(
++            REFERENCE,
++            &[
++                (First, SECOND),
++                (Peer, SECOND),
++                (Beta, ORIGINAL),
++                (Gamma, ORIGINAL),
++            ],
++        );
++    }
++
++    #[test]
++    fn save_with_no_result_preserves_concurrent_commit() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[]);
++        let mut early = case
++            .save(REFERENCE, &[First, Beta, Gamma], FIRST)
++            .env("FIXTURE_ZERO", Beta.id())
++            .pauses(&[MEASURING_BETA])
++            .start();
++        early.at(MEASURING_BETA);
++        case.save(REFERENCE, &[Beta, Gamma], SECOND).run().success();
++        early.resume();
++        early.finish().saw("fixture returned zero second/beta");
++        case.saved(
++            REFERENCE,
++            &[(First, ORIGINAL), (Beta, SECOND), (Gamma, SECOND)],
++        );
++    }
++
++    #[test]
++    fn commit_to_another_name_keeps_pending_results_private() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta]);
++        case.seed(CONTROL, &[First, Gamma]);
++        let mut writer = case
++            .save(REFERENCE, &[First, Beta], FIRST)
++            .pauses(&[MEASURING_BETA])
++            .start();
++        writer.at(MEASURING_BETA);
++        let mut other = case
++            .save(CONTROL, &[First, Gamma], SECOND)
++            .pauses(&[MEASURING_GAMMA])
++            .start();
++        other.at(MEASURING_GAMMA);
++        other.resume();
++        other.finish().success();
++        // The committed control result has changed while the same benchmark in reference has not.
++        case.replay(CONTROL, REFERENCE, &[First])
++            .run()
++            .change(First, SECOND, ORIGINAL);
++        writer.resume();
++        writer.finish().success();
++        case.replay(CONTROL, REFERENCE, &[First])
++            .run()
++            .change(First, SECOND, FIRST);
++    }
++
++    #[test]
++    fn strict_comparison_pins_reference_across_groups() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta]);
++        let mut reader = case
++            .strict(REFERENCE, &[First, Beta])
++            .pauses(&["after first"])
++            .start();
++        reader.at("after first");
++        case.save(REFERENCE, &[Beta], FIRST).run().success();
++        reader.resume();
++        reader.finish().change(Beta, LIVE, ORIGINAL);
++    }
++
++    #[test]
++    fn simultaneous_strict_readers_keep_their_own_versions() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta]);
++        let mut reader = case
++            .strict(REFERENCE, &[First, Beta])
++            .pauses(&["after first"])
++            .start();
++        reader.at("after first");
++        case.save(REFERENCE, &[First, Beta], FIRST).run().success();
++        let recent = case.strict(REFERENCE, &[First, Beta]).run();
++        reader.resume();
++        recent.change(Beta, LIVE, FIRST);
++        reader.finish().change(Beta, LIVE, ORIGINAL);
++    }
++
++    #[test]
++    fn strict_comparison_preserves_missing_entry_in_pinned_version() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First]);
++        let mut reader = case
++            .strict(REFERENCE, &[First, Beta])
++            .pauses(&["after first"])
++            .start();
++        let reached = reader.reaches("after first");
++        case.save(REFERENCE, &[Beta], FIRST).run().success();
++        if reached {
++            reader.resume();
++        }
++        reader
++            .finish()
++            .failure("with a missing result in its reference version");
++        case.strict(REFERENCE, &[First, Beta])
++            .run()
++            .change(Beta, LIVE, FIRST);
++    }
++
++    #[test]
++    fn lenient_comparison_pins_absent_name() {
++        let case = Case::new();
++        let mut reader = case
++            .lenient(REFERENCE, &[First, Beta])
++            .pauses(&["after first"])
++            .start();
++        reader.at("after first");
++        case.save(REFERENCE, &[First, Beta], FIRST).run().success();
++        reader.resume();
++        reader.finish().no_change(Beta);
++    }
++
++    #[test]
++    fn lenient_comparison_keeps_partial_reference_across_commit() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Gamma]);
++        let mut reader = case
++            .lenient(REFERENCE, &[First, Beta, Gamma])
++            .pauses(&["after first"])
++            .start();
++        reader.at("after first");
++        case.save(REFERENCE, &[Beta, Gamma], FIRST).run().success();
++        reader.resume();
++        let result = reader.finish();
++        result.change(Gamma, LIVE, ORIGINAL);
++        result.no_change(Beta);
++    }
++
++    #[test]
++    fn lenient_comparison_pins_reference_on_first_missing_result() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[Beta]);
++        let mut reader = case
++            .lenient(REFERENCE, &[First, Beta])
++            .pauses(&["after first"])
++            .start();
++        reader.at("after first");
++        case.save(REFERENCE, &[Beta], FIRST).run().success();
++        reader.resume();
++        let result = reader.finish();
++        result.no_change(First);
++        result.change(Beta, LIVE, ORIGINAL);
++    }
++
++    #[test]
++    fn replay_pins_saved_samples_across_groups() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta]);
++        case.save(CONTROL, &[First, Beta], SECOND).run().success();
++        let mut reader = case
++            .replay(REFERENCE, CONTROL, &[First, Beta])
++            .pauses(&["after first"])
++            .start();
++        reader.at("after first");
++        case.save(REFERENCE, &[Beta], FIRST).run().success();
++        reader.resume();
++        reader
++            .finish()
++            .times(&[(First, ORIGINAL), (Beta, ORIGINAL)]);
++    }
++
++    #[test]
++    fn replay_pins_comparison_reference_across_groups() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta]);
++        case.save(CONTROL, &[First, Beta], FIRST).run().success();
++        let mut reader = case
++            .replay(CONTROL, REFERENCE, &[First, Beta])
++            .pauses(&["after first"])
++            .start();
++        reader.at("after first");
++        case.save(REFERENCE, &[Beta], SECOND).run().success();
++        reader.resume();
++        reader.finish().change(Beta, FIRST, ORIGINAL);
++    }
++
++    #[test]
++    fn replay_pins_both_named_inputs_across_successive_commits() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta, Gamma]);
++        case.save(CONTROL, &[First, Beta, Gamma], FIRST)
++            .run()
++            .success();
++        let mut reader = case
++            .replay(CONTROL, REFERENCE, &[First, Beta, Gamma])
++            .pauses(&["after first", AFTER_BETA])
++            .start();
++        reader.at("after first");
++        case.save(CONTROL, &[Beta, Gamma], SECOND).run().success();
++        reader.resume();
++        reader.at(AFTER_BETA);
++        case.save(REFERENCE, &[Gamma], THIRD).run().success();
++        reader.resume();
++        let result = reader.finish();
++        result.change(Beta, FIRST, ORIGINAL);
++        result.change(Gamma, FIRST, ORIGINAL);
++    }
++
++    #[test]
++    fn replay_preserves_missing_sample_in_pinned_version() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First]);
++        case.seed(CONTROL, &[First, Beta]);
++        let mut reader = case
++            .replay(REFERENCE, CONTROL, &[First, Beta])
++            .pauses(&["after first"])
++            .start();
++        let reached = reader.reaches("after first");
++        case.save(REFERENCE, &[Beta], FIRST).run().success();
++        if reached {
++            reader.resume();
++        }
++        reader
++            .finish()
++            .failure("with a missing sample in its replay version");
++        case.replay(REFERENCE, CONTROL, &[First, Beta])
++            .run()
++            .times(&[(Beta, FIRST)]);
++    }
++
++    #[test]
++    fn replay_uses_one_version_when_both_flags_name_the_same_baseline() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta]);
++        let mut reader = case
++            .replay(REFERENCE, REFERENCE, &[First, Beta])
++            .pauses(&["after first"])
++            .start();
++        reader.at("after first");
++        case.save(REFERENCE, &[Beta], FIRST).run().success();
++        reader.resume();
++        let result = reader.finish();
++        result.times(&[(Beta, ORIGINAL)]);
++        result.change(Beta, ORIGINAL, ORIGINAL);
++    }
++
++    #[test]
++    fn save_compares_later_results_to_first_reference() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta]);
++        let mut writer = case
++            .save(REFERENCE, &[First, Beta], FIRST)
++            .pauses(&["after first"])
++            .start();
++        writer.at("after first");
++        case.save(REFERENCE, &[Beta], SECOND).run().success();
++        writer.resume();
++        writer.finish().change(Beta, FIRST, ORIGINAL);
++    }
++
++    #[test]
++    fn save_pins_absence_when_another_run_creates_the_name() {
++        let case = Case::new();
++        let mut writer = case
++            .save(REFERENCE, &[First, Beta], FIRST)
++            .pauses(&["after first"])
++            .start();
++        writer.at("after first");
++        case.save(REFERENCE, &[Beta], SECOND).run().success();
++        writer.resume();
++        writer.finish().no_change(Beta);
++    }
++
++    #[test]
++    fn save_keeps_a_missing_comparison_in_a_preexisting_reference() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Gamma]);
++        let mut writer = case
++            .save(REFERENCE, &[First, Beta, Gamma], FIRST)
++            .pauses(&["after first"])
++            .start();
++        writer.at("after first");
++        case.save(REFERENCE, &[Beta, Gamma], SECOND).run().success();
++        writer.resume();
++        let result = writer.finish();
++        result.change(Gamma, FIRST, ORIGINAL);
++        result.no_change(Beta);
++    }
++
++    #[test]
++    fn standalone_run_selects_each_comparison_name_on_its_first_access() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First]);
++        case.seed(CONTROL, &[Beta, Gamma]);
++        // The first criterion_group! uses the CLI reference. Later groups switch references
++        // through Criterion's public configuration API, so the first access can occur later.
++        let mut reader = case
++            .strict(REFERENCE, &[First, Beta, Gamma])
++            .env("FIXTURE_LATER_REFERENCE", CONTROL)
++            .pauses(&["after first", AFTER_BETA])
++            .start();
++        reader.at("after first");
++        case.save(CONTROL, &[Beta, Gamma], FIRST).run().success();
++        reader.resume();
++        reader.at(AFTER_BETA);
++        case.save(CONTROL, &[Gamma], SECOND).run().success();
++        reader.resume();
++        let result = reader.finish();
++        result.change(Beta, LIVE, FIRST);
++        result.change(Gamma, LIVE, FIRST);
++    }
++
++    #[test]
++    fn filtered_refresh_keeps_untouched_legacy_results() {
++        let case = Case::new();
++        case.legacy(REFERENCE, &[First, Beta]);
++        case.saved(REFERENCE, &[(First, ORIGINAL), (Beta, ORIGINAL)]);
++        let mut writer = case
++            .save(REFERENCE, &[First], FIRST)
++            .pauses(&["before return"])
++            .start();
++        writer.at("before return");
++        let before = case.replay(REFERENCE, REFERENCE, &[First, Beta]).run();
++        writer.resume();
++        writer.finish().success();
++        before.times(&[(First, ORIGINAL), (Beta, ORIGINAL)]);
++        case.saved(REFERENCE, &[(First, FIRST), (Beta, ORIGINAL)]);
++    }
++
++    #[test]
++    fn replay_keeps_legacy_view_across_first_refresh() {
++        let case = Case::new();
++        case.legacy(REFERENCE, &[First, Beta]);
++        case.legacy(CONTROL, &[First, Beta]);
++        let mut reader = case
++            .replay(REFERENCE, CONTROL, &[First, Beta])
++            .pauses(&["after first"])
++            .start();
++        reader.at("after first");
++        case.save(REFERENCE, &[Beta], FIRST).run().success();
++        reader.resume();
++        reader
++            .finish()
++            .times(&[(First, ORIGINAL), (Beta, ORIGINAL)]);
++    }
++
++    #[test]
++    fn legacy_baseline_named_change_remains_readable_during_save() {
++        let case = Case::new();
++        case.seed(REFERENCE, &[First, Beta]);
++        case.legacy("change", &[First]);
++        let mut writer = case
++            .save(REFERENCE, &[First, Beta], FIRST)
++            .pauses(&[MEASURING_BETA])
++            .start();
++        writer.at(MEASURING_BETA);
++        case.strict("change", &[First])
++            .run()
++            .change(First, LIVE, ORIGINAL);
++        writer.resume();
++        writer.finish().success();
++    }
++}

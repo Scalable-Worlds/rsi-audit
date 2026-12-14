@@ -1,0 +1,814 @@
+diff --git a/test/furthest-failure-code-frame.ts b/test/furthest-failure-code-frame.ts
+new file mode 100644
+index 0000000..4c97232
+--- /dev/null
++++ b/test/furthest-failure-code-frame.ts
+@@ -0,0 +1,51 @@
++import * as assert from 'assert'
++import * as E from 'fp-ts/lib/Either'
++import { pipe } from 'fp-ts/lib/function'
++
++import { char as C, parser as P, string as S } from '../src'
++import { run } from '../src/code-frame'
++
++const frame = (source: string, column: number, expected: string): string =>
++  `> 1 | ${source}\n    | ${' '.repeat(column - 1)}^ Expected: ${expected}`
++
++describe('furthest failure reporting through code-frame', () => {
++  it('points at the broken element of a separated list of integers', () => {
++    const parser = pipe(P.sepBy1(C.char(','), S.int), P.apFirst(P.eof()))
++    assert.deepStrictEqual(run(parser, '1,2,3'), E.right([1, 2, 3]))
++    assert.deepStrictEqual(run(parser, '1,2,x'), E.left(frame('1,2,x', 5, 'an integer')))
++  })
++
++  it('lists the digit that ended a loop together with end of file', () => {
++    const parser = pipe(P.many(C.digit), P.apFirst(P.eof()))
++    assert.deepStrictEqual(run(parser, '12'), E.right(['1', '2']))
++    assert.deepStrictEqual(run(parser, '12a'), E.left(frame('12a', 3, 'a digit, end of file')))
++  })
++
++  it('points at a keyword prefix matched by a backtracked alternative', () => {
++    const keyword = P.either(S.string('let'), () => S.string('loop'))
++    const parser = pipe(P.optional(keyword), P.apSecond(C.letter), P.apFirst(P.eof()))
++    assert.deepStrictEqual(run(parser, 'lex'), E.left(frame('lex', 3, '"let"')))
++  })
++
++  it('points past a lookAhead that inspected further than the actual parse', () => {
++    const parser = pipe(P.lookAhead(S.many(C.alphanum)), P.apSecond(C.digit))
++    assert.deepStrictEqual(run(parser, 'ab!'), E.left(frame('ab!', 3, 'a word character')))
++  })
++
++  it('does not show failures hidden inside a successful labelled parser', () => {
++    const parser = pipe(P.optional(S.string('12;')), P.apSecond(S.int), P.apFirst(C.char(')')))
++    assert.deepStrictEqual(run(parser, '12)'), E.right(12))
++    assert.deepStrictEqual(run(parser, '12]'), E.left(frame('12]', 3, '"12;", ")"')))
++  })
++
++  it('reports an earlier farther failure when a cut aborts the run', () => {
++    const parser = pipe(P.optional(S.string('a=1;')), P.apSecond(P.cutWith(C.char('a'), C.char(':'))))
++    assert.deepStrictEqual(run(parser, 'a=1'), E.left(frame('a=1', 4, '"a=1;"')))
++  })
++
++  it('relabels a farther failure inside a failing labelled parser', () => {
++    const value = P.expected(pipe(P.optional(S.string('true')), P.apSecond(S.int)), 'a value')
++    const parser = pipe(C.char('='), P.apSecond(value))
++    assert.deepStrictEqual(run(parser, '=tr1'), E.left(frame('=tr1', 4, 'a value')))
++  })
++})
+diff --git a/test/furthest-failure-commit.ts b/test/furthest-failure-commit.ts
+new file mode 100644
+index 0000000..19acb79
+--- /dev/null
++++ b/test/furthest-failure-commit.ts
+@@ -0,0 +1,85 @@
++import * as assert from 'assert'
++import * as E from 'fp-ts/lib/Either'
++import { pipe } from 'fp-ts/lib/function'
++
++import { char as C, parser as P, string as S } from '../src'
++import { run } from '../src/code-frame'
++import { ParseResult, success } from '../src/ParseResult'
++import { stream } from '../src/Stream'
++
++// Grammars mixing `cut` with choices and repetition. Inputs that parse today must keep
++// parsing to the same result, so the same alternatives are tried as today; the error for
++// a failing input then follows the furthest-failure rule over exactly those attempts.
++
++const chars = (s: string): Array<string> => s.split('')
++
++const assertFailure = <A>(result: ParseResult<C.Char, A>, cursor: number, expected: Array<string>): void => {
++  if (E.isRight(result)) {
++    assert.fail(`expected a parse failure, got a success with value ${JSON.stringify(result.right.value)}`)
++  }
++  assert.deepStrictEqual({ cursor: result.left.input.cursor, expected: result.left.expected }, { cursor, expected })
++}
++
++describe('furthest failure reporting around committed alternatives', () => {
++  it('an optional choice whose committed branch fails where the first branch failed still falls back', () => {
++    const parser = pipe(P.optional(P.either(C.char('a'), () => P.cut(C.char('b')))), P.apSecond(C.char('c')))
++    assert.deepStrictEqual(S.run('c')(parser), success('c', stream(chars('c'), 1), stream(chars('c'))))
++    assertFailure(S.run('d')(parser), 0, ['"a"', '"b"', '"c"'])
++  })
++
++  it('an outer fallback is tried when a committed branch fails before an earlier branch did', () => {
++    const keyword = P.either(S.string('abc'), () => P.cutWith(C.char('a'), C.char('x')))
++    const parser = pipe(
++      P.either(keyword, () => S.string('ab')),
++      P.apFirst(P.eof())
++    )
++    assert.deepStrictEqual(S.run('ab')(parser), success('ab', stream(chars('ab'), 2), stream(chars('ab'))))
++    assertFailure(S.run('abz')(parser), 2, ['"abc"', 'end of file'])
++  })
++
++  it('a loop over a choice with a committed branch ends normally and its last attempt is reported', () => {
++    const parser = pipe(P.many(P.either(C.char('a'), () => P.cut(C.char('b')))), P.apFirst(C.char('c')))
++    assert.deepStrictEqual(
++      parser(stream(chars('aac'))),
++      success(['a', 'a'], stream(chars('aac'), 3), stream(chars('aac')))
++    )
++    assertFailure(parser(stream(chars('aad'))), 2, ['"a"', '"b"', '"c"'])
++  })
++
++  it('a separated list whose element commits after a failed alternative stops before the trailing separator', () => {
++    const element = P.either(C.letter, () => P.cut(C.digit))
++    const parser = pipe(P.sepBy(C.char(','), element), P.apFirst(S.string(',!')))
++    assert.deepStrictEqual(
++      S.run('a,b,!')(parser),
++      success(['a', 'b'], stream(chars('a,b,!'), 5), stream(chars('a,b,!')))
++    )
++    assertFailure(S.run('a,b,?')(parser), 4, ['a letter', 'a digit', '",!"'])
++  })
++
++  it('a labelled choice with a committed branch under optional is reported by its label before what follows', () => {
++    const parser = pipe(
++      P.optional(
++        P.expected(
++          P.either(C.char('a'), () => P.cut(C.char('b'))),
++          'a or b'
++        )
++      ),
++      P.apSecond(C.char('c'))
++    )
++    assert.deepStrictEqual(S.run('c')(parser), success('c', stream(chars('c'), 1), stream(chars('c'))))
++    assertFailure(S.run('d')(parser), 0, ['a or b', '"c"'])
++  })
++
++  it('a lookAhead over a choice with a committed branch under optional still falls back', () => {
++    const peek = P.lookAhead(P.either(S.string('ab'), () => P.cutWith(C.char('a'), C.char('c'))))
++    const parser = pipe(P.optional(peek), P.apSecond(C.letter), P.apFirst(P.eof()))
++    assert.deepStrictEqual(S.run('a')(parser), success('a', stream(chars('a'), 1), stream(chars('a'))))
++    assertFailure(S.run('ax')(parser), 1, ['"ab"', '"c"', 'end of file'])
++  })
++
++  it('code-frame shows an optional sign choice with a committed branch next to the number it falls back to', () => {
++    const parser = pipe(P.optional(P.either(C.char('+'), () => P.cut(C.char('-')))), P.apSecond(S.int))
++    assert.deepStrictEqual(run(parser, '7'), E.right(7))
++    assert.deepStrictEqual(run(parser, 'x'), E.left('> 1 | x\n    | ^ Expected: "+", "-", an integer'))
++  })
++})
+diff --git a/test/furthest-failure-random.ts b/test/furthest-failure-random.ts
+new file mode 100644
+index 0000000..91eca15
+--- /dev/null
++++ b/test/furthest-failure-random.ts
+@@ -0,0 +1,323 @@
++import * as assert from 'assert'
++import * as E from 'fp-ts/lib/Either'
++import { pipe } from 'fp-ts/lib/function'
++
++import { char as C, parser as P, string as S } from '../src'
++import { stream } from '../src/Stream'
++
++// A small grammar language, interpreted twice: once by building a real parser from the
++// public combinators, once by a reference interpreter that records every failure of every
++// attempted parser (offset + expectations) and then applies the furthest-failure rule.
++
++type Grammar =
++  | { readonly _tag: 'char'; readonly c: string }
++  | { readonly _tag: 'string'; readonly s: string }
++  | { readonly _tag: 'digit' }
++  | { readonly _tag: 'letter' }
++  | { readonly _tag: 'eof' }
++  | { readonly _tag: 'seq'; readonly a: Grammar; readonly b: Grammar }
++  | { readonly _tag: 'alt'; readonly a: Grammar; readonly b: Grammar }
++  | { readonly _tag: 'many'; readonly p: Grammar }
++  | { readonly _tag: 'many1'; readonly p: Grammar }
++  | { readonly _tag: 'optional'; readonly p: Grammar }
++  | { readonly _tag: 'sepBy'; readonly sep: Grammar; readonly p: Grammar }
++  | { readonly _tag: 'sepBy1'; readonly sep: Grammar; readonly p: Grammar }
++  | { readonly _tag: 'manyTill'; readonly p: Grammar; readonly end: Grammar }
++  | { readonly _tag: 'lookAhead'; readonly p: Grammar }
++  | { readonly _tag: 'expected'; readonly p: Grammar; readonly msg: string }
++
++const build = (g: Grammar): P.Parser<C.Char, unknown> => {
++  switch (g._tag) {
++    case 'char':
++      return C.char(g.c)
++    case 'string':
++      return S.string(g.s)
++    case 'digit':
++      return C.digit
++    case 'letter':
++      return C.letter
++    case 'eof':
++      return P.eof()
++    case 'seq': {
++      const b = build(g.b)
++      return pipe(
++        build(g.a),
++        P.chain(() => b)
++      )
++    }
++    case 'alt': {
++      const b = build(g.b)
++      return P.either(build(g.a), () => b)
++    }
++    case 'many':
++      return P.many(build(g.p))
++    case 'many1':
++      return P.many1(build(g.p))
++    case 'optional':
++      return P.optional(build(g.p))
++    case 'sepBy':
++      return P.sepBy(build(g.sep), build(g.p))
++    case 'sepBy1':
++      return P.sepBy1(build(g.sep), build(g.p))
++    case 'manyTill':
++      return P.manyTill(build(g.p), build(g.end))
++    case 'lookAhead':
++      return P.lookAhead(build(g.p))
++    case 'expected':
++      return P.expected(build(g.p), g.msg)
++  }
++}
++
++interface Failure {
++  offset: number
++  expected: Array<string>
++}
++
++const interpret = (g: Grammar, input: string, pos: number, log: Array<Failure>): number | undefined => {
++  const fail = (offset: number, expected: string): undefined => {
++    log.push({ offset, expected: [expected] })
++    return undefined
++  }
++  switch (g._tag) {
++    case 'char':
++      return input.charAt(pos) === g.c && pos < input.length ? pos + 1 : fail(pos, JSON.stringify(g.c))
++    case 'string':
++      for (let k = 0; k < g.s.length; k++) {
++        if (pos + k >= input.length || input.charAt(pos + k) !== g.s.charAt(k)) {
++          return fail(pos + k, JSON.stringify(g.s))
++        }
++      }
++      return pos + g.s.length
++    case 'digit':
++      return pos < input.length && /[0-9]/.test(input.charAt(pos)) ? pos + 1 : fail(pos, 'a digit')
++    case 'letter':
++      return pos < input.length && /[a-z]/.test(input.charAt(pos).toLowerCase()) ? pos + 1 : fail(pos, 'a letter')
++    case 'eof':
++      return pos >= input.length ? pos : fail(pos, 'end of file')
++    case 'seq': {
++      const r = interpret(g.a, input, pos, log)
++      return r === undefined ? undefined : interpret(g.b, input, r, log)
++    }
++    case 'alt': {
++      const r = interpret(g.a, input, pos, log)
++      return r !== undefined ? r : interpret(g.b, input, pos, log)
++    }
++    case 'many': {
++      let cur = pos
++      for (;;) {
++        const r = interpret(g.p, input, cur, log)
++        if (r === undefined) {
++          return cur
++        }
++        cur = r
++      }
++    }
++    case 'many1': {
++      const r = interpret(g.p, input, pos, log)
++      return r === undefined ? undefined : interpret({ _tag: 'many', p: g.p }, input, r, log)
++    }
++    case 'optional': {
++      const r = interpret(g.p, input, pos, log)
++      return r === undefined ? pos : r
++    }
++    case 'sepBy1':
++      return interpret(
++        { _tag: 'seq', a: g.p, b: { _tag: 'many', p: { _tag: 'seq', a: g.sep, b: g.p } } },
++        input,
++        pos,
++        log
++      )
++    case 'sepBy': {
++      const r = interpret({ _tag: 'sepBy1', sep: g.sep, p: g.p }, input, pos, log)
++      return r === undefined ? pos : r
++    }
++    case 'manyTill': {
++      let cur = pos
++      for (;;) {
++        const t = interpret(g.end, input, cur, log)
++        if (t !== undefined) {
++          return t
++        }
++        const r = interpret(g.p, input, cur, log)
++        if (r === undefined) {
++          return undefined
++        }
++        cur = r
++      }
++    }
++    case 'lookAhead': {
++      const r = interpret(g.p, input, pos, log)
++      return r === undefined ? undefined : pos
++    }
++    case 'expected': {
++      const mark = log.length
++      const r = interpret(g.p, input, pos, log)
++      if (r === undefined) {
++        for (let k = mark; k < log.length; k++) {
++          log[k] = { offset: log[k].offset, expected: [g.msg] }
++        }
++      } else {
++        log.length = mark
++      }
++      return r
++    }
++  }
++}
++
++type Outcome =
++  | { readonly ok: true; readonly next: number }
++  | { readonly ok: false; readonly cursor: number; readonly expected: Array<string> }
++
++const reference = (g: Grammar, input: string): Outcome => {
++  const log: Array<Failure> = []
++  const r = interpret(g, input, 0, log)
++  if (r !== undefined) {
++    return { ok: true, next: r }
++  }
++  const cursor = Math.max(...log.map((f) => f.offset))
++  const expected: Array<string> = []
++  log
++    .filter((f) => f.offset === cursor)
++    .forEach((f) =>
++      f.expected.forEach((e) => {
++        if (expected.indexOf(e) === -1) {
++          expected.push(e)
++        }
++      })
++    )
++  return { ok: false, cursor, expected }
++}
++
++const actual = (g: Grammar, input: string): Outcome => {
++  const result = build(g)(stream(input.split('')))
++  return E.isRight(result)
++    ? { ok: true, next: result.right.next.cursor }
++    : { ok: false, cursor: result.left.input.cursor, expected: result.left.expected }
++}
++
++// deterministic PRNG (mulberry32)
++const prng = (seed: number) => {
++  let a = seed >>> 0
++  return (): number => {
++    a = (a + 0x6d2b79f5) >>> 0
++    let t = a
++    t = Math.imul(t ^ (t >>> 15), t | 1)
++    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
++    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
++  }
++}
++
++interface Options {
++  readonly labels: boolean
++  readonly lookAhead: boolean
++}
++
++const ALPHABET = ['a', 'b', '1', '2', ',', ';']
++
++const generator = (rnd: () => number, options: Options) => {
++  const pick = <A>(as: ReadonlyArray<A>): A => as[Math.floor(rnd() * as.length)]
++  const word = (): string => {
++    const n = 1 + Math.floor(rnd() * 3)
++    let s = ''
++    for (let k = 0; k < n; k++) {
++      s += pick(ALPHABET)
++    }
++    return s
++  }
++  let labelCount = 0
++  const label = (): string => pick(['x', 'y', 'z', `l${labelCount++}`])
++  // always consumes at least one character when it succeeds
++  const consuming = (depth: number): Grammar => {
++    const r = rnd()
++    if (depth <= 0 || r < 0.35) {
++      return pick<() => Grammar>([
++        () => ({ _tag: 'char', c: pick(ALPHABET) }),
++        () => ({ _tag: 'string', s: word() }),
++        () => ({ _tag: 'digit' }),
++        () => ({ _tag: 'letter' })
++      ])()
++    }
++    const choices: Array<() => Grammar> = [
++      () => ({ _tag: 'seq', a: consuming(depth - 1), b: any(depth - 1) }),
++      () => ({ _tag: 'seq', a: any(depth - 1), b: consuming(depth - 1) }),
++      () => ({ _tag: 'alt', a: consuming(depth - 1), b: consuming(depth - 1) }),
++      () => ({ _tag: 'many1', p: consuming(depth - 1) }),
++      () => ({ _tag: 'sepBy1', sep: any(depth - 1), p: consuming(depth - 1) }),
++      () => ({ _tag: 'manyTill', p: consuming(depth - 1), end: consuming(depth - 1) })
++    ]
++    if (options.labels) {
++      choices.push(() => ({ _tag: 'expected', p: consuming(depth - 1), msg: label() }))
++    }
++    return pick(choices)()
++  }
++  const any = (depth: number): Grammar => {
++    const r = rnd()
++    if (depth <= 0 || r < 0.4) {
++      return consuming(depth)
++    }
++    const choices: Array<() => Grammar> = [
++      () => ({ _tag: 'seq', a: any(depth - 1), b: any(depth - 1) }),
++      () => ({ _tag: 'alt', a: any(depth - 1), b: any(depth - 1) }),
++      () => ({ _tag: 'many', p: consuming(depth - 1) }),
++      () => ({ _tag: 'optional', p: any(depth - 1) }),
++      () => ({ _tag: 'sepBy', sep: any(depth - 1), p: consuming(depth - 1) }),
++      () => ({ _tag: 'manyTill', p: consuming(depth - 1), end: any(depth - 1) }),
++      () => ({ _tag: 'eof' })
++    ]
++    if (options.lookAhead) {
++      choices.push(() => ({ _tag: 'lookAhead', p: any(depth - 1) }))
++    }
++    if (options.labels) {
++      choices.push(() => ({ _tag: 'expected', p: any(depth - 1), msg: label() }))
++    }
++    return pick(choices)()
++  }
++  const input = (): string => {
++    const n = Math.floor(rnd() * 9)
++    let s = ''
++    for (let k = 0; k < n; k++) {
++      s += pick(ALPHABET)
++    }
++    return s
++  }
++  return { grammar: () => any(4), input }
++}
++
++const check = (seed: number, options: Options, grammars: number, inputsPerGrammar: number): number => {
++  const rnd = prng(seed)
++  const gen = generator(rnd, options)
++  let failures = 0
++  for (let i = 0; i < grammars; i++) {
++    const g: Grammar = { _tag: 'seq', a: gen.grammar(), b: { _tag: 'eof' } }
++    for (let j = 0; j < inputsPerGrammar; j++) {
++      const input = gen.input()
++      const expected = reference(g, input)
++      if (!expected.ok) {
++        failures++
++      }
++      assert.deepStrictEqual(
++        actual(g, input),
++        expected,
++        `grammar ${JSON.stringify(g)} on input ${JSON.stringify(input)}`
++      )
++    }
++  }
++  return failures
++}
++
++describe('furthest failure reporting on generated grammars', () => {
++  it('grammars built from sequencing, alternatives and repetition follow the furthest-failure rule', () => {
++    const failures = check(20261130, { labels: false, lookAhead: false }, 150, 8)
++    assert.ok(failures > 100, 'the generated cases must exercise parse failures')
++  })
++
++  it('grammars that also use lookAhead follow the furthest-failure rule', () => {
++    const failures = check(7, { labels: false, lookAhead: true }, 150, 8)
++    assert.ok(failures > 100, 'the generated cases must exercise parse failures')
++  })
++
++  it('grammars with nested expected labels follow the furthest-failure rule', () => {
++    const failures = check(424242, { labels: true, lookAhead: true }, 150, 8)
++    assert.ok(failures > 100, 'the generated cases must exercise parse failures')
++  })
++})
+diff --git a/test/furthest-failure.ts b/test/furthest-failure.ts
+new file mode 100644
+index 0000000..42a00ba
+--- /dev/null
++++ b/test/furthest-failure.ts
+@@ -0,0 +1,331 @@
++import * as assert from 'assert'
++import * as E from 'fp-ts/lib/Either'
++import { pipe } from 'fp-ts/lib/function'
++
++import { char as C, parser as P, string as S } from '../src'
++import { ParseResult, success } from '../src/ParseResult'
++import { stream } from '../src/Stream'
++
++// Expected diagnostics below are derived by hand from the furthest-failure rule:
++// the error sits at the largest offset where any attempted parser failed, and lists
++// every expectation recorded at that offset once, in the order it was first recorded.
++
++const chars = (s: string): Array<string> => s.split('')
++
++const assertFailure = <A>(result: ParseResult<C.Char, A>, cursor: number, expected: Array<string>): void => {
++  if (E.isRight(result)) {
++    assert.fail(`expected a parse failure, got a success with value ${JSON.stringify(result.right.value)}`)
++  }
++  assert.deepStrictEqual({ cursor: result.left.input.cursor, expected: result.left.expected }, { cursor, expected })
++}
++
++const seqAll = (ps: Array<P.Parser<C.Char, unknown>>): P.Parser<C.Char, unknown> =>
++  ps.reduce((acc, p) =>
++    pipe(
++      acc,
++      P.chain(() => p)
++    )
++  )
++
++const ints = P.sepBy1(C.char(','), S.int)
++
++describe('furthest failure reporting', () => {
++  describe('repetition', () => {
++    it('sepBy1 of integers followed by eof reports the broken last element', () => {
++      const parser = pipe(ints, P.apFirst(P.eof()))
++      assert.deepStrictEqual(
++        S.run('1,2,3')(parser),
++        success([1, 2, 3], stream(chars('1,2,3'), 5), stream(chars('1,2,3')))
++      )
++      assertFailure(S.run('1,2,x')(parser), 4, ['an integer'])
++    })
++
++    it('many digits followed by eof lists the digit that ended the loop and end of file', () => {
++      const parser = pipe(P.many(C.digit), P.apFirst(P.eof()))
++      assert.deepStrictEqual(S.run('12')(parser), success(['1', '2'], stream(chars('12'), 2), stream(chars('12'))))
++      assertFailure(S.run('12a')(parser), 2, ['a digit', 'end of file'])
++    })
++
++    it('many1 digits followed by eof lists the digit that ended the loop and end of file', () => {
++      const parser = pipe(P.many1(C.digit), P.apFirst(P.eof()))
++      assertFailure(S.run('12a')(parser), 2, ['a digit', 'end of file'])
++    })
++
++    it('string many1 reports a partially matched last iteration past the stop point', () => {
++      const parser = pipe(S.many1(S.string('ab')), P.apFirst(P.eof()))
++      assert.deepStrictEqual(S.run('abab')(parser), success('abab', stream(chars('abab'), 4), stream(chars('abab'))))
++      assertFailure(S.run('ababac')(parser), 5, ['"ab"'])
++    })
++
++    it('a sequence inside many reports where the abandoned iteration broke', () => {
++      const parser = pipe(
++        P.many(
++          pipe(
++            C.letter,
++            P.chain(() => C.digit)
++          )
++        ),
++        P.apFirst(P.eof())
++      )
++      assertFailure(S.run('a1b2cx')(parser), 5, ['a digit'])
++    })
++
++    it('sepBy with a trailing separator reports the missing element', () => {
++      const parser = pipe(P.sepBy(C.char(';'), S.int), P.apFirst(P.eof()))
++      assertFailure(S.run('7;8;')(parser), 4, ['an integer'])
++    })
++
++    it('sepBy falling back to the empty list keeps the failure of its first element', () => {
++      const parser = pipe(P.sepBy(C.char(','), S.string('ab')), P.apFirst(C.char('!')))
++      assert.deepStrictEqual(S.run('!')(parser), success([], stream(chars('!'), 1), stream(chars('!'))))
++      assertFailure(S.run('ax')(parser), 1, ['"ab"'])
++    })
++
++    it('manyTill reports a partially matched terminator at its own offset', () => {
++      const parser = P.manyTill(C.letter, S.string('=>'))
++      assertFailure(S.run('ab=x')(parser), 3, ['"=>"'])
++    })
++
++    it('an abandoned manyTill under optional still contributes its failure', () => {
++      const parser = pipe(P.optional(P.manyTill(C.digit, C.char(';'))), P.apFirst(C.letter))
++      assertFailure(S.run('12x')(parser), 2, ['";"', 'a digit'])
++    })
++
++    it('many1Till under optional contributes its failure', () => {
++      const parser = pipe(P.optional(P.many1Till(C.letter, C.char('.'))), P.apFirst(C.digit))
++      assertFailure(S.run('ab?')(parser), 2, ['"."', 'a letter'])
++    })
++
++    it('sepByCut aborted inside the loop reports the offset of the failed element', () => {
++      const parser = P.sepByCut(C.char(','), C.char('a'))
++      assertFailure(S.run('a,a,b')(parser), 4, ['"a"'])
++    })
++  })
++
++  describe('lookAhead', () => {
++    it('failures recorded by a successful lookAhead are reported', () => {
++      const parser = pipe(P.lookAhead(P.many(C.digit)), P.apFirst(C.letter))
++      assertFailure(S.run('12')(parser), 2, ['a digit'])
++    })
++
++    it('a failed lookAhead under optional contributes its failure', () => {
++      const parser = pipe(P.optional(P.lookAhead(S.string('abc'))), P.apFirst(C.char('x')))
++      assertFailure(S.run('abz')(parser), 2, ['"abc"'])
++    })
++
++    it('an expectation recorded both under lookAhead and later at the same offset is listed once', () => {
++      const parser = seqAll([P.lookAhead(P.many(C.letter)), P.many(C.letter), C.digit])
++      assertFailure(S.run('ab!')(parser), 2, ['a letter', 'a digit'])
++    })
++  })
++
++  describe('alternatives and optional parts', () => {
++    it('an optional prefix that failed further than the terminal error wins', () => {
++      const parser = pipe(P.optional(S.string('--')), P.apFirst(C.letter))
++      assertFailure(S.run('-1')(parser), 1, ['"--"'])
++    })
++
++    it('a backtracked first alternative that failed further than the later error wins', () => {
++      const parser = pipe(
++        P.either(S.string('abc'), () => C.char('a')),
++        P.apFirst(P.eof())
++      )
++      assertFailure(S.run('abx')(parser), 2, ['"abc"'])
++    })
++
++    it('a monoidal maybe that failed further than the following parser wins', () => {
++      const parser = pipe(S.maybe(S.string('ab')), P.apFirst(C.char('c')))
++      assertFailure(S.run('ax')(parser), 1, ['"ab"'])
++    })
++
++    it('either lists a repeated expectation only once', () => {
++      const parser = P.either(C.char('a'), () => P.either(C.char('b'), () => C.char('a')))
++      assertFailure(S.run('z')(parser), 0, ['"a"', '"b"'])
++    })
++
++    it('expectations recorded at one offset across several recovery paths are deduplicated in order', () => {
++      const parser = seqAll([P.many(C.digit), P.optional(C.char('-')), P.many(C.digit), P.eof()])
++      assertFailure(S.run('1z')(parser), 1, ['a digit', '"-"', 'end of file'])
++    })
++
++    it('a backtracked optional failure precedes the terminal failure at the same offset', () => {
++      const parser = seqAll([
++        P.optional(
++          pipe(
++            C.char('a'),
++            P.chain(() => C.char('y'))
++          )
++        ),
++        C.char('a'),
++        C.char('x')
++      ])
++      assertFailure(S.run('az')(parser), 1, ['"y"', '"x"'])
++    })
++
++    it('alternatives tried inside a loop are listed in the order they were attempted', () => {
++      const parser = pipe(P.many(P.either(C.char('b'), () => C.char('a'))), P.apFirst(C.char('c')))
++      assertFailure(S.run('abz')(parser), 2, ['"b"', '"a"', '"c"'])
++    })
++
++    it('a float with a dangling fraction reports the furthest offset tried', () => {
++      const parser = S.float
++      assertFailure(S.run('-.x')(parser), 2, ['a float'])
++    })
++  })
++
++  describe('expected labels', () => {
++    it('a failing label reports its message at a farther recovered inner failure', () => {
++      const parser = P.expected(pipe(P.optional(S.string('xyz')), P.apSecond(C.digit)), 'a number')
++      assertFailure(S.run('xy1')(parser), 2, ['a number'])
++    })
++
++    it('a failing filter under a label is reported at the furthest inner failure', () => {
++      const parser = P.expected(
++        pipe(
++          C.many(C.digit),
++          P.filter((s: string) => s.length > 2)
++        ),
++        'three digits'
++      )
++      assert.deepStrictEqual(S.run('123')(parser), success('123', stream(chars('123'), 3), stream(chars('123'))))
++      assertFailure(S.run('12x')(parser), 2, ['three digits'])
++    })
++
++    it('a successful label drops its inner failures but keeps the ones around it', () => {
++      const parser = seqAll([P.optional(S.string('12x')), P.expected(P.many(C.digit), 'digits'), C.char(';')])
++      assertFailure(S.run('12,')(parser), 2, ['"12x"', '";"'])
++    })
++
++    it('a successful int does not leak its inner digit failure next to other expectations', () => {
++      const parser = seqAll([P.optional(S.string('12x')), S.int, C.char(')')])
++      assertFailure(S.run('12a')(parser), 2, ['"12x"', '")"'])
++    })
++
++    it('a successful label under lookAhead does not contribute at a shared offset', () => {
++      const parser = seqAll([
++        P.lookAhead(P.expected(P.many(C.digit), 'a number')),
++        P.optional(S.string('12x')),
++        C.char('#')
++      ])
++      assertFailure(S.run('12;')(parser), 2, ['"12x"'])
++    })
++
++    it('a successful label farther than every other failure is not reported', () => {
++      const parser = seqAll([
++        P.optional(S.string('ay')),
++        P.lookAhead(P.expected(P.optional(S.string('abcd')), 'X')),
++        C.char('z')
++      ])
++      assertFailure(S.run('abce')(parser), 1, ['"ay"'])
++    })
++
++    it('nested failing labels report the outer message at the farthest inner failure', () => {
++      const atom = P.expected(pipe(P.optional(S.string('ab')), P.apSecond(C.digit)), 'atom')
++      const parser = P.expected(pipe(C.char('('), P.apSecond(atom)), 'group')
++      assertFailure(S.run('(a1')(parser), 2, ['group'])
++    })
++
++    it('a successful inner label inside a failing outer label is dropped', () => {
++      const stmt = P.expected(pipe(P.expected(P.optional(S.string('abc')), 'opt'), P.apSecond(C.char('x'))), 'stmt')
++      const parser = pipe(P.optional(S.string('ay')), P.apSecond(stmt))
++      assertFailure(S.run('abz')(parser), 1, ['"ay"'])
++    })
++
++    it('a failing label message follows an earlier recovered expectation at the same offset', () => {
++      const parser = pipe(
++        P.optional(S.string('ab')),
++        P.apSecond(P.expected(pipe(C.char('a'), P.apSecond(C.char('c'))), 'ac'))
++      )
++      assertFailure(S.run('ax')(parser), 1, ['"ab"', 'ac'])
++    })
++
++    it('a label message recorded twice at one offset is listed once', () => {
++      const parser = seqAll([
++        P.optional(P.expected(S.string('ab'), 'pair')),
++        P.optional(pipe(C.char('a'), P.apSecond(C.char('-')))),
++        P.expected(S.string('ac'), 'pair')
++      ])
++      assertFailure(S.run('ax')(parser), 1, ['pair', '"-"'])
++    })
++  })
++
++  describe('cut', () => {
++    it('an earlier recovered failure farther than a cut abort wins', () => {
++      const parser = pipe(P.optional(S.string('abc')), P.apSecond(P.cutWith(C.char('a'), C.char('x'))))
++      assertFailure(S.run('abz')(parser), 2, ['"abc"'])
++    })
++
++    it('a cut abort does not report the alternative it skipped', () => {
++      const parser = pipe(
++        P.optional(S.string('aq')),
++        P.apSecond(P.either(P.cutWith(C.char('a'), C.char('b')), () => S.string('acd')))
++      )
++      assertFailure(S.run('acx')(parser), 1, ['"aq"', '"b"'])
++    })
++
++    it('a cut abort under optional still reports a farther earlier failure', () => {
++      const parser = seqAll([
++        P.optional(S.string('1#aq')),
++        P.many(C.digit),
++        P.optional(P.cutWith(C.char('#'), C.char('b')))
++      ])
++      assertFailure(S.run('1#ab')(parser), 3, ['"1#aq"'])
++    })
++
++    it('a cut parser failing at the start reports a lookAhead failure farther away', () => {
++      const parser = pipe(P.lookAhead(P.many(C.letter)), P.apSecond(P.cut(C.digit)))
++      assertFailure(S.run('ab')(parser), 2, ['a letter'])
++    })
++  })
++
++  describe('direct calls', () => {
++    it('a parser called on a stream that starts mid-buffer reports absolute offsets', () => {
++      const parser = pipe(P.many(C.digit), P.apFirst(P.eof()))
++      assert.deepStrictEqual(
++        parser(stream(chars('xx12'), 2)),
++        success(['1', '2'], stream(chars('xx12'), 4), stream(chars('xx12'), 2))
++      )
++      assertFailure(parser(stream(chars('xx12a'), 2)), 4, ['a digit', 'end of file'])
++    })
++
++    it('a parser called directly reports the broken element of a separated list', () => {
++      const parser = pipe(ints, P.apFirst(P.eof()))
++      assertFailure(parser(stream(chars('10,20,'))), 6, ['an integer'])
++    })
++  })
++
++  describe('realistic grammars', () => {
++    const pair = seqAll([C.many1(C.letter), C.char('='), C.many1(C.alphanum)])
++    const query = pipe(P.sepBy(C.char('&'), pair), P.apFirst(P.eof()))
++
++    it('a query string with a key missing its value reports the key continuation and the missing "="', () => {
++      assertFailure(S.run('a=1&bc=2&d')(query), 10, ['a letter', '"="'])
++    })
++
++    const term = P.sepBy1(C.char('*'), S.int)
++    const expr = pipe(P.sepBy1(C.char('+'), term), P.apFirst(P.eof()))
++
++    it('an expression with a trailing operator reports the missing operand', () => {
++      assertFailure(S.run('1+2*')(expr), 4, ['an integer'])
++    })
++
++    it('an expression with trailing garbage lists every operator and end of file', () => {
++      assertFailure(S.run('1+2*3x')(expr), 5, ['"*"', '"+"', 'end of file'])
++    })
++
++    const array = pipe(P.between(C.char('['), C.char(']'))(P.sepBy(C.char(','), S.int)), P.apFirst(P.eof()))
++
++    it('an array with a trailing comma reports the missing element', () => {
++      assertFailure(S.run('[1,2,]')(array), 5, ['an integer'])
++    })
++
++    it('an array with a missing comma lists the separator and the closing bracket', () => {
++      assertFailure(S.run('[1 2]')(array), 2, ['","', '"]"'])
++    })
++
++    it('an unterminated double quoted string lists the escape, the content and the closing quote', () => {
++      const parser = S.doubleQuotedString
++      assertFailure(S.run('"a\\')(parser), 3, [JSON.stringify('\\"'), 'anything but """', '"""'])
++    })
++  })
++})

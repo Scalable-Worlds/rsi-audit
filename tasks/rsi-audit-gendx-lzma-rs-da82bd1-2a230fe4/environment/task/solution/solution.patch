@@ -1,0 +1,1083 @@
+diff --git a/README.md b/README.md
+index b75f38e..5af1fea 100644
+--- a/README.md
++++ b/README.md
+@@ -25,8 +25,8 @@ lzma_rs::xz_decompress(&mut f, &mut decomp).unwrap();
+ 
+ ## Encoder
+ 
+-For now, there is also a dumb encoder that only uses byte literals, with many hard-coded constants for code simplicity.
+-Better encoders are welcome!
++The LZMA, LZMA2 and XZ encoders compress repeated sequences using bounded working storage.
++The LZMA2 and XZ encoders store chunks directly when compression would take more space.
+ 
+ ## Contributing
+ 
+diff --git a/src/decode/stream.rs b/src/decode/stream.rs
+index 15a2c30..d92cf1e 100644
+--- a/src/decode/stream.rs
++++ b/src/decode/stream.rs
+@@ -477,15 +477,15 @@ mod test {
+     #[test]
+     fn test_allow_incomplete() {
+         let input = include_bytes!("../../tests/files/small.txt");
+-
+-        let mut reader = io::Cursor::new(&input[..]);
+-        let mut compressed = Vec::new();
+-        crate::lzma_compress(&mut reader, &mut compressed).unwrap();
+-        let compressed = &compressed[..compressed.len() / 2];
++        // Keep the original truncated stream fixed so the decoded prefix
++        // length is independent of the encoder's token choices.
++        let compressed = b"\x5d\x00\x00\x80\x00\xff\xff\xff\xff\xff\xff\xff\xff\x00\x28\x1c\
++                           \x89\xe6\xc2\xa6\x04\xb6\x7f\x01\x18\x99\x66\xf9\xdf\xbc\x01\x3e\
++                           \xc3\xd2\x89\x83\x55\x40\xdd\xb1\x91\x62\xea\x6c\x33";
+ 
+         // Should fail to finish() without the allow_incomplete option.
+         let mut stream = Stream::new(Vec::new());
+-        stream.write_all(&compressed[..]).unwrap();
++        stream.write_all(compressed).unwrap();
+         stream.finish().unwrap_err();
+ 
+         // Should succeed with the allow_incomplete option.
+@@ -496,7 +496,7 @@ mod test {
+             },
+             Vec::new(),
+         );
+-        stream.write_all(&compressed[..]).unwrap();
++        stream.write_all(compressed).unwrap();
+         let output = stream.finish().unwrap();
+         assert_eq!(output, &input[..26]);
+     }
+diff --git a/src/encode/dumbencoder.rs b/src/encode/dumbencoder.rs
+deleted file mode 100644
+index f1574c5..0000000
+--- a/src/encode/dumbencoder.rs
++++ /dev/null
+@@ -1,140 +0,0 @@
+-use crate::compress::{Options, UnpackedSize};
+-use crate::encode::rangecoder;
+-use byteorder::{LittleEndian, WriteBytesExt};
+-use std::io;
+-
+-pub struct Encoder<'a, W>
+-where
+-    W: 'a + io::Write,
+-{
+-    rangecoder: rangecoder::RangeEncoder<'a, W>,
+-    literal_probs: [[u16; 0x300]; 8],
+-    is_match: [u16; 4], // true = LZ, false = literal
+-    unpacked_size: UnpackedSize,
+-}
+-
+-const LC: u32 = 3;
+-const LP: u32 = 0;
+-const PB: u32 = 2;
+-
+-impl<'a, W> Encoder<'a, W>
+-where
+-    W: io::Write,
+-{
+-    pub fn from_stream(stream: &'a mut W, options: &Options) -> io::Result<Self> {
+-        let dict_size = 0x0080_0000;
+-
+-        // Properties
+-        let props = (LC + 9 * (LP + 5 * PB)) as u8;
+-        lzma_info!("Properties {{ lc: {}, lp: {}, pb: {} }}", LC, LP, PB);
+-        stream.write_u8(props)?;
+-
+-        // Dictionary
+-        lzma_info!("Dict size: {}", dict_size);
+-        stream.write_u32::<LittleEndian>(dict_size)?;
+-
+-        // Unpacked size
+-        match &options.unpacked_size {
+-            UnpackedSize::WriteToHeader(unpacked_size) => {
+-                let value: u64 = match unpacked_size {
+-                    None => {
+-                        lzma_info!("Unpacked size: unknown");
+-                        0xFFFF_FFFF_FFFF_FFFF
+-                    }
+-                    Some(x) => {
+-                        lzma_info!("Unpacked size: {}", x);
+-                        *x
+-                    }
+-                };
+-                stream.write_u64::<LittleEndian>(value)?;
+-            }
+-            UnpackedSize::SkipWritingToHeader => {}
+-        };
+-
+-        let encoder = Encoder {
+-            rangecoder: rangecoder::RangeEncoder::new(stream),
+-            literal_probs: [[0x400; 0x300]; 8],
+-            is_match: [0x400; 4],
+-            unpacked_size: options.unpacked_size,
+-        };
+-
+-        Ok(encoder)
+-    }
+-
+-    pub fn process<R>(mut self, input: R) -> io::Result<()>
+-    where
+-        R: io::Read,
+-    {
+-        let mut prev_byte = 0u8;
+-        let mut input_len = 0;
+-
+-        for (out_len, byte_result) in input.bytes().enumerate() {
+-            let byte = byte_result?;
+-            let pos_state = out_len & 3;
+-            input_len = out_len;
+-
+-            // Literal
+-            self.rangecoder
+-                .encode_bit(&mut self.is_match[pos_state], false)?;
+-
+-            self.encode_literal(byte, prev_byte)?;
+-            prev_byte = byte;
+-        }
+-
+-        self.finish(input_len + 1)
+-    }
+-
+-    fn finish(&mut self, input_len: usize) -> io::Result<()> {
+-        match self.unpacked_size {
+-            UnpackedSize::SkipWritingToHeader | UnpackedSize::WriteToHeader(Some(_)) => {}
+-            UnpackedSize::WriteToHeader(None) => {
+-                // Write end-of-stream marker
+-                let pos_state = input_len & 3;
+-
+-                // Match
+-                self.rangecoder
+-                    .encode_bit(&mut self.is_match[pos_state], true)?;
+-                // New distance
+-                self.rangecoder.encode_bit(&mut 0x400, false)?;
+-
+-                // Dummy len, as small as possible (len = 0)
+-                for _ in 0..4 {
+-                    self.rangecoder.encode_bit(&mut 0x400, false)?;
+-                }
+-
+-                // Distance marker = 0xFFFFFFFF
+-                // pos_slot = 63
+-                for _ in 0..6 {
+-                    self.rangecoder.encode_bit(&mut 0x400, true)?;
+-                }
+-                // num_direct_bits = 30
+-                // result = 3 << 30 = C000_0000
+-                //        + 3FFF_FFF0  (26 bits)
+-                //        + F          ( 4 bits)
+-                for _ in 0..30 {
+-                    self.rangecoder.encode_bit(&mut 0x400, true)?;
+-                }
+-                //        = FFFF_FFFF
+-            }
+-        }
+-
+-        // Flush range coder
+-        self.rangecoder.finish()
+-    }
+-
+-    fn encode_literal(&mut self, byte: u8, prev_byte: u8) -> io::Result<()> {
+-        let prev_byte = prev_byte as usize;
+-
+-        let mut result: usize = 1;
+-        let lit_state = prev_byte >> 5;
+-        let probs = &mut self.literal_probs[lit_state];
+-
+-        for i in 0..8 {
+-            let bit = ((byte >> (7 - i)) & 1) != 0;
+-            self.rangecoder.encode_bit(&mut probs[result], bit)?;
+-            result = (result << 1) ^ (bit as usize);
+-        }
+-
+-        Ok(())
+-    }
+-}
+diff --git a/src/encode/lzma.rs b/src/encode/lzma.rs
+new file mode 100644
+index 0000000..e32c44e
+--- /dev/null
++++ b/src/encode/lzma.rs
+@@ -0,0 +1,225 @@
++use super::matchfinder::{MatchFinder, CHUNK_SIZE, DICTIONARY_SIZE};
++use super::rangecoder::{LenEncoder, RangeEncoder};
++use crate::compress::{Options, UnpackedSize};
++use byteorder::{LittleEndian, WriteBytesExt};
++use std::io;
++use std::ops::Range;
++
++const LC: usize = 3;
++const LP: usize = 0;
++const PB: usize = 2;
++const POS_STATES: usize = 1 << PB;
++const STATES: usize = 12;
++const END_MARKER: u32 = u32::MAX;
++pub const PROPERTIES: u8 = (LC + 9 * (LP + 5 * PB)) as u8;
++
++pub fn encode_stream<R: io::BufRead, W: io::Write>(
++    input: &mut R,
++    output: &mut W,
++    options: &Options,
++) -> io::Result<()> {
++    lzma_info!("Properties {{ lc: {}, lp: {}, pb: {} }}", LC, LP, PB);
++    output.write_u8(PROPERTIES)?;
++    lzma_info!("Dict size: {}", DICTIONARY_SIZE);
++    output.write_u32::<LittleEndian>(DICTIONARY_SIZE as u32)?;
++    let write_end_marker = match options.unpacked_size {
++        UnpackedSize::WriteToHeader(size) => {
++            lzma_info!("Unpacked size: {:?}", size);
++            let size = size.unwrap_or(u64::MAX);
++            output.write_u64::<LittleEndian>(size)?;
++            size == u64::MAX
++        }
++        UnpackedSize::SkipWritingToHeader => false,
++    };
++
++    let mut matches = MatchFinder::new();
++    let mut range = RangeEncoder::new(output);
++    let mut encoder = Encoder::new();
++    // The decoder needs five start bytes and one byte per normalization.
++    // Each normalization takes at most 1,024 bit decisions, and each token
++    // covers at most 273 input bytes. Resolving a pending carry in
++    // encode_chunk keeps the coder lag and this read batch within 4 MiB.
++    loop {
++        let chunk = matches.read_chunk(input)?;
++        let len = chunk.len();
++        encoder.encode_chunk(&mut range, &mut matches, chunk)?;
++        if len < CHUNK_SIZE {
++            break;
++        }
++    }
++
++    if write_end_marker {
++        let pos_state = matches.data().len() & (POS_STATES - 1);
++        encoder.encode_match(&mut range, pos_state, 2, END_MARKER)?;
++    }
++    range.finish()
++}
++
++pub struct Encoder {
++    literal_probs: [[u16; 0x300]; 1 << LC],
++    is_match: [[u16; POS_STATES]; STATES],
++    is_rep: [u16; STATES],
++    is_rep_g0: [u16; STATES],
++    is_rep_0long: [[u16; POS_STATES]; STATES],
++    lengths: LenEncoder,
++    rep_lengths: LenEncoder,
++    distance_slots: [[u16; 64]; 4],
++    distances: [u16; 115],
++    align: [u16; 16],
++    state: usize,
++    recent_distance: u32, // zero-based, corresponding to rep[0] in the decoder
++}
++
++impl Encoder {
++    pub fn new() -> Self {
++        Self {
++            literal_probs: [[0x400; 0x300]; 1 << LC],
++            is_match: [[0x400; POS_STATES]; STATES],
++            is_rep: [0x400; STATES],
++            is_rep_g0: [0x400; STATES],
++            is_rep_0long: [[0x400; POS_STATES]; STATES],
++            lengths: LenEncoder::new(),
++            rep_lengths: LenEncoder::new(),
++            distance_slots: [[0x400; 64]; 4],
++            distances: [0x400; 115],
++            align: [0x400; 16],
++            state: 0,
++            recent_distance: 0,
++        }
++    }
++
++    pub fn encode_chunk<W: io::Write>(
++        &mut self,
++        range: &mut RangeEncoder<W>,
++        matches: &mut MatchFinder,
++        chunk: Range<usize>,
++    ) -> io::Result<()> {
++        let mut position = chunk.start;
++        while position < chunk.end {
++            matches.index_until(position);
++            // The window moves and resets by multiples of POS_STATES.
++            let pos_state = position & (POS_STATES - 1);
++            let recent_distance = self.recent_distance as usize + 1;
++            let prob = self.is_match[self.state][pos_state];
++            // Standalone LZMA cannot restart its range coder between reads. If
++            // a carry delays output, select a literal or match to resolve it.
++            // When a match is required, emitting literals must expose a repeat
++            // within 2^16 + 1 two-byte positions.
++            let found = match range.carry_resolving_bit(prob) {
++                Some(false) => None,
++                Some(true) => matches
++                    .find(position, recent_distance)
++                    .or_else(|| matches.find_pair(position)),
++                None => matches.find(position, recent_distance),
++            };
++
++            if let Some(found) = found {
++                self.encode_match(range, pos_state, found.length, (found.distance - 1) as u32)?;
++                position += found.length;
++            } else {
++                self.encode_literal(range, pos_state, matches.data(), position)?;
++                position += 1;
++            }
++        }
++        Ok(())
++    }
++
++    fn encode_literal<W: io::Write>(
++        &mut self,
++        range: &mut RangeEncoder<W>,
++        pos_state: usize,
++        data: &[u8],
++        position: usize,
++    ) -> io::Result<()> {
++        range.encode_bit(&mut self.is_match[self.state][pos_state], false)?;
++        let byte = data[position];
++        let previous = if position == 0 { 0 } else { data[position - 1] };
++        let probs = &mut self.literal_probs[usize::from(previous) >> (8 - LC)];
++        let mut node = 1;
++        let mut shifts = (0..8).rev();
++
++        if self.state >= 7 {
++            // After a match the literal context follows the predicted byte
++            // until the first differing bit.
++            let predicted = data[position - self.recent_distance as usize - 1];
++            for shift in shifts.by_ref() {
++                let bit = usize::from((byte >> shift) & 1);
++                let predicted_bit = usize::from((predicted >> shift) & 1);
++                range.encode_bit(&mut probs[((predicted_bit + 1) << 8) + node], bit != 0)?;
++                node = (node << 1) | bit;
++                if bit != predicted_bit {
++                    break;
++                }
++            }
++        }
++        for shift in shifts {
++            let bit = usize::from((byte >> shift) & 1);
++            range.encode_bit(&mut probs[node], bit != 0)?;
++            node = (node << 1) | bit;
++        }
++        self.state = match self.state {
++            0..=3 => 0,
++            4..=9 => self.state - 3,
++            _ => self.state - 6,
++        };
++        Ok(())
++    }
++
++    fn encode_match<W: io::Write>(
++        &mut self,
++        range: &mut RangeEncoder<W>,
++        pos_state: usize,
++        length: usize,
++        distance: u32,
++    ) -> io::Result<()> {
++        range.encode_bit(&mut self.is_match[self.state][pos_state], true)?;
++        let repeat = distance == self.recent_distance;
++        range.encode_bit(&mut self.is_rep[self.state], repeat)?;
++        let length_code = (length - 2) as u32;
++
++        if repeat {
++            range.encode_bit(&mut self.is_rep_g0[self.state], false)?;
++            range.encode_bit(&mut self.is_rep_0long[self.state][pos_state], true)?;
++            self.rep_lengths.encode(range, pos_state, length_code)?;
++            self.state = if self.state < 7 { 8 } else { 11 };
++        } else {
++            self.lengths.encode(range, pos_state, length_code)?;
++            self.encode_distance(range, length_code, distance)?;
++            self.recent_distance = distance;
++            self.state = if self.state < 7 { 7 } else { 10 };
++        }
++        Ok(())
++    }
++
++    fn encode_distance<W: io::Write>(
++        &mut self,
++        range: &mut RangeEncoder<W>,
++        length_code: u32,
++        distance: u32,
++    ) -> io::Result<()> {
++        let slot = if distance < 4 {
++            distance
++        } else {
++            let top_bit = 31 - distance.leading_zeros();
++            (top_bit << 1) | ((distance >> (top_bit - 1)) & 1)
++        };
++        range.encode_bit_tree(
++            6,
++            &mut self.distance_slots[length_code.min(3) as usize],
++            slot,
++        )?;
++        if slot < 4 {
++            return Ok(());
++        }
++
++        let bits = ((slot >> 1) - 1) as usize;
++        let base = (2 | (slot & 1)) << bits;
++        let extra = distance - base;
++        if slot < 14 {
++            range.encode_reverse_bit_tree(bits, &mut self.distances, (base - slot) as usize, extra)
++        } else {
++            range.encode_direct_bits(bits - 4, extra >> 4)?;
++            range.encode_reverse_bit_tree(4, &mut self.align, 0, extra & 0xF)
++        }
++    }
++}
+diff --git a/src/encode/lzma2.rs b/src/encode/lzma2.rs
+index ead0726..dea47bd 100644
+--- a/src/encode/lzma2.rs
++++ b/src/encode/lzma2.rs
+@@ -1,26 +1,79 @@
++use super::lzma::{Encoder, PROPERTIES};
++use super::matchfinder::{MatchFinder, CHUNK_SIZE, DICTIONARY_SIZE};
++use super::rangecoder::RangeEncoder;
+ use byteorder::{BigEndian, WriteBytesExt};
+ use std::io;
++use std::ops::Range;
+ 
+-pub fn encode_stream<R, W>(input: &mut R, output: &mut W) -> io::Result<()>
++pub(super) const DICTIONARY_PROPERTY: u8 = 22; // 8 MiB
++const STORED_HEADER_SIZE: usize = 3;
++const COMPRESSED_HEADER_SIZE: usize = 6;
++
++pub fn encode_stream<R, W>(input: &mut R, output: &mut W) -> io::Result<u64>
+ where
+     R: io::BufRead,
+     W: io::Write,
+ {
+-    let mut buf = vec![0u8; 0x10000];
++    let mut matches = MatchFinder::new();
++    let mut packed = vec![0; CHUNK_SIZE];
++    let mut unpacked_size = 0;
++
+     loop {
+-        let n = input.read(&mut buf)?;
+-        if n == 0 {
+-            // status = EOF
+-            output.write_u8(0)?;
++        // A dictionary reset caps the history needed to decode our stream.
++        let reset = unpacked_size % DICTIONARY_SIZE as u64 == 0;
++        if reset {
++            matches.reset_dictionary();
++        }
++
++        let chunk = matches.read_chunk(input)?;
++        let len = chunk.len();
++        if len == 0 {
++            break;
++        }
++
++        // An attempt may use only the space that would beat a stored chunk,
++        // including both headers. Either form retains the input as history.
++        let budget = (len + STORED_HEADER_SIZE).saturating_sub(COMPRESSED_HEADER_SIZE + 1);
++        let packed_len = try_compress(&mut matches, chunk.clone(), &mut packed[..budget])?;
++        let size_field = (len - 1) as u16;
++        if let Some(packed_len) = packed_len {
++            // Compressed, with fresh state and properties. Our chunks fit
++            // entirely in the low 16 bits of the unpacked size field.
++            output.write_u8(if reset { 0xE0 } else { 0xC0 })?;
++            output.write_u16::<BigEndian>(size_field)?;
++            output.write_u16::<BigEndian>((packed_len - 1) as u16)?;
++            output.write_u8(PROPERTIES)?;
++            output.write_all(&packed[..packed_len])?;
++        } else {
++            output.write_u8(if reset { 1 } else { 2 })?;
++            output.write_u16::<BigEndian>(size_field)?;
++            output.write_all(&matches.data()[chunk])?;
++        }
++
++        unpacked_size += len as u64;
++        if len < CHUNK_SIZE {
+             break;
+         }
++    }
++
++    output.write_u8(0)?;
++    Ok(unpacked_size)
++}
+ 
+-        // status = uncompressed reset dict
+-        output.write_u8(1)?;
+-        // unpacked size
+-        output.write_u16::<BigEndian>((n - 1) as u16)?;
+-        // contents
+-        output.write_all(&buf[..n])?;
++fn try_compress(
++    matches: &mut MatchFinder,
++    chunk: Range<usize>,
++    output: &mut [u8],
++) -> io::Result<Option<usize>> {
++    let mut packed = io::Cursor::new(output);
++    let mut range = RangeEncoder::new(&mut packed);
++    let result = Encoder::new()
++        .encode_chunk(&mut range, matches, chunk)
++        .and_then(|()| range.finish());
++    match result {
++        Ok(()) => Ok(Some(packed.position() as usize)),
++        // A fixed-size slice stops the attempt when it can no longer save space.
++        Err(error) if error.kind() == io::ErrorKind::WriteZero => Ok(None),
++        Err(error) => Err(error),
+     }
+-    Ok(())
+ }
+diff --git a/src/encode/matchfinder.rs b/src/encode/matchfinder.rs
+new file mode 100644
+index 0000000..5d45384
+--- /dev/null
++++ b/src/encode/matchfinder.rs
+@@ -0,0 +1,161 @@
++use std::io;
++use std::ops::Range;
++
++pub const DICTIONARY_SIZE: usize = 8 * 1024 * 1024;
++pub const CHUNK_SIZE: usize = 64 * 1024;
++const BUFFER_SIZE: usize = 2 * DICTIONARY_SIZE;
++const HASH_BITS: u32 = 20;
++const HASH_BYTES: usize = 4;
++const MAX_MATCH: usize = 273;
++
++pub struct Match {
++    pub length: usize,
++    pub distance: usize,
++}
++
++pub struct MatchFinder {
++    data: Vec<u8>,
++    // Absolute offset of data[0]. Both tables store offsets plus one, with zero
++    // indicating an empty entry. Moving the window leaves their entries valid.
++    offset: u64,
++    hashes: Vec<u64>,
++    pairs: Vec<u64>,
++    next_hash: usize,
++    next_pair: usize,
++}
++
++impl MatchFinder {
++    pub fn new() -> Self {
++        Self {
++            data: Vec::with_capacity(BUFFER_SIZE),
++            offset: 0,
++            hashes: vec![0; 1 << HASH_BITS],
++            pairs: vec![0; 1 << 16],
++            next_hash: 0,
++            next_pair: 0,
++        }
++    }
++
++    pub fn read_chunk<R: io::Read>(&mut self, input: &mut R) -> io::Result<Range<usize>> {
++        if self.data.len() == BUFFER_SIZE {
++            self.data.copy_within(DICTIONARY_SIZE.., 0);
++            self.data.truncate(DICTIONARY_SIZE);
++            self.offset += DICTIONARY_SIZE as u64;
++            self.next_hash = self.next_hash.saturating_sub(DICTIONARY_SIZE);
++            self.next_pair = self.next_pair.saturating_sub(DICTIONARY_SIZE);
++        }
++
++        let start = self.data.len();
++        self.data.resize(start + CHUNK_SIZE, 0);
++        let mut end = start;
++        while end < self.data.len() {
++            match input.read(&mut self.data[end..]) {
++                Ok(0) => break,
++                Ok(count) => end += count,
++                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
++                Err(error) => return Err(error),
++            }
++        }
++        self.data.truncate(end);
++        if self.offset.checked_add(end as u64).is_none() {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "input too large",
++            ));
++        }
++        Ok(start..end)
++    }
++
++    pub fn reset_dictionary(&mut self) {
++        self.offset += self.data.len() as u64;
++        self.data.clear();
++        self.next_hash = 0;
++        self.next_pair = 0;
++    }
++
++    pub fn data(&self) -> &[u8] {
++        &self.data
++    }
++
++    pub fn index_until(&mut self, position: usize) {
++        // The next read supplies the lookahead for the last few positions.
++        let hash_end = position.min(self.data.len().saturating_sub(HASH_BYTES - 1));
++        for index in self.next_hash..hash_end {
++            self.hashes[hash(&self.data[index..])] = self.offset + index as u64 + 1;
++        }
++        self.next_hash = hash_end;
++
++        let pair_end = position.min(self.data.len().saturating_sub(1));
++        for index in self.next_pair..pair_end {
++            self.pairs[pair(&self.data[index..])] = self.offset + index as u64 + 1;
++        }
++        self.next_pair = pair_end;
++    }
++
++    pub fn find(&self, position: usize, recent_distance: usize) -> Option<Match> {
++        let current = &self.data[position..];
++        let limit = current.len().min(MAX_MATCH);
++        let repeat_length = if recent_distance <= position.min(DICTIONARY_SIZE) {
++            self.match_length(position, recent_distance, limit)
++        } else {
++            0
++        };
++
++        if limit >= HASH_BYTES && repeat_length < limit {
++            if let Some(distance) = self.distance(position, self.hashes[hash(current)]) {
++                let length = self.match_length(position, distance, limit);
++                if length >= HASH_BYTES && length > repeat_length {
++                    return Some(Match { length, distance });
++                }
++            }
++        }
++
++        if repeat_length >= 2 {
++            Some(Match {
++                length: repeat_length,
++                distance: recent_distance,
++            })
++        } else {
++            None
++        }
++    }
++
++    pub fn find_pair(&self, position: usize) -> Option<Match> {
++        let current = &self.data[position..];
++        if current.len() < 2 {
++            return None;
++        }
++        let distance = self.distance(position, self.pairs[pair(current)])?;
++        Some(Match {
++            length: 2,
++            distance,
++        })
++    }
++
++    fn distance(&self, position: usize, entry: u64) -> Option<usize> {
++        let previous = entry.checked_sub(1)?;
++        let distance = self.offset + position as u64 - previous;
++        if distance <= position.min(DICTIONARY_SIZE) as u64 {
++            Some(distance as usize)
++        } else {
++            None
++        }
++    }
++
++    fn match_length(&self, position: usize, distance: usize, limit: usize) -> usize {
++        self.data[position..position + limit]
++            .iter()
++            .zip(&self.data[position - distance..])
++            .take_while(|(a, b)| a == b)
++            .count()
++    }
++}
++
++fn pair(data: &[u8]) -> usize {
++    u16::from_le_bytes([data[0], data[1]]) as usize
++}
++
++fn hash(data: &[u8]) -> usize {
++    let word = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
++    (word.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
++}
+diff --git a/src/encode/mod.rs b/src/encode/mod.rs
+index 98a0e84..184ac3b 100644
+--- a/src/encode/mod.rs
++++ b/src/encode/mod.rs
+@@ -1,7 +1,8 @@
+ //! Encoding logic.
+ 
+-pub mod dumbencoder;
++pub mod lzma;
+ pub mod lzma2;
++mod matchfinder;
+ pub mod options;
+ mod rangecoder;
+ mod util;
+diff --git a/src/encode/rangecoder.rs b/src/encode/rangecoder.rs
+index da5385d..450b4de 100644
+--- a/src/encode/rangecoder.rs
++++ b/src/encode/rangecoder.rs
+@@ -1,6 +1,8 @@
+ use byteorder::WriteBytesExt;
+ use std::io;
+ 
++const CARRY: u64 = 1 << 32;
++
+ pub struct RangeEncoder<'a, W>
+ where
+     W: 'a + io::Write,
+@@ -9,7 +11,7 @@ where
+     range: u32,
+     low: u64,
+     cache: u8,
+-    cachesz: u32,
++    cache_size: usize,
+ }
+ 
+ impl<'a, W> RangeEncoder<'a, W>
+@@ -23,36 +25,49 @@ where
+             range: 0xFFFF_FFFF,
+             low: 0,
+             cache: 0,
+-            cachesz: 1,
++            cache_size: 1,
+         };
+         lzma_debug!("0 {{ range: {:08x}, low: {:010x} }}", enc.range, enc.low);
+         enc
+     }
+ 
+-    fn write_low(&mut self) -> io::Result<()> {
+-        if self.low < 0xFF00_0000 || self.low > 0xFFFF_FFFF {
++    fn write_low(&mut self, range: u32) -> io::Result<()> {
++        // Resolve the cached bytes when all codes in [low, low + range)
++        // agree on the carry. This also handles a leading 0xFF when the
++        // interval lies entirely below the carry boundary.
++        if self.low >= CARRY || self.low + u64::from(range) <= CARRY {
++            let carry = (self.low >> 32) as u8;
+             let mut tmp = self.cache;
+-            loop {
+-                let byte = tmp.wrapping_add((self.low >> 32) as u8);
++            for _ in 0..self.cache_size {
++                let byte = tmp.wrapping_add(carry);
+                 self.stream.write_u8(byte)?;
+                 lzma_debug!("> byte: {:02x}", byte);
+                 tmp = 0xFF;
+-                self.cachesz -= 1;
+-                if self.cachesz == 0 {
+-                    break;
+-                }
+             }
+             self.cache = (self.low >> 24) as u8;
++            self.cache_size = 0;
+         }
+ 
+-        self.cachesz += 1;
++        self.cache_size += 1;
+         self.low = (self.low << 8) & 0xFFFF_FFFF;
+         Ok(())
+     }
+ 
++    /// If a normalization has deferred output, choose a bit that places the
++    /// entire coding interval on one side of the pending carry.
++    pub fn carry_resolving_bit(&self, prob: u16) -> Option<bool> {
++        if self.cache_size > 1 && self.low < CARRY && self.low + u64::from(self.range) > CARRY {
++            let split = self.low + u64::from(self.bound(prob));
++            Some(split > CARRY)
++        } else {
++            None
++        }
++    }
++
+     pub fn finish(&mut self) -> io::Result<()> {
+         for _ in 0..5 {
+-            self.write_low()?;
++            // Select the lower endpoint as the final code.
++            self.write_low(0)?;
+ 
+             lzma_debug!("$ {{ range: {:08x}, low: {:010x} }}", self.range, self.low);
+         }
+@@ -66,24 +81,28 @@ where
+                 self.range,
+                 self.low,
+                 self.cache,
+-                self.cachesz
++                self.cache_size
+             );
++            self.write_low(self.range)?;
+             self.range <<= 8;
+-            self.write_low()?;
+             lzma_debug!(
+                 "* {{ range: {:08x}, low: {:010x}, cache: {:02x}, {} }}",
+                 self.range,
+                 self.low,
+                 self.cache,
+-                self.cachesz
++                self.cache_size
+             );
+         }
+         lzma_trace!("  {{ range: {:08x}, low: {:010x} }}", self.range, self.low);
+         Ok(())
+     }
+ 
++    fn bound(&self, prob: u16) -> u32 {
++        (self.range >> 11) * u32::from(prob)
++    }
++
+     pub fn encode_bit(&mut self, prob: &mut u16, bit: bool) -> io::Result<()> {
+-        let bound: u32 = (self.range >> 11) * (*prob as u32);
++        let bound = self.bound(*prob);
+         lzma_trace!(
+             "  bound: {:08x}, prob: {:04x}, bit: {}",
+             bound,
+@@ -103,8 +122,18 @@ where
+         self.normalize()
+     }
+ 
+-    #[cfg(test)]
+-    fn encode_bit_tree(
++    pub fn encode_direct_bits(&mut self, num_bits: usize, value: u32) -> io::Result<()> {
++        for shift in (0..num_bits).rev() {
++            self.range >>= 1;
++            if (value >> shift) & 1 != 0 {
++                self.low += u64::from(self.range);
++            }
++            self.normalize()?;
++        }
++        Ok(())
++    }
++
++    pub fn encode_bit_tree(
+         &mut self,
+         num_bits: usize,
+         probs: &mut [u16],
+@@ -120,7 +149,6 @@ where
+         Ok(())
+     }
+ 
+-    #[cfg(test)]
+     pub fn encode_reverse_bit_tree(
+         &mut self,
+         num_bits: usize,
+@@ -174,24 +202,22 @@ impl BitTree {
+     }
+ }
+ 
+-#[cfg(test)]
+ pub struct LenEncoder {
+     choice: u16,
+     choice2: u16,
+-    low_coder: Vec<BitTree>,
+-    mid_coder: Vec<BitTree>,
+-    high_coder: BitTree,
++    low_coder: [[u16; 8]; 16],
++    mid_coder: [[u16; 8]; 16],
++    high_coder: [u16; 256],
+ }
+ 
+-#[cfg(test)]
+ impl LenEncoder {
+     pub fn new() -> Self {
+         LenEncoder {
+             choice: 0x400,
+             choice2: 0x400,
+-            low_coder: vec![BitTree::new(3); 16],
+-            mid_coder: vec![BitTree::new(3); 16],
+-            high_coder: BitTree::new(8),
++            low_coder: [[0x400; 8]; 16],
++            mid_coder: [[0x400; 8]; 16],
++            high_coder: [0x400; 256],
+         }
+     }
+ 
+@@ -204,16 +230,16 @@ impl LenEncoder {
+         let is_low: bool = value < 8;
+         rangecoder.encode_bit(&mut self.choice, !is_low)?;
+         if is_low {
+-            return self.low_coder[pos_state].encode(rangecoder, value);
++            return rangecoder.encode_bit_tree(3, &mut self.low_coder[pos_state], value);
+         }
+ 
+         let is_middle: bool = value < 16;
+         rangecoder.encode_bit(&mut self.choice2, !is_middle)?;
+         if is_middle {
+-            return self.mid_coder[pos_state].encode(rangecoder, value - 8);
++            return rangecoder.encode_bit_tree(3, &mut self.mid_coder[pos_state], value - 8);
+         }
+ 
+-        self.high_coder.encode(rangecoder, value - 16)
++        rangecoder.encode_bit_tree(8, &mut self.high_coder, value - 16)
+     }
+ }
+ 
+diff --git a/src/encode/util.rs b/src/encode/util.rs
+index 625bec1..3ced930 100644
+--- a/src/encode/util.rs
++++ b/src/encode/util.rs
+@@ -40,7 +40,7 @@ where
+     W: 'a + io::Write,
+ {
+     write: &'a mut W, // underlying writer
+-    count: usize,     // number of bytes written
++    count: u64,       // number of bytes written
+ }
+ 
+ impl<'a, W> CountWrite<'a, W>
+@@ -51,7 +51,7 @@ where
+         Self { write, count: 0 }
+     }
+ 
+-    pub fn count(&self) -> usize {
++    pub fn count(&self) -> u64 {
+         self.count
+     }
+ }
+@@ -61,8 +61,14 @@ where
+     W: io::Write,
+ {
+     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        if self.count.checked_add(buf.len() as u64).is_none() {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "output too large",
++            ));
++        }
+         let result = self.write.write(buf)?;
+-        self.count += result;
++        self.count += result as u64;
+         Ok(result)
+     }
+ 
+diff --git a/src/encode/xz.rs b/src/encode/xz.rs
+index 42bf9ef..3416be4 100644
+--- a/src/encode/xz.rs
++++ b/src/encode/xz.rs
+@@ -1,4 +1,3 @@
+-use crate::decode;
+ use crate::encode::{lzma2, util};
+ use crate::xz::crc::CRC32;
+ use crate::xz::{footer, header, CheckMethod, StreamFlags};
+@@ -43,7 +42,7 @@ where
+     Ok(())
+ }
+ 
+-fn write_footer<W>(output: &mut W, stream_flags: StreamFlags, index_size: usize) -> io::Result<()>
++fn write_footer<W>(output: &mut W, stream_flags: StreamFlags, index_size: u64) -> io::Result<()>
+ where
+     W: io::Write,
+ {
+@@ -64,7 +63,7 @@ where
+     Ok(())
+ }
+ 
+-fn write_block<R, W>(input: &mut R, output: &mut W) -> io::Result<(usize, usize)>
++fn write_block<R, W>(input: &mut R, output: &mut W) -> io::Result<(u64, u64)>
+ where
+     R: io::BufRead,
+     W: io::Write,
+@@ -84,8 +83,7 @@ where
+             digested.write_u8(filter_id)?;
+             let size_of_properties = 1;
+             digested.write_u8(size_of_properties)?;
+-            let properties = 22; // TODO
+-            digested.write_u8(properties)?;
++            digested.write_u8(lzma2::DICTIONARY_PROPERTY)?;
+             let padding = [0, 0, 0];
+             digested.write_all(&padding)?;
+         }
+@@ -93,9 +91,8 @@ where
+         count_output.write_u32::<LittleEndian>(crc32)?;
+ 
+         // Block
+-        let mut count_input = decode::util::CountBufRead::new(input);
+-        lzma2::encode_stream(&mut count_input, &mut count_output)?;
+-        (count_output.count(), count_input.count())
++        let unpacked_size = lzma2::encode_stream(input, &mut count_output)?;
++        (count_output.count(), unpacked_size)
+     };
+     lzma_info!(
+         "Unpadded size = {}, unpacked_size = {}",
+@@ -103,15 +100,14 @@ where
+         unpacked_size
+     );
+ 
+-    let padding_size = ((unpadded_size ^ 0x03) + 1) & 0x03;
+-    let padding = vec![0; padding_size];
+-    output.write_all(padding.as_slice())?;
++    let padding_size = (4 - unpadded_size % 4) % 4;
++    output.write_all(&[0; 3][..padding_size as usize])?;
+     // Checksum = None (cf. above)
+ 
+     Ok((unpadded_size, unpacked_size))
+ }
+ 
+-fn write_index<W>(output: &mut W, unpadded_size: usize, unpacked_size: usize) -> io::Result<usize>
++fn write_index<W>(output: &mut W, unpadded_size: u64, unpacked_size: u64) -> io::Result<u64>
+ where
+     W: io::Write,
+ {
+@@ -124,17 +120,14 @@ where
+         let num_records = 1;
+         write_multibyte(&mut digested, num_records)?;
+ 
+-        write_multibyte(&mut digested, unpadded_size as u64)?;
+-        write_multibyte(&mut digested, unpacked_size as u64)?;
++        write_multibyte(&mut digested, unpadded_size)?;
++        write_multibyte(&mut digested, unpacked_size)?;
+     }
+-
+-    // Padding
+-    let count = count_output.count();
+-    let padding_size = ((count ^ 0x03) + 1) & 0x03;
++    // Padding is included in the index CRC.
++    let padding_size = (4 - count_output.count() % 4) % 4;
+     {
+         let mut digested = util::CrcDigestWrite::new(&mut count_output, &mut digest);
+-        let padding = vec![0; padding_size];
+-        digested.write_all(padding.as_slice())?;
++        digested.write_all(&[0; 3][..padding_size as usize])?;
+     }
+ 
+     let crc32 = digest.finalize();
+@@ -147,6 +140,12 @@ fn write_multibyte<W>(output: &mut W, mut value: u64) -> io::Result<()>
+ where
+     W: io::Write,
+ {
++    if value > i64::MAX as u64 {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "value exceeds the XZ variable-length integer limit",
++        ));
++    }
+     loop {
+         let byte = (value & 0x7F) as u8;
+         value >>= 7;
+diff --git a/src/lib.rs b/src/lib.rs
+index f8bac25..548d2ba 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -72,8 +72,7 @@ pub fn lzma_compress_with_options<R: io::BufRead, W: io::Write>(
+     output: &mut W,
+     options: &compress::Options,
+ ) -> io::Result<()> {
+-    let encoder = encode::dumbencoder::Encoder::from_stream(output, options)?;
+-    encoder.process(input)
++    encode::lzma::encode_stream(input, output, options)
+ }
+ 
+ /// Decompress LZMA2 data with default [`Options`](decompress/struct.Options.html).
+@@ -89,7 +88,7 @@ pub fn lzma2_compress<R: io::BufRead, W: io::Write>(
+     input: &mut R,
+     output: &mut W,
+ ) -> io::Result<()> {
+-    encode::lzma2::encode_stream(input, output)
++    encode::lzma2::encode_stream(input, output).map(|_| ())
+ }
+ 
+ /// Decompress XZ data with default [`Options`](decompress/struct.Options.html).
+diff --git a/src/xz/mod.rs b/src/xz/mod.rs
+index aae2dd1..a74e2e5 100644
+--- a/src/xz/mod.rs
++++ b/src/xz/mod.rs
+@@ -43,9 +43,9 @@ impl StreamFlags {
+         W: io::Write,
+     {
+         // First byte is currently unused and hard-coded to null.
+-        writer
+-            .write(&[0x00, self.check_method as u8])
+-            .map_err(Into::into)
++        let flags = [0x00, self.check_method as u8];
++        writer.write_all(&flags)?;
++        Ok(flags.len())
+     }
+ }
+ 

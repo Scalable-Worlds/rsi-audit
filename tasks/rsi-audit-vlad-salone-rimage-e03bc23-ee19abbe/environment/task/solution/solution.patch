@@ -1,0 +1,2138 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index bf067bc..2316e12 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1524,14 +1524,17 @@ dependencies = [
+  "anyhow",
+  "clap",
+  "console",
++ "crc32fast",
+  "fast_image_resize",
+  "glob",
++ "image-webp",
+  "imagequant",
+  "indicatif",
+  "indicatif-log-bridge",
+  "indoc",
+  "lcms2",
+  "libavif",
++ "libwebp-sys",
+  "little_exif",
+  "log",
+  "mozjpeg",
+diff --git a/Cargo.toml b/Cargo.toml
+index c1f506b..463053a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -60,6 +60,8 @@ build-binary = [
+     "dep:console",
+     "dep:regex",
+     "dep:little_exif",
++    "dep:crc32fast",
++    "dep:libwebp-sys",
+     "icc",
+ ]
+ 
+@@ -85,7 +87,7 @@ mozjpeg = ["dep:mozjpeg"]
+ # Enables oxipng codec
+ oxipng = ["dep:oxipng"]
+ # Enables webp codec
+-webp = ["dep:webp"]
++webp = ["dep:webp", "dep:image-webp"]
+ # Enables avif codec
+ avif = ["dep:ravif", "dep:libavif", "dep:rgb"]
+ # Enables tiff codec
+@@ -107,6 +109,7 @@ oxipng = { version = "10.1.1", default-features = false, features = [
+     "zopfli",
+ ], optional = true }
+ webp = { version = "0.3", default-features = false, optional = true }
++image-webp = { version = "0.2.4", optional = true }
+ ravif = { version = "0.13.0", optional = true }
+ libavif = { version = "0.14.0", default-features = false, features = [
+     "codec-aom",
+@@ -126,6 +129,8 @@ zune-imageprocs = { version = "0.5.1", features = [
+     "exif",
+ ], optional = true }
+ little_exif = { version = "0.6.23", optional = true }
++crc32fast = { version = "1.5", optional = true }
++libwebp-sys = { version = "0.9.6", optional = true }
+ indicatif = { version = "0.18", features = ["rayon"], optional = true }
+ indicatif-log-bridge = { version = "0.2.3", optional = true }
+ console = { version = "0.16", optional = true }
+diff --git a/README.md b/README.md
+index 43f2565..869274c 100644
+--- a/README.md
++++ b/README.md
+@@ -271,12 +271,12 @@ For library usage check [Docs.rs](https://docs.rs/rimage/latest/rimage/)
+ | hdr          | zune-hdr      | zune-hdr                |                                                      |
+ | jpeg         | zune-jpeg     | mozjpeg or jpeg-encoder | Multifunctional when use mozjpeg encoder             |
+ | jpeg-xl      | jxl-oxide     | zune-jpegxl             | Lossless only, Static only                           |
+-| png          | zune-png      | oxipng or zune-png      | Static only, Multifunctional when use oxipng encoder |
++| png          | zune-png      | oxipng or zune-png      | APNG supported in the CLI                            |
+ | ppm          | zune-ppm      | zune-ppm                |                                                      |
+ | psd          | zune-psd      | ❌                      | Input only                                           |
+ | qoi          | zune-qoi      | zune-qoi                |                                                      |
+ | tiff         | tiff          | ❌                      | Input only                                           |
+-| webp         | webp          | webp                    | Static only                                          |
++| webp         | webp          | webp                    | Animation supported in the CLI                      |
+ 
+ ### List of supported preprocessing options
+ 
+diff --git a/src/cli.rs b/src/cli.rs
+index 97762bb..b4d405f 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -3,6 +3,7 @@ use indoc::indoc;
+ 
+ use self::codecs::Codecs;
+ 
++mod animation;
+ pub mod codecs;
+ pub mod common;
+ pub mod pipeline;
+@@ -23,13 +24,13 @@ List of supported codecs
+ | jpeg          | O     | O      |                 |
+ | jpeg_xl(jxl)  | O     | O      |                 |
+ | mozjpeg(moz)  | O     | O      |                 |
+-| oxipng(oxi)   | O     | O      | Static only     |
+-| png           | O     | O      | Static only     |
++| oxipng(oxi)   | O     | O      | APNG support    |
++| png           | O     | O      | APNG support    |
+ | ppm           | O     | O      |                 |
+ | psd           | O     | X      |                 |
+ | qoi           | O     | O      |                 |
+ | tiff          | O     | X      |                 |
+-| webp          | O     | O      | Static only     |
++| webp          | O     | O      | Animation       |
+ 
+ List of supported preprocessing options
+ - Resize
+diff --git a/src/cli/animation/apng.rs b/src/cli/animation/apng.rs
+new file mode 100644
+index 0000000..ddf29f2
+--- /dev/null
++++ b/src/cli/animation/apng.rs
+@@ -0,0 +1,603 @@
++use std::io::{Read, Seek};
++
++use zune_core::{
++    bytestream::{ZByteWriterTrait, ZCursor, ZWriter},
++    colorspace::ColorSpace,
++    options::DecoderOptions,
++    result::DecodingResult,
++};
++use zune_image::{
++    codecs::png::PngDecoder,
++    errors::ImageErrors,
++    frame::Frame,
++    image::Image,
++    traits::{DecoderTrait, EncoderTrait, ZuneInts},
++};
++
++use super::{Playback, Rect, decode_error, encode_error, still_image};
++
++pub(super) const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
++const MAX_PNG_INTEGER: u32 = i32::MAX as u32;
++
++pub(in crate::cli) fn validate_canvas((width, height): (usize, usize)) -> Result<(), ImageErrors> {
++    let range = 1..=MAX_PNG_INTEGER as usize;
++    if !range.contains(&width) || !range.contains(&height) {
++        return Err(encode_error(
++            "Animation canvas exceeds the PNG dimension limit",
++        ));
++    }
++    Ok(())
++}
++
++pub(super) fn has_animation(reader: &mut (impl Read + Seek)) -> Result<bool, ImageErrors> {
++    reader.seek_relative(SIGNATURE.len() as i64)?;
++    loop {
++        let mut header = [0; 8];
++        reader.read_exact(&mut header)?;
++        match &header[4..] {
++            b"acTL" => return Ok(true),
++            b"IDAT" | b"IEND" => return Ok(false),
++            _ => reader.seek_relative(i64::from(be32(&header)) + 4)?,
++        }
++    }
++}
++
++fn be32(bytes: &[u8]) -> u32 {
++    u32::from_be_bytes(bytes[..4].try_into().unwrap())
++}
++
++#[derive(Clone, Copy)]
++struct Chunk<'a> {
++    kind: &'a [u8; 4],
++    data: &'a [u8],
++    encoded: &'a [u8],
++}
++
++impl<'a> Chunk<'a> {
++    fn read(bytes: &mut &'a [u8]) -> Option<Self> {
++        let header = bytes.get(..8)?;
++        let len = be32(header);
++        if len > MAX_PNG_INTEGER {
++            return None;
++        }
++        let (encoded, rest) = bytes.split_at_checked(12 + len as usize)?;
++        *bytes = rest;
++        Some(Self {
++            kind: header[4..8].try_into().unwrap(),
++            data: &encoded[8..8 + len as usize],
++            encoded,
++        })
++    }
++
++    fn valid_crc(self) -> bool {
++        let end = self.encoded.len() - 4;
++        crc32fast::hash(&self.encoded[4..end]) == be32(&self.encoded[end..])
++    }
++}
++
++fn write_chunk<T: ZByteWriterTrait>(
++    writer: &mut ZWriter<T>,
++    kind: &[u8; 4],
++    parts: &[&[u8]],
++) -> Result<(), ImageErrors> {
++    let len: u64 = parts.iter().map(|part| part.len() as u64).sum();
++    if len > u64::from(MAX_PNG_INTEGER) {
++        return Err(encode_error("Animation chunk exceeds the PNG size limit"));
++    }
++
++    let mut crc = crc32fast::Hasher::new();
++    writer.write_all(&(len as u32).to_be_bytes())?;
++    writer.write_all(kind)?;
++    crc.update(kind);
++    for part in parts {
++        writer.write_all(part)?;
++        crc.update(part);
++    }
++    writer.write_all(&crc.finalize().to_be_bytes())?;
++    Ok(())
++}
++
++enum Dispose {
++    Keep,
++    Clear,
++    Previous,
++}
++
++struct SourceFrame<'a> {
++    rect: Rect,
++    delay: (usize, usize),
++    dispose: Dispose,
++    blend_over: bool,
++    data: Vec<&'a [u8]>,
++}
++
++impl SourceFrame<'_> {
++    fn new(data: &[u8; 26]) -> Result<Self, ImageErrors> {
++        let den = u16::from_be_bytes([data[22], data[23]]);
++        Ok(Self {
++            rect: Rect {
++                width: be32(&data[4..]) as usize,
++                height: be32(&data[8..]) as usize,
++                x: be32(&data[12..]) as usize,
++                y: be32(&data[16..]) as usize,
++            },
++            delay: (
++                u16::from_be_bytes([data[20], data[21]]).into(),
++                if den == 0 { 100 } else { den.into() },
++            ),
++            dispose: match data[24] {
++                0 => Dispose::Keep,
++                1 => Dispose::Clear,
++                2 => Dispose::Previous,
++                _ => return Err(decode_error("Invalid APNG disposal operation")),
++            },
++            blend_over: match data[25] {
++                0 => false,
++                1 => true,
++                _ => return Err(decode_error("Invalid APNG blend operation")),
++            },
++            data: Vec::new(),
++        })
++    }
++}
++
++struct Animation<'a> {
++    header: Chunk<'a>,
++    canvas: Rect,
++    plays: u32,
++    shared: Vec<Chunk<'a>>,
++    frames: Vec<SourceFrame<'a>>,
++}
++
++impl<'a> Animation<'a> {
++    fn read(data: &'a [u8]) -> Result<Self, ImageErrors> {
++        let mut bytes = data
++            .strip_prefix(SIGNATURE)
++            .ok_or_else(|| decode_error("Invalid PNG signature"))?;
++        let header = Chunk::read(&mut bytes)
++            .filter(|chunk| chunk.kind == b"IHDR" && chunk.data.len() == 13 && chunk.valid_crc())
++            .ok_or_else(|| decode_error("Invalid APNG image header"))?;
++        let canvas = Rect::full(be32(header.data) as usize, be32(&header.data[4..]) as usize);
++        validate_canvas((canvas.width, canvas.height))
++            .map_err(|_| decode_error("Invalid APNG canvas dimensions"))?;
++
++        let mut next_sequence = 0;
++        let mut control = None;
++        let mut shared = Vec::new();
++        let mut frames: Vec<SourceFrame> = Vec::new();
++        let mut seen_idat = false;
++        let mut default_is_frame = false;
++
++        loop {
++            let chunk = Chunk::read(&mut bytes)
++                .ok_or_else(|| decode_error("Truncated or invalid APNG chunk"))?;
++            if matches!(chunk.kind, b"acTL" | b"fcTL" | b"fdAT" | b"IDAT") && !chunk.valid_crc() {
++                return Err(decode_error("Invalid APNG chunk checksum"));
++            }
++            if matches!(chunk.kind, b"fcTL" | b"fdAT") {
++                if chunk.data.len() < 4
++                    || next_sequence > MAX_PNG_INTEGER
++                    || be32(chunk.data) != next_sequence
++                {
++                    return Err(decode_error("APNG chunks are out of sequence"));
++                }
++                next_sequence += 1;
++            }
++            match chunk.kind {
++                b"acTL" if chunk.data.len() == 8 && control.is_none() && !seen_idat => {
++                    control = Some((be32(chunk.data), be32(&chunk.data[4..])));
++                }
++                b"acTL" => return Err(decode_error("Invalid APNG animation control")),
++                b"fcTL" => {
++                    let data = chunk
++                        .data
++                        .try_into()
++                        .map_err(|_| decode_error("Invalid APNG frame control"))?;
++                    let frame = SourceFrame::new(data)?;
++                    if !frame.rect.fits(canvas.width, canvas.height)
++                        || (!seen_idat && (!frames.is_empty() || frame.rect != canvas))
++                    {
++                        return Err(decode_error("Invalid APNG frame rectangle"));
++                    }
++                    frames.push(frame);
++                }
++                b"IDAT" => {
++                    if !seen_idat {
++                        default_is_frame = !frames.is_empty();
++                        seen_idat = true;
++                    }
++                    if default_is_frame && frames.len() == 1 {
++                        frames[0].data.push(chunk.data);
++                    }
++                }
++                b"fdAT" if seen_idat && frames.len() > usize::from(default_is_frame) => {
++                    frames.last_mut().unwrap().data.push(&chunk.data[4..]);
++                }
++                b"fdAT" => return Err(decode_error("APNG frame data has no frame control")),
++                b"PLTE" | b"tRNS" | b"iCCP" | b"gAMA" | b"eXIf" => shared.push(chunk),
++                b"IEND" => break,
++                _ => {}
++            }
++        }
++
++        let (count, plays) =
++            control.ok_or_else(|| decode_error("Missing APNG animation control"))?;
++        if !seen_idat
++            || count == 0
++            || count as usize != frames.len()
++            || frames.iter().any(|frame| frame.data.is_empty())
++        {
++            return Err(decode_error(
++                "Invalid APNG frame count or missing frame data",
++            ));
++        }
++        Ok(Self {
++            header,
++            canvas,
++            plays,
++            shared,
++            frames,
++        })
++    }
++}
++
++pub(super) fn decode(bytes: &[u8]) -> Result<(Image, Playback), ImageErrors> {
++    let animation = Animation::read(bytes)?;
++    let (width, height) = (animation.canvas.width, animation.canvas.height);
++    let options = DecoderOptions::default()
++        .set_max_width(width)
++        .set_max_height(height);
++
++    let mut header: [u8; 13] = animation.header.data.try_into().unwrap();
++    let transparent16 = transparent_key_16(&animation.shared, &header)?;
++    let shared = animation
++        .shared
++        .iter()
++        .filter(|chunk| chunk.kind != b"tRNS" || transparent16.is_none());
++
++    // Use the still PNG decoder for shared color information and for each frame's
++    // pixels. Each rectangle is a PNG raster with its own compressed data stream.
++    let mut png = SIGNATURE.to_vec();
++    png.extend_from_slice(animation.header.encoded);
++    for chunk in shared.clone() {
++        png.extend_from_slice(chunk.encoded);
++    }
++    write_chunk(&mut ZWriter::new(&mut png), b"IEND", &[])?;
++    let mut metadata = PngDecoder::new_with_options(ZCursor::new(&png), options)
++        .read_headers()?
++        .ok_or_else(|| decode_error("Missing APNG image metadata"))?;
++    let source = metadata.colorspace();
++    let colorspace = match source {
++        ColorSpace::Luma | ColorSpace::LumaA => ColorSpace::LumaA,
++        _ => ColorSpace::RGBA,
++    };
++    metadata.set_colorspace(colorspace);
++    let exif = animation
++        .shared
++        .iter()
++        .find(|chunk| chunk.kind == b"eXIf")
++        .map(|chunk| chunk.data.to_vec());
++    let canvas_len = width
++        .checked_mul(height)
++        .and_then(|pixels| pixels.checked_mul(colorspace.num_components()))
++        .ok_or_else(|| decode_error("APNG canvas size overflows"))?;
++
++    let mut canvas8 = Vec::new();
++    let mut canvas16 = Vec::new();
++    let mut frames = Vec::with_capacity(animation.frames.len());
++    for frame in animation.frames {
++        header[..4].copy_from_slice(&(frame.rect.width as u32).to_be_bytes());
++        header[4..8].copy_from_slice(&(frame.rect.height as u32).to_be_bytes());
++        png.clear();
++        let mut writer = ZWriter::new(&mut png);
++        writer.write_all(SIGNATURE)?;
++        write_chunk(&mut writer, b"IHDR", &[&header])?;
++        for chunk in shared.clone() {
++            if matches!(chunk.kind, b"PLTE" | b"tRNS") {
++                writer.write_all(chunk.encoded)?;
++            }
++        }
++        for data in &frame.data {
++            write_chunk(&mut writer, b"IDAT", &[data])?;
++        }
++        write_chunk(&mut writer, b"IEND", &[])?;
++
++        let pixels = PngDecoder::new_with_options(ZCursor::new(&png), options).decode()?;
++        let (num, den) = frame.delay;
++        let composited = match pixels {
++            DecodingResult::U8(pixels) => composite(
++                &mut canvas8,
++                canvas_len,
++                width,
++                colorspace,
++                &frame,
++                Raster {
++                    samples: &pixels,
++                    components: source.num_components(),
++                    transparent: None,
++                },
++                |canvas| Frame::from_u8(canvas, colorspace, num, den),
++            )?,
++            DecodingResult::U16(pixels) => composite(
++                &mut canvas16,
++                canvas_len,
++                width,
++                colorspace,
++                &frame,
++                Raster {
++                    samples: &pixels,
++                    components: source.num_components(),
++                    transparent: transparent16.as_deref(),
++                },
++                |canvas| Frame::from_u16(canvas, colorspace, num, den),
++            )?,
++            _ => return Err(decode_error("Unsupported APNG frame bit depth")),
++        };
++        frames.push(composited);
++    }
++
++    let mut image = Image::new_frames(frames, metadata.depth(), width, height, colorspace);
++    *image.metadata_mut() = metadata;
++    Ok((
++        image,
++        Playback {
++            plays: animation.plays,
++            exif,
++        },
++    ))
++}
++
++fn transparent_key_16(
++    chunks: &[Chunk<'_>],
++    header: &[u8; 13],
++) -> Result<Option<Vec<u16>>, ImageErrors> {
++    if header[8] != 16 {
++        return Ok(None);
++    }
++    let Some(chunk) = chunks.iter().find(|chunk| chunk.kind == b"tRNS") else {
++        return Ok(None);
++    };
++    if !matches!((header[9], chunk.data.len()), (0, 2) | (2, 6)) {
++        return Err(decode_error("Invalid 16-bit PNG transparency key"));
++    }
++    // The still decoder compares the 16-bit key in native byte order against
++    // the big-endian scanlines. Compare the decoded sample values instead.
++    Ok(Some(
++        chunk
++            .data
++            .as_chunks::<2>()
++            .0
++            .iter()
++            .copied()
++            .map(u16::from_be_bytes)
++            .collect(),
++    ))
++}
++
++struct Raster<'a, T> {
++    samples: &'a [T],
++    components: usize,
++    transparent: Option<&'a [T]>,
++}
++
++fn composite<T>(
++    canvas: &mut Vec<T>,
++    canvas_len: usize,
++    width: usize,
++    colorspace: ColorSpace,
++    frame: &SourceFrame,
++    raster: Raster<'_, T>,
++    make_frame: impl FnOnce(&[T]) -> Frame,
++) -> Result<Frame, ImageErrors>
++where
++    T: Default + Copy + PartialEq + ZuneInts<T> + Into<u64> + TryFrom<u64>,
++{
++    if canvas.is_empty() {
++        canvas
++            .try_reserve_exact(canvas_len)
++            .map_err(|_| decode_error("Cannot allocate APNG canvas"))?;
++        canvas.resize(canvas_len, T::default());
++    }
++    let components = colorspace.num_components();
++    let stride = frame.rect.width * components;
++    let source_stride = frame.rect.width * raster.components;
++    if raster.samples.len() != source_stride * frame.rect.height {
++        return Err(decode_error("APNG frame size does not match its rectangle"));
++    }
++
++    let mut previous = Vec::new();
++    let rows = frame.rect.rows_mut(canvas, width, components);
++    for (dest, src) in rows.zip(raster.samples.chunks_exact(source_stride)) {
++        if matches!(frame.dispose, Dispose::Previous) {
++            previous.extend_from_slice(dest);
++        }
++        if raster.components != components {
++            for (dest, src) in dest
++                .chunks_exact_mut(components)
++                .zip(src.chunks_exact(raster.components))
++            {
++                let is_transparent = raster.transparent == Some(src);
++                if !is_transparent || !frame.blend_over {
++                    dest[..raster.components].copy_from_slice(src);
++                    dest[raster.components] = if is_transparent {
++                        T::default()
++                    } else {
++                        T::max_value()
++                    };
++                }
++            }
++        } else if frame.blend_over {
++            for (dest, src) in dest
++                .chunks_exact_mut(components)
++                .zip(src.chunks_exact(components))
++            {
++                blend_over(dest, src);
++            }
++        } else {
++            dest.copy_from_slice(src);
++        }
++    }
++
++    let composited = make_frame(canvas);
++    match frame.dispose {
++        Dispose::Keep => {}
++        Dispose::Clear => {
++            for row in frame.rect.rows_mut(canvas, width, components) {
++                row.fill(T::default());
++            }
++        }
++        Dispose::Previous => {
++            for (row, saved) in frame
++                .rect
++                .rows_mut(canvas, width, components)
++                .zip(previous.chunks_exact(stride))
++            {
++                row.copy_from_slice(saved);
++            }
++        }
++    }
++    Ok(composited)
++}
++
++fn blend_over<T>(dest: &mut [T], src: &[T])
++where
++    T: Copy + ZuneInts<T> + Into<u64> + TryFrom<u64>,
++{
++    let alpha = src.len() - 1;
++    let max = T::max_value().into();
++    let src_alpha = src[alpha].into();
++    if src_alpha == 0 {
++        return;
++    }
++    let src_weight = src_alpha * max;
++    let dest_weight = dest[alpha].into() * (max - src_alpha);
++    let weight = src_weight + dest_weight;
++    for component in 0..alpha {
++        let sample = src[component].into() * src_weight + dest[component].into() * dest_weight;
++        dest[component] = T::try_from((sample + weight / 2) / weight).ok().unwrap();
++    }
++    dest[alpha] = T::try_from((weight + max / 2) / max).ok().unwrap();
++}
++
++pub(in crate::cli) fn encode<T: ZByteWriterTrait>(
++    image: &Image,
++    playback: &Playback,
++    encoder: &mut impl EncoderTrait,
++    sink: T,
++) -> Result<usize, ImageErrors> {
++    let (width, height) = image.dimensions();
++    validate_canvas((width, height))?;
++    let frames = image.frames_ref();
++    if frames.len() > MAX_PNG_INTEGER as usize || playback.plays > MAX_PNG_INTEGER {
++        return Err(encode_error(
++            "Frame count or play count exceeds the APNG limit",
++        ));
++    }
++    let delays = frames
++        .iter()
++        .map(png_delay)
++        .collect::<Result<Vec<_>, _>>()?;
++
++    let mut writer = ZWriter::new(sink);
++    writer.write_all(SIGNATURE)?;
++    let mut sequence = 0;
++    let mut header = [0; 13];
++    let mut png = Vec::new();
++    for (index, (frame, (num, den))) in frames.iter().zip(delays).enumerate() {
++        let mut still = still_image(image, frame);
++        if index == 0
++            && let Some(icc) = image.metadata().icc_chunk()
++        {
++            still.metadata_mut().set_icc_chunk(icc.clone());
++        }
++        png.clear();
++        encoder.encode(&still, &mut png)?;
++        let mut bytes = png
++            .strip_prefix(SIGNATURE)
++            .ok_or_else(|| encode_error("Expected a PNG frame"))?;
++        let ihdr = Chunk::read(&mut bytes)
++            .filter(|chunk| chunk.kind == b"IHDR" && chunk.data.len() == header.len())
++            .ok_or_else(|| encode_error("Missing PNG frame header"))?;
++        if index == 0 {
++            header.copy_from_slice(ihdr.data);
++            writer.write_all(ihdr.encoded)?;
++            write_chunk(
++                &mut writer,
++                b"acTL",
++                &[
++                    &(frames.len() as u32).to_be_bytes(),
++                    &playback.plays.to_be_bytes(),
++                ],
++            )?;
++            if let Some(exif) = &playback.exif {
++                write_chunk(&mut writer, b"eXIf", &[exif])?;
++            }
++        } else if ihdr.data != header {
++            return Err(encode_error("APNG frames must share one PNG image format"));
++        }
++
++        // The frame replaces the full canvas, so both frame operations are zero.
++        let mut control = [0; 26];
++        control[..4].copy_from_slice(&next_sequence(&mut sequence)?);
++        control[4..8].copy_from_slice(&(width as u32).to_be_bytes());
++        control[8..12].copy_from_slice(&(height as u32).to_be_bytes());
++        control[20..22].copy_from_slice(&num.to_be_bytes());
++        control[22..24].copy_from_slice(&den.to_be_bytes());
++
++        let mut wrote_control = false;
++        while let Some(chunk) = Chunk::read(&mut bytes) {
++            match chunk.kind {
++                b"IEND" => break,
++                b"IDAT" => {
++                    if !wrote_control {
++                        write_chunk(&mut writer, b"fcTL", &[&control])?;
++                        wrote_control = true;
++                    }
++                    if index == 0 {
++                        writer.write_all(chunk.encoded)?;
++                    } else {
++                        for part in chunk.data.chunks(MAX_PNG_INTEGER as usize - 4) {
++                            write_chunk(
++                                &mut writer,
++                                b"fdAT",
++                                &[&next_sequence(&mut sequence)?, part],
++                            )?;
++                        }
++                    }
++                }
++                _ if index == 0 => writer.write_all(chunk.encoded)?,
++                _ => {}
++            }
++        }
++        if !wrote_control {
++            return Err(encode_error("Missing PNG frame data"));
++        }
++    }
++    write_chunk(&mut writer, b"IEND", &[])?;
++    Ok(writer.bytes_written())
++}
++
++fn next_sequence(sequence: &mut u32) -> Result<[u8; 4], ImageErrors> {
++    if *sequence > MAX_PNG_INTEGER {
++        return Err(encode_error("APNG sequence number exceeds the PNG limit"));
++    }
++    let number = sequence.to_be_bytes();
++    *sequence += 1;
++    Ok(number)
++}
++
++fn png_delay(frame: &Frame) -> Result<(u16, u16), ImageErrors> {
++    let (num, den) = (frame.numerator(), frame.denominator());
++    if den == 0 {
++        return Err(encode_error("Animation delay has a zero denominator"));
++    }
++    let (mut gcd, mut remainder) = (num, den);
++    while remainder != 0 {
++        (gcd, remainder) = (remainder, gcd % remainder);
++    }
++    let error = || encode_error("Frame delay cannot be represented exactly in APNG");
++    Ok((
++        u16::try_from(num / gcd).map_err(|_| error())?,
++        u16::try_from(den / gcd).map_err(|_| error())?,
++    ))
++}
+diff --git a/src/cli/animation/mod.rs b/src/cli/animation/mod.rs
+new file mode 100644
+index 0000000..b487bb5
+--- /dev/null
++++ b/src/cli/animation/mod.rs
+@@ -0,0 +1,99 @@
++use std::io::{BufRead, Seek};
++
++use zune_image::{
++    errors::{ImageErrors, ImgEncodeErrors},
++    frame::Frame,
++    image::Image,
++};
++
++pub(super) mod apng;
++pub(super) mod webp;
++
++pub(crate) struct Playback {
++    pub plays: u32,
++    pub exif: Option<Vec<u8>>,
++}
++
++pub(super) fn decode(
++    reader: &mut (impl BufRead + Seek),
++) -> Result<Option<(Image, Playback)>, ImageErrors> {
++    let header = reader.fill_buf()?;
++    let webp = header.starts_with(b"RIFF")
++        && header.get(8..16) == Some(b"WEBPVP8X")
++        && header.get(20).is_some_and(|flags| flags & 2 != 0);
++    let apng = header.starts_with(apng::SIGNATURE) && apng::has_animation(reader)?;
++    reader.rewind()?;
++    if !webp && !apng {
++        return Ok(None);
++    }
++
++    let mut data = Vec::new();
++    reader.read_to_end(&mut data)?;
++    if webp {
++        webp::decode(&mut data).map(Some)
++    } else {
++        apng::decode(&data).map(Some)
++    }
++}
++
++fn decode_error(message: &str) -> ImageErrors {
++    ImageErrors::ImageDecodeErrors(message.to_owned())
++}
++
++fn encode_error(message: &'static str) -> ImageErrors {
++    ImgEncodeErrors::GenericStatic(message).into()
++}
++
++fn still_image(image: &Image, frame: &Frame) -> Image {
++    let (width, height) = image.dimensions();
++    Image::new_frames(
++        vec![frame.clone()],
++        image.depth(),
++        width,
++        height,
++        image.colorspace(),
++    )
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++struct Rect {
++    x: usize,
++    y: usize,
++    width: usize,
++    height: usize,
++}
++
++impl Rect {
++    fn full(width: usize, height: usize) -> Self {
++        Self {
++            x: 0,
++            y: 0,
++            width,
++            height,
++        }
++    }
++
++    fn fits(self, width: usize, height: usize) -> bool {
++        self.width > 0
++            && self.height > 0
++            && self.x <= width
++            && self.y <= height
++            && self.width <= width - self.x
++            && self.height <= height - self.y
++    }
++
++    fn rows_mut<T>(
++        self,
++        canvas: &mut [T],
++        width: usize,
++        components: usize,
++    ) -> impl Iterator<Item = &mut [T]> {
++        let start = self.x * components;
++        let end = start + self.width * components;
++        canvas
++            .chunks_exact_mut(width * components)
++            .skip(self.y)
++            .take(self.height)
++            .map(move |row| &mut row[start..end])
++    }
++}
+diff --git a/src/cli/animation/webp.rs b/src/cli/animation/webp.rs
+new file mode 100644
+index 0000000..1f8a557
+--- /dev/null
++++ b/src/cli/animation/webp.rs
+@@ -0,0 +1,134 @@
++use std::{
++    ptr::{self, NonNull},
++    slice,
++};
++
++use libwebp_sys::{
++    WebPAnimDecoder, WebPAnimDecoderDelete, WebPAnimDecoderGetInfo, WebPAnimDecoderGetNext,
++    WebPAnimDecoderNew, WebPAnimInfo, WebPData,
++};
++use zune_core::{bit_depth::BitDepth, colorspace::ColorSpace};
++use zune_image::{errors::ImageErrors, frame::Frame, image::Image};
++
++use super::{Playback, decode_error};
++
++#[cfg(feature = "webp")]
++mod crop;
++#[cfg(feature = "webp")]
++mod encoder;
++#[cfg(feature = "webp")]
++pub(in crate::cli) use encoder::{encode, validate_canvas};
++
++struct Decoder(NonNull<WebPAnimDecoder>);
++
++impl Drop for Decoder {
++    fn drop(&mut self) {
++        // SAFETY: This handle owns the decoder.
++        unsafe { WebPAnimDecoderDelete(self.0.as_ptr()) };
++    }
++}
++
++pub(super) fn decode(bytes: &mut [u8]) -> Result<(Image, Playback), ImageErrors> {
++    let WebPChunks { delays, icc, exif } = WebPChunks::read(bytes)?;
++    let data = WebPData {
++        bytes: bytes.as_ptr(),
++        size: bytes.len(),
++    };
++    // SAFETY: bytes lives until after the decoder is freed. Null options select RGBA output.
++    let decoder = NonNull::new(unsafe { WebPAnimDecoderNew(&data, ptr::null()) })
++        .map(Decoder)
++        .ok_or_else(|| decode_error("Cannot open animated WebP"))?;
++    let mut info = WebPAnimInfo::default();
++    // SAFETY: The decoder is live, and info is writable.
++    if unsafe { WebPAnimDecoderGetInfo(decoder.0.as_ptr(), &mut info) } == 0
++        || info.frame_count as usize != delays.len()
++        || delays.is_empty()
++    {
++        return Err(decode_error("Invalid WebP animation frame count"));
++    }
++    let (width, height) = (info.canvas_width as usize, info.canvas_height as usize);
++    let len = width
++        .checked_mul(height)
++        .and_then(|pixels| pixels.checked_mul(4))
++        .filter(|&len| len <= isize::MAX as usize)
++        .ok_or_else(|| decode_error("WebP canvas size overflows"))?;
++
++    let mut frames = Vec::with_capacity(delays.len());
++    for delay in delays {
++        let mut pixels = ptr::null_mut();
++        let mut timestamp = 0;
++        // SAFETY: The decoder and both output addresses are valid.
++        if unsafe { WebPAnimDecoderGetNext(decoder.0.as_ptr(), &mut pixels, &mut timestamp) } == 0 {
++            return Err(decode_error("Cannot decode WebP animation frame"));
++        }
++        // SAFETY: On success the decoder returns a readable canvas until the next call.
++        let canvas = unsafe { slice::from_raw_parts(pixels, len) };
++        frames.push(Frame::from_u8(
++            canvas,
++            ColorSpace::RGBA,
++            delay as usize,
++            1000,
++        ));
++    }
++
++    let mut image = Image::new_frames(frames, BitDepth::Eight, width, height, ColorSpace::RGBA);
++    if let Some(icc) = icc {
++        image.metadata_mut().set_icc_chunk(icc);
++    }
++    #[cfg(feature = "metadata")]
++    if let Some(exif) = &exif {
++        image.metadata_mut().parse_raw_exif(exif);
++    }
++    Ok((
++        image,
++        Playback {
++            plays: info.loop_count,
++            exif,
++        },
++    ))
++}
++
++struct WebPChunks {
++    delays: Vec<u32>,
++    icc: Option<Vec<u8>>,
++    exif: Option<Vec<u8>>,
++}
++
++impl WebPChunks {
++    fn read(bytes: &mut [u8]) -> Result<Self, ImageErrors> {
++        let mut chunks = Self {
++            delays: Vec::new(),
++            icc: None,
++            exif: None,
++        };
++        let invalid = || decode_error("Invalid animated WebP chunk size");
++        let size = u32::from_le_bytes(bytes.get(4..8).ok_or_else(invalid)?.try_into().unwrap());
++        let end = (size as usize).checked_add(8).ok_or_else(invalid)?;
++        let mut riff = bytes.get_mut(12..end).ok_or_else(invalid)?;
++        while !riff.is_empty() {
++            let (header, rest) = riff.split_at_mut_checked(8).ok_or_else(invalid)?;
++            let len = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
++            let padded = len.checked_add(len % 2).ok_or_else(invalid)?;
++            let (data, remaining) = rest.split_at_mut_checked(padded).ok_or_else(invalid)?;
++            riff = remaining;
++            let data = &mut data[..len];
++            match &header[..4] {
++                b"ANMF" => {
++                    let delay = data.get_mut(12..15).ok_or_else(invalid)?;
++                    chunks
++                        .delays
++                        .push(u32::from_le_bytes([delay[0], delay[1], delay[2], 0]));
++                    // Playback uses the stored delays above. Give the compositor zero
++                    // durations so its signed cumulative timestamp cannot overflow.
++                    delay.fill(0);
++                }
++                b"ICCP" => chunks.icc = Some(data.to_vec()),
++                b"EXIF" => {
++                    chunks.exif = Some(data.strip_prefix(b"Exif\0\0").unwrap_or(data).to_vec())
++                }
++                _ => {}
++            }
++        }
++        Ok(chunks)
++    }
++}
+diff --git a/src/cli/animation/webp/crop.rs b/src/cli/animation/webp/crop.rs
+new file mode 100644
+index 0000000..2107573
+--- /dev/null
++++ b/src/cli/animation/webp/crop.rs
+@@ -0,0 +1,243 @@
++use std::collections::HashSet;
++
++use super::super::Rect;
++
++const TRANSPARENT: [u8; 4] = [0; 4];
++
++#[derive(Clone, Copy)]
++pub(super) struct Update {
++    pub rect: Option<Rect>,
++    pub clear: bool,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Reason {
++    Changed,
++    Erase,
++    Restore,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct Write {
++    x: usize,
++    y: usize,
++    reason: Reason,
++}
++
++// Keep a witness for each edge so a rectangle that is too large can be traced
++// back to the pixels that have to be handled by another frame's disposal.
++#[derive(Clone, Copy)]
++struct Bounds([Write; 4]);
++
++impl Bounds {
++    fn include(bounds: &mut Option<Self>, pixel: Write) {
++        let [left, right, top, bottom] = &mut bounds.get_or_insert(Self([pixel; 4])).0;
++        if pixel.x < left.x {
++            *left = pixel;
++        }
++        if pixel.x > right.x {
++            *right = pixel;
++        }
++        if pixel.y < top.y {
++            *top = pixel;
++        }
++        if pixel.y > bottom.y {
++            *bottom = pixel;
++        }
++    }
++
++    fn for_rect(rect: Rect) -> Self {
++        let start = Write {
++            x: rect.x,
++            y: rect.y,
++            reason: Reason::Changed,
++        };
++        let end = Write {
++            x: rect.x + rect.width - 1,
++            y: rect.y + rect.height - 1,
++            reason: Reason::Changed,
++        };
++        Self([start, end, start, end])
++    }
++
++    fn rect(self) -> Rect {
++        let [left, right, top, bottom] = self.0;
++        // ANMF stores offsets in units of two pixels.
++        let x = left.x & !1;
++        let y = top.y & !1;
++        Rect {
++            x,
++            y,
++            width: right.x + 1 - x,
++            height: bottom.y + 1 - y,
++        }
++    }
++
++    fn conflict(self, limit: usize) -> Option<[Write; 2]> {
++        let rect = self.rect();
++        let [left, right, top, bottom] = self.0;
++        if rect.width > limit {
++            Some([left, right])
++        } else if rect.height > limit {
++            Some([top, bottom])
++        } else {
++            None
++        }
++    }
++}
++
++/// Find one replacement rectangle per displayed frame. Outside that rectangle,
++/// the only possible change is a clear from the preceding frame's disposal.
++pub(super) fn plan(frames: &[Vec<u8>], width: usize, limit: usize) -> Option<Vec<Update>> {
++    // Start with no disposal. Each search state records the pixels that must
++    // be covered by a disposal if the ordinary differences do not fit.
++    let mut pending = vec![vec![None; frames.len()]];
++    let mut seen = HashSet::new();
++    let mut erased = vec![None; frames.len()];
++    while let Some(clears) = pending.pop() {
++        let mut bounds: Vec<Option<Bounds>> = Vec::with_capacity(frames.len());
++        for (index, frame) in frames.iter().enumerate() {
++            let previous = index.checked_sub(1);
++            let prior_pixels = previous.map(|i| frames[i].as_chunks::<4>().0);
++            let disposed = previous
++                .filter(|&i| clears[i].is_some())
++                .and_then(|i| bounds[i].map(Bounds::rect));
++            let required = find_bounds(frame, prior_pixels, disposed, clears[index], width);
++            if let Some(conflict) = required.and_then(|bounds| bounds.conflict(limit)) {
++                for (frame, pixel) in disposal_choices(&bounds, conflict) {
++                    let mut extra = clears[frame].map(Bounds::for_rect);
++                    Bounds::include(&mut extra, pixel);
++                    let extra = extra.unwrap().rect();
++                    if extra.width > limit || extra.height > limit {
++                        continue;
++                    }
++                    let mut next = clears.clone();
++                    next[frame] = Some(extra);
++                    if seen.insert(next.clone()) {
++                        pending.push(next);
++                    }
++
++                    // Try all erasures at once for moving regions with long edges.
++                    // The smaller constraint remains available if that fails.
++                    let all = *erased[frame].get_or_insert_with(|| {
++                        erased_bounds(&frames[frame], &frames[frame + 1], width)
++                    });
++                    let all = merge(extra, all);
++                    if all.width <= limit && all.height <= limit && all != extra {
++                        let mut next = clears.clone();
++                        next[frame] = Some(all);
++                        if seen.insert(next.clone()) {
++                            pending.push(next);
++                        }
++                    }
++                }
++                break;
++            }
++            bounds.push(required);
++        }
++        if bounds.len() == frames.len() {
++            return Some(
++                bounds
++                    .into_iter()
++                    .zip(clears)
++                    .map(|(bounds, clear)| Update {
++                        rect: bounds.map(Bounds::rect),
++                        clear: clear.is_some(),
++                    })
++                    .collect(),
++            );
++        }
++    }
++    None
++}
++
++fn find_bounds(
++    frame: &[u8],
++    previous: Option<&[[u8; 4]]>,
++    disposed: Option<Rect>,
++    clear: Option<Rect>,
++    width: usize,
++) -> Option<Bounds> {
++    let mut bounds = clear.map(Bounds::for_rect);
++    for (index, &target) in frame.as_chunks::<4>().0.iter().enumerate() {
++        let old = previous.map_or(TRANSPARENT, |pixels| pixels[index]);
++        if target == old && (disposed.is_none() || target == TRANSPARENT) {
++            continue;
++        }
++        let (x, y) = (index % width, index / width);
++        let cleared = disposed
++            .is_some_and(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height);
++        if target == if cleared { TRANSPARENT } else { old } {
++            continue;
++        }
++        let reason = if target == TRANSPARENT {
++            Reason::Erase
++        } else if target == old {
++            Reason::Restore
++        } else {
++            Reason::Changed
++        };
++        Bounds::include(&mut bounds, Write { x, y, reason });
++    }
++    bounds
++}
++
++fn disposal_choices(prefix: &[Option<Bounds>], conflict: [Write; 2]) -> Vec<(usize, Write)> {
++    // At least one conflicting write has to go away. An erasure can be done by
++    // the preceding disposal. A restore can only go away if that disposal no
++    // longer covers the pixel, which requires removing one of its edge writes.
++    let mut choices = Vec::new();
++    let mut frame = prefix.len();
++    let mut witnesses = conflict.as_slice();
++    loop {
++        let mut shrink_previous = false;
++        for &pixel in witnesses {
++            match pixel.reason {
++                Reason::Changed => {}
++                Reason::Erase => {
++                    let choice = (frame - 1, pixel);
++                    if !choices.contains(&choice) {
++                        choices.push(choice);
++                    }
++                }
++                Reason::Restore => shrink_previous = true,
++            }
++        }
++        if !shrink_previous {
++            break;
++        }
++        frame -= 1;
++        witnesses = &prefix[frame].as_ref().unwrap().0;
++    }
++    choices
++}
++
++fn erased_bounds(before: &[u8], after: &[u8], width: usize) -> Rect {
++    let mut bounds = None;
++    let (before, after) = (before.as_chunks::<4>().0, after.as_chunks::<4>().0);
++    for (i, (&old, &new)) in before.iter().zip(after).enumerate() {
++        if old != TRANSPARENT && new == TRANSPARENT {
++            Bounds::include(
++                &mut bounds,
++                Write {
++                    x: i % width,
++                    y: i / width,
++                    reason: Reason::Erase,
++                },
++            );
++        }
++    }
++    // Called only for a frame with a witnessed erasure.
++    bounds.unwrap().rect()
++}
++
++fn merge(a: Rect, b: Rect) -> Rect {
++    let x = a.x.min(b.x);
++    let y = a.y.min(b.y);
++    Rect {
++        x,
++        y,
++        width: (a.x + a.width).max(b.x + b.width) - x,
++        height: (a.y + a.height).max(b.y + b.height) - y,
++    }
++}
+diff --git a/src/cli/animation/webp/encoder.rs b/src/cli/animation/webp/encoder.rs
+new file mode 100644
+index 0000000..271fce1
+--- /dev/null
++++ b/src/cli/animation/webp/encoder.rs
+@@ -0,0 +1,397 @@
++use std::{ptr::NonNull, slice};
++
++use libwebp_sys::{
++    WEBP_MAX_DIMENSION, WebPChunkId, WebPData, WebPDataClear, WebPDecodeRGBAInto, WebPMux,
++    WebPMuxAnimBlend, WebPMuxAnimDispose, WebPMuxAnimParams, WebPMuxAssemble, WebPMuxDelete,
++    WebPMuxError, WebPMuxFrameInfo, WebPMuxNew, WebPMuxPushFrame, WebPMuxSetAnimationParams,
++    WebPMuxSetCanvasSize, WebPMuxSetChunk,
++};
++use rimage::codecs::webp::WebPOptions;
++use zune_core::{bit_depth::BitDepth, bytestream::ZByteWriterTrait, colorspace::ColorSpace};
++use zune_image::{
++    core_filters::{colorspace::ColorspaceConv, depth::Depth},
++    errors::{ImageErrors, ImgEncodeErrors},
++    frame::Frame,
++    image::Image,
++    traits::OperationsTrait,
++};
++
++use super::{
++    super::{Playback, Rect, encode_error, still_image},
++    crop::{self, Update},
++};
++
++const MAX_CANVAS_DIMENSION: usize = 1 << 24;
++const VP8_MAX_DIMENSION: usize = WEBP_MAX_DIMENSION as usize;
++const VP8L_MAX_DIMENSION: usize = 1 << 14;
++const MAX_FILE_SIZE: u64 = u32::MAX as u64 - 1;
++
++pub(in crate::cli) fn validate_canvas((width, height): (usize, usize)) -> Result<(), ImageErrors> {
++    let range = 1..=MAX_CANVAS_DIMENSION;
++    if !range.contains(&width)
++        || !range.contains(&height)
++        || width as u64 * height as u64 > u32::MAX.into()
++    {
++        return Err(encode_error(
++            "Animation canvas exceeds the WebP canvas limit",
++        ));
++    }
++    Ok(())
++}
++
++pub(in crate::cli) fn encode<T: ZByteWriterTrait>(
++    image: &Image,
++    playback: &Playback,
++    options: &WebPOptions,
++    sink: T,
++) -> Result<usize, ImageErrors> {
++    let (width, height) = image.dimensions();
++    validate_canvas((width, height))?;
++    let plays = u16::try_from(playback.plays)
++        .map_err(|_| encode_error("Animation play count exceeds the WebP limit"))?;
++    let delays = image
++        .frames_ref()
++        .iter()
++        .map(webp_delay)
++        .collect::<Result<Vec<_>, _>>()?;
++    let mut mux = Mux::new(width, height, plays)?;
++
++    let implicit_alpha = if width.max(height) <= VP8_MAX_DIMENSION {
++        let update = Update {
++            rect: Some(Rect::full(width, height)),
++            clear: false,
++        };
++        for (frame, delay) in image.frames_ref().iter().zip(delays) {
++            let rgba = rgba8(image, frame)?;
++            let bitstream = encode_rgba(&rgba, width, height, options)?;
++            mux.push_frame(&bitstream, update, delay)?;
++        }
++        false
++    } else {
++        encode_crops(image, delays, options, &mut mux)?
++    };
++
++    if let Some(exif) = &playback.exif {
++        mux.set_exif(exif)?;
++    }
++    mux.write(sink, implicit_alpha)
++}
++
++fn rgba8(image: &Image, frame: &Frame) -> Result<Vec<u8>, ImageErrors> {
++    if image.depth() == BitDepth::Eight && image.colorspace() == ColorSpace::RGBA {
++        return Ok(frame.flatten::<u8>());
++    }
++    let mut still = still_image(image, frame);
++    ColorspaceConv::new(ColorSpace::RGBA).execute(&mut still)?;
++    Depth::new(BitDepth::Eight).execute(&mut still)?;
++    Ok(still.frames_ref()[0].flatten::<u8>())
++}
++
++fn encode_crops(
++    image: &Image,
++    delays: Vec<i32>,
++    options: &WebPOptions,
++    mux: &mut Mux,
++) -> Result<bool, ImageErrors> {
++    let (width, height) = image.dimensions();
++    let frames = image
++        .frames_ref()
++        .iter()
++        .map(|frame| {
++            let mut pixels = rgba8(image, frame)?;
++            if options.exact == 0 {
++                // Transparent RGB is unspecified unless --exact was requested.
++                for pixel in pixels.as_chunks_mut::<4>().0 {
++                    if pixel[3] == 0 {
++                        *pixel = [0; 4];
++                    }
++                }
++            }
++            Ok(pixels)
++        })
++        .collect::<Result<Vec<_>, ImageErrors>>()?;
++
++    let limit = if options.lossless == 1 {
++        VP8L_MAX_DIMENSION
++    } else {
++        VP8_MAX_DIMENSION
++    };
++    let updates = crop::plan(&frames, width, limit)
++        .ok_or_else(|| encode_error("Animation updates exceed the WebP frame dimension limit"))?;
++    let implicit_alpha = updates
++        .first()
++        .is_some_and(|update| update.rect != Some(Rect::full(width, height)));
++    for ((canvas, update), delay) in frames.into_iter().zip(updates).zip(delays) {
++        let Some(rect) = update.rect else {
++            // A transparent blended pixel leaves the displayed canvas intact.
++            let bitstream = encode_rgba(&[0; 4], 1, 1, options)?;
++            mux.push_frame(&bitstream, update, delay)?;
++            continue;
++        };
++        let mut pixels = crop_rgba(&canvas, width, rect);
++        if rect.width.max(rect.height) <= VP8_MAX_DIMENSION {
++            let bitstream = encode_rgba(&pixels, rect.width, rect.height, options)?;
++            mux.push_frame(&bitstream, update, delay)?;
++        } else {
++            // VP8L can store one more pixel per side than libwebp's encoder accepts.
++            if options.near_lossless < 100 {
++                apply_near_lossless(&mut pixels, rect.width, rect.height, options)?;
++            }
++            let mut bitstream = Vec::new();
++            image_webp::WebPEncoder::new(&mut bitstream)
++                .encode(
++                    &pixels,
++                    rect.width as u32,
++                    rect.height as u32,
++                    image_webp::ColorType::Rgba8,
++                )
++                .map_err(|error| ImgEncodeErrors::ImageEncodeErrors(error.to_string()))?;
++            mux.push_frame(&bitstream, update, delay)?;
++        }
++    }
++    Ok(implicit_alpha)
++}
++
++fn crop_rgba(canvas: &[u8], width: usize, rect: Rect) -> Vec<u8> {
++    let start = rect.x * 4;
++    let end = start + rect.width * 4;
++    let mut pixels = Vec::with_capacity(rect.width * rect.height * 4);
++    for row in canvas
++        .chunks_exact(width * 4)
++        .skip(rect.y)
++        .take(rect.height)
++    {
++        pixels.extend_from_slice(&row[start..end]);
++    }
++    pixels
++}
++
++fn encode_rgba(
++    pixels: &[u8],
++    width: usize,
++    height: usize,
++    options: &WebPOptions,
++) -> Result<::webp::WebPMemory, ImageErrors> {
++    ::webp::Encoder::from_rgba(pixels, width as u32, height as u32)
++        .encode_advanced(options)
++        .map_err(|error| {
++            ImgEncodeErrors::ImageEncodeErrors(format!("WebP encoding failed: {error:?}")).into()
++        })
++}
++
++fn apply_near_lossless(
++    pixels: &mut [u8],
++    width: usize,
++    height: usize,
++    options: &WebPOptions,
++) -> Result<(), ImageErrors> {
++    // Apply libwebp's near-lossless settings on tiles, then encode the result
++    // as one VP8L frame so it keeps a single delay.
++    let tile_width = if width == VP8L_MAX_DIMENSION {
++        width / 2
++    } else {
++        width
++    };
++    let tile_height = if height == VP8L_MAX_DIMENSION {
++        height / 2
++    } else {
++        height
++    };
++    let stride = width * 4;
++    for y in (0..height).step_by(tile_height) {
++        for x in (0..width).step_by(tile_width) {
++            let tile = crop_rgba(
++                pixels,
++                width,
++                Rect {
++                    x,
++                    y,
++                    width: tile_width,
++                    height: tile_height,
++                },
++            );
++            let bitstream = encode_rgba(&tile, tile_width, tile_height, options)?;
++            let dest = &mut pixels[y * stride + x * 4..];
++            // SAFETY: The tile rows fit in dest at the canvas stride.
++            let decoded = unsafe {
++                WebPDecodeRGBAInto(
++                    bitstream.as_ptr(),
++                    bitstream.len(),
++                    dest.as_mut_ptr(),
++                    dest.len(),
++                    stride as i32,
++                )
++            };
++            if decoded.is_null() {
++                return Err(encode_error("Cannot decode near-lossless WebP tile"));
++            }
++        }
++    }
++    Ok(())
++}
++
++fn webp_delay(frame: &Frame) -> Result<i32, ImageErrors> {
++    let denominator = frame.denominator() as u128;
++    if denominator == 0 {
++        return Err(encode_error("Animation delay has a zero denominator"));
++    }
++    let delay = (frame.numerator() as u128 * 1000 + denominator / 2) / denominator;
++    if delay > 0xff_ffff {
++        return Err(encode_error("Frame delay exceeds the WebP limit"));
++    }
++    Ok(delay as i32)
++}
++
++struct Mux {
++    handle: NonNull<WebPMux>,
++    file_size: u64,
++}
++
++impl Drop for Mux {
++    fn drop(&mut self) {
++        // SAFETY: This handle owns the muxer.
++        unsafe { WebPMuxDelete(self.handle.as_ptr()) };
++    }
++}
++
++#[derive(Default)]
++struct Assembled(WebPData);
++
++impl Drop for Assembled {
++    fn drop(&mut self) {
++        // SAFETY: The buffer is either empty or owned by this object after assembly.
++        unsafe { WebPDataClear(&mut self.0) };
++    }
++}
++
++impl Mux {
++    fn new(width: usize, height: usize, plays: u16) -> Result<Self, ImageErrors> {
++        let handle =
++            NonNull::new(WebPMuxNew()).ok_or_else(|| encode_error("Cannot allocate WebP muxer"))?;
++        // RIFF header, VP8X chunk and ANIM chunk.
++        let mux = Self {
++            handle,
++            file_size: 12 + 18 + 14,
++        };
++        let params = WebPMuxAnimParams {
++            bgcolor: 0,
++            loop_count: i32::from(plays),
++        };
++        // SAFETY: The muxer is live and the animation parameters are valid for the call.
++        unsafe {
++            mux_status(WebPMuxSetCanvasSize(
++                handle.as_ptr(),
++                width as i32,
++                height as i32,
++            ))?;
++            mux_status(WebPMuxSetAnimationParams(handle.as_ptr(), &params))?;
++        }
++        Ok(mux)
++    }
++
++    fn add_size(&mut self, bytes: u64) -> Result<(), ImageErrors> {
++        self.file_size += bytes;
++        if self.file_size > MAX_FILE_SIZE || self.file_size > isize::MAX as u64 {
++            return Err(encode_error("WebP animation exceeds the RIFF size limit"));
++        }
++        Ok(())
++    }
++
++    fn push_frame(
++        &mut self,
++        bitstream: &[u8],
++        update: Update,
++        duration: i32,
++    ) -> Result<(), ImageErrors> {
++        // The still encoders return image chunks wrapped in RIFF, with VP8X
++        // when needed for lossy alpha. The muxer wraps only the image chunks in ANMF.
++        let header_size = if bitstream.get(12..16) == Some(b"VP8X") {
++            30
++        } else {
++            12
++        };
++        let payload_size = bitstream
++            .len()
++            .checked_sub(header_size)
++            .ok_or_else(|| encode_error("Invalid WebP frame bitstream"))?;
++        self.add_size(24 + payload_size as u64)?;
++
++        let (x, y) = update
++            .rect
++            .map_or((0, 0), |rect| (rect.x as i32, rect.y as i32));
++        let frame = WebPMuxFrameInfo {
++            bitstream: WebPData {
++                bytes: bitstream.as_ptr(),
++                size: bitstream.len(),
++            },
++            x_offset: x,
++            y_offset: y,
++            duration,
++            id: WebPChunkId::WEBP_CHUNK_ANMF,
++            dispose_method: if update.clear {
++                WebPMuxAnimDispose::WEBP_MUX_DISPOSE_BACKGROUND
++            } else {
++                WebPMuxAnimDispose::WEBP_MUX_DISPOSE_NONE
++            },
++            blend_method: if update.rect.is_some() {
++                WebPMuxAnimBlend::WEBP_MUX_NO_BLEND
++            } else {
++                WebPMuxAnimBlend::WEBP_MUX_BLEND
++            },
++            pad: [0],
++        };
++        // SAFETY: The muxer copies the encoded frame before the input buffer drops.
++        mux_status(unsafe { WebPMuxPushFrame(self.handle.as_ptr(), &frame, 1) })
++    }
++
++    fn set_exif(&mut self, exif: &[u8]) -> Result<(), ImageErrors> {
++        self.add_size(8 + exif.len() as u64 + (exif.len() % 2) as u64)?;
++        let chunk = WebPData {
++            bytes: exif.as_ptr(),
++            size: exif.len(),
++        };
++        // SAFETY: The muxer copies the chunk before the input buffer drops.
++        mux_status(unsafe { WebPMuxSetChunk(self.handle.as_ptr(), c"EXIF".as_ptr(), &chunk, 1) })
++    }
++
++    fn write(
++        self,
++        mut sink: impl ZByteWriterTrait,
++        implicit_alpha: bool,
++    ) -> Result<usize, ImageErrors> {
++        let mut assembled = Assembled::default();
++        // SAFETY: The muxer is live and writes the owned result to assembled.
++        mux_status(unsafe { WebPMuxAssemble(self.handle.as_ptr(), &mut assembled.0) })?;
++        if assembled.0.size as u64 != self.file_size {
++            return Err(encode_error(
++                "Unexpected WebP animation size after assembly",
++            ));
++        }
++        // SAFETY: Successful assembly initialized the checked number of bytes.
++        let result = unsafe { slice::from_raw_parts(assembled.0.bytes, assembled.0.size) };
++        if implicit_alpha {
++            // A cropped first frame leaves transparent pixels on the canvas even
++            // when every encoded rectangle is opaque. libwebp sets the flag only
++            // from encoded frame data, so mark that transparency in VP8X here.
++            const VP8X_FLAGS: usize = 20;
++            const ALPHA_FLAG: u8 = 0x10;
++            sink.write_all_bytes(&result[..VP8X_FLAGS])?;
++            sink.write_all_bytes(&[result[VP8X_FLAGS] | ALPHA_FLAG])?;
++            sink.write_all_bytes(&result[VP8X_FLAGS + 1..])?;
++        } else {
++            sink.write_all_bytes(result)?;
++        }
++        Ok(result.len())
++    }
++}
++
++fn mux_status(status: WebPMuxError) -> Result<(), ImageErrors> {
++    if status == WebPMuxError::WEBP_MUX_OK {
++        Ok(())
++    } else {
++        Err(
++            ImgEncodeErrors::ImageEncodeErrors(format!("WebP animation mux failed: {status:?}"))
++                .into(),
++        )
++    }
++}
+diff --git a/src/cli/pipeline.rs b/src/cli/pipeline.rs
+index 5f94737..f17e31e 100644
+--- a/src/cli/pipeline.rs
++++ b/src/cli/pipeline.rs
+@@ -1,5 +1,6 @@
+-use std::io::{Seek, SeekFrom};
+-use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
++#[cfg(feature = "avif")]
++use std::io::{Read, Seek};
++use std::{collections::BTreeMap, fs::File, io::BufReader, path::Path};
+ 
+ use clap::ArgMatches;
+ #[cfg(feature = "avif")]
+@@ -7,10 +8,13 @@ use rimage::codecs::avif::AvifEncoder;
+ #[cfg(feature = "mozjpeg")]
+ use rimage::codecs::mozjpeg::MozJpegEncoder;
+ #[cfg(feature = "oxipng")]
+-use rimage::codecs::oxipng::OxiPngEncoder;
++use rimage::codecs::oxipng::{OxiPngEncoder, OxiPngOptions};
+ #[cfg(feature = "webp")]
+-use rimage::codecs::webp::WebPEncoder;
+-use zune_core::{bytestream::ZByteWriterTrait, options::EncoderOptions};
++use rimage::codecs::webp::{WebPEncoder, WebPOptions};
++use zune_core::{
++    bytestream::ZByteWriterTrait,
++    options::{DecoderOptions, EncoderOptions},
++};
+ use zune_image::{
+     codecs::{
+         ImageFormat, farbfeld::FarbFeldEncoder, jpeg::JpegEncoder, jpeg_xl::JxlEncoder,
+@@ -23,18 +27,30 @@ use zune_image::{
+ };
+ use zune_imageprocs::premul_alpha::PremultiplyAlpha;
+ 
+-pub fn decode<P: AsRef<Path>>(f: P) -> Result<Image, ImageErrors> {
+-    Image::open(f.as_ref()).or_else(|e| {
++use super::animation::{self, Playback};
++
++pub fn decode(
++    path: &Path,
++    animated_output: bool,
++) -> Result<(Image, Option<Playback>), ImageErrors> {
++    let mut reader = BufReader::new(File::open(path)?);
++    if animated_output && let Some((image, playback)) = animation::decode(&mut reader)? {
++        let playback = image.is_animated().then_some(playback);
++        return Ok((image, playback));
++    }
++
++    let image = Image::read(reader, DecoderOptions::default()).or_else(|e| {
+         if matches!(e, ImageErrors::ImageDecoderNotImplemented(_)) {
+-            #[cfg(any(feature = "avif", feature = "webp"))]
+-            let mut file = File::open(f.as_ref())?;
++            #[cfg(any(feature = "avif", feature = "webp", feature = "tiff"))]
++            let file = File::open(path)?;
+ 
+             #[cfg(feature = "avif")]
+-            {
++            let file = {
++                let mut file = file;
+                 let mut file_content = vec![];
+ 
+                 file.read_to_end(&mut file_content)?;
+-                file.seek(SeekFrom::Start(0))?;
++                file.rewind()?;
+ 
+                 if libavif::is_avif(&file_content) {
+                     use rimage::codecs::avif::AvifDecoder;
+@@ -43,12 +59,12 @@ pub fn decode<P: AsRef<Path>>(f: P) -> Result<Image, ImageErrors> {
+ 
+                     return Image::from_decoder(decoder);
+                 };
+-                file.seek(SeekFrom::Start(0))?;
+-            }
++                file
++            };
+ 
+             #[cfg(feature = "webp")]
+             {
+-                if f.as_ref()
++                if path
+                     .extension()
+                     .is_some_and(|f| f.eq_ignore_ascii_case("webp"))
+                 {
+@@ -58,13 +74,11 @@ pub fn decode<P: AsRef<Path>>(f: P) -> Result<Image, ImageErrors> {
+ 
+                     return Image::from_decoder(decoder);
+                 }
+-
+-                file.seek(SeekFrom::Start(0))?;
+             }
+ 
+             #[cfg(feature = "tiff")]
+             {
+-                if f.as_ref()
++                if path
+                     .extension()
+                     .is_some_and(|f| f.eq_ignore_ascii_case("tiff") | f.eq_ignore_ascii_case("tif"))
+                 {
+@@ -74,8 +88,6 @@ pub fn decode<P: AsRef<Path>>(f: P) -> Result<Image, ImageErrors> {
+ 
+                     return Image::from_decoder(decoder);
+                 }
+-
+-                file.seek(SeekFrom::Start(0))?;
+             }
+ 
+             Err(ImageErrors::ImageDecoderNotImplemented(
+@@ -84,13 +96,17 @@ pub fn decode<P: AsRef<Path>>(f: P) -> Result<Image, ImageErrors> {
+         } else {
+             Err(e)
+         }
+-    })
++    })?;
++    Ok((image, None))
+ }
+ 
++type Operations = BTreeMap<usize, Box<dyn OperationsTrait>>;
++
+ #[allow(unused_variables)]
+ #[allow(unused_mut)]
+-pub fn operations(matches: &ArgMatches, img: &Image) -> BTreeMap<usize, Box<dyn OperationsTrait>> {
+-    let mut map: BTreeMap<usize, Box<dyn OperationsTrait>> = BTreeMap::new();
++pub fn operations(matches: &ArgMatches, img: &Image) -> (Operations, (usize, usize)) {
++    let mut map = Operations::new();
++    let mut size = img.dimensions();
+ 
+     #[cfg(feature = "resize")]
+     {
+@@ -106,8 +122,6 @@ pub fn operations(matches: &ArgMatches, img: &Image) -> BTreeMap<usize, Box<dyn
+ 
+             log::debug!("downscale: {downscale}, upscale: {upscale}");
+ 
+-            let mut size = img.dimensions();
+-
+             values
+                 .into_iter()
+                 .zip(matches.indices_of("resize").unwrap())
+@@ -201,7 +215,7 @@ pub fn operations(matches: &ArgMatches, img: &Image) -> BTreeMap<usize, Box<dyn
+             })
+     }
+ 
+-    map
++    (map, size)
+ }
+ 
+ pub enum AvailableEncoders {
+@@ -211,11 +225,11 @@ pub enum AvailableEncoders {
+     #[cfg(feature = "mozjpeg")]
+     MozJpeg(Box<MozJpegEncoder>),
+     #[cfg(feature = "oxipng")]
+-    OxiPng(Box<OxiPngEncoder>),
++    OxiPng(Box<OxiPngOptions>),
+     #[cfg(feature = "avif")]
+     Avif(Box<AvifEncoder>),
+     #[cfg(feature = "webp")]
+-    Webp(Box<WebPEncoder>),
++    Webp(Box<WebPOptions>),
+     Png(Box<PngEncoder>),
+     Ppm(Box<PPMEncoder>),
+     Qoi(Box<QoiEncoder>),
+@@ -241,20 +255,55 @@ impl AvailableEncoders {
+         }
+     }
+ 
++    pub fn validate_animation_canvas(&self, dimensions: (usize, usize)) -> Result<(), ImageErrors> {
++        match self.to_extension() {
++            "png" => animation::apng::validate_canvas(dimensions),
++            #[cfg(feature = "webp")]
++            "webp" => animation::webp::validate_canvas(dimensions),
++            _ => Ok(()),
++        }
++    }
++
+     pub fn encode<T: ZByteWriterTrait>(
+         &mut self,
+         img: &Image,
++        playback: Option<&Playback>,
+         sink: T,
+     ) -> Result<usize, ImageErrors> {
+         match self {
+             AvailableEncoders::FarbFeld(enc) => enc.encode(img, sink),
+             AvailableEncoders::Jpeg(enc) => enc.encode(img, sink),
+             AvailableEncoders::JpegXl(enc) => enc.encode(img, sink),
++            #[cfg(feature = "mozjpeg")]
+             AvailableEncoders::MozJpeg(enc) => enc.encode(img, sink),
+-            AvailableEncoders::OxiPng(enc) => enc.encode(img, sink),
++            #[cfg(feature = "oxipng")]
++            AvailableEncoders::OxiPng(options) => {
++                let mut options = (**options).clone();
++                if playback.is_some() {
++                    // Every frame uses the same IHDR. Keep the sample format
++                    // fixed while applying the selected effort and interlacing.
++                    options.bit_depth_reduction = false;
++                    options.color_type_reduction = false;
++                    options.grayscale_reduction = false;
++                    options.palette_reduction = false;
++                }
++                let mut encoder = OxiPngEncoder::new_with_options(options);
++                match playback {
++                    Some(playback) => animation::apng::encode(img, playback, &mut encoder, sink),
++                    None => encoder.encode(img, sink),
++                }
++            }
++            #[cfg(feature = "avif")]
+             AvailableEncoders::Avif(enc) => enc.encode(img, sink),
+-            AvailableEncoders::Webp(enc) => enc.encode(img, sink),
+-            AvailableEncoders::Png(enc) => enc.encode(img, sink),
++            #[cfg(feature = "webp")]
++            AvailableEncoders::Webp(options) => match playback {
++                Some(playback) => animation::webp::encode(img, playback, options, sink),
++                None => WebPEncoder::new_with_options(**options).encode(img, sink),
++            },
++            AvailableEncoders::Png(enc) => match playback {
++                Some(playback) => animation::apng::encode(img, playback, enc.as_mut(), sink),
++                None => enc.encode(img, sink),
++            },
+             AvailableEncoders::Ppm(enc) => enc.encode(img, sink),
+             AvailableEncoders::Qoi(enc) => enc.encode(img, sink),
+         }
+@@ -379,8 +428,6 @@ pub fn encoder(name: &str, matches: &ArgMatches) -> Result<AvailableEncoders, Im
+         }
+         #[cfg(feature = "oxipng")]
+         "oxipng" => {
+-            use rimage::codecs::oxipng::OxiPngOptions;
+-
+             let mut options =
+                 OxiPngOptions::from_preset(*matches.get_one::<u8>("effort").unwrap_or(&2));
+ 
+@@ -390,9 +437,7 @@ pub fn encoder(name: &str, matches: &ArgMatches) -> Result<AvailableEncoders, Im
+                 None
+             };
+ 
+-            Ok(AvailableEncoders::OxiPng(Box::new(
+-                OxiPngEncoder::new_with_options(options),
+-            )))
++            Ok(AvailableEncoders::OxiPng(Box::new(options)))
+         }
+         #[cfg(feature = "avif")]
+         "avif" => {
+@@ -437,8 +482,6 @@ pub fn encoder(name: &str, matches: &ArgMatches) -> Result<AvailableEncoders, Im
+         }
+         #[cfg(feature = "webp")]
+         "webp" => {
+-            use rimage::codecs::webp::WebPOptions;
+-
+             let mut options = WebPOptions::new().unwrap();
+ 
+             options.quality = matches.get_one::<u8>("quality").copied().unwrap_or(75) as f32;
+@@ -446,10 +489,11 @@ pub fn encoder(name: &str, matches: &ArgMatches) -> Result<AvailableEncoders, Im
+             options.near_lossless =
+                 100 - matches.get_one::<u8>("slight_loss").copied().unwrap_or(0) as i32;
+             options.exact = matches.get_flag("exact") as i32;
++            if matches.get_flag("discrete") {
++                options.image_hint = libwebp_sys::WebPImageHint::WEBP_HINT_GRAPH;
++            }
+ 
+-            Ok(AvailableEncoders::Webp(Box::new(
+-                WebPEncoder::new_with_options(options),
+-            )))
++            Ok(AvailableEncoders::Webp(Box::new(options)))
+         }
+         "png" => Ok(AvailableEncoders::Png(Box::new(PngEncoder::new()))),
+         "ppm" => Ok(AvailableEncoders::Ppm(Box::new(PPMEncoder::new()))),
+@@ -500,7 +544,7 @@ mod tests {
+         let matches = matches_from(&args);
+         let mut img = test_image(width, height);
+ 
+-        let ops = operations(&matches, &img);
++        let (ops, _) = operations(&matches, &img);
+         let queued = ops.values().filter(|op| op.name() == "fast resize").count();
+ 
+         for op in ops.values() {
+diff --git a/src/main.rs b/src/main.rs
+index ef7abed..0cd17fc 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -822,12 +822,18 @@ fn main() -> std::process::ExitCode {
+                         let input_format = get_file_extension(&input);
+                         let input_modified = get_file_modified_time(&input);
+ 
+-                        let mut img = handle_error!(input, decode(&input));
+-                        let exif_metadata: Option<ExifMetadata> = ExifMetadata::new_from_path(&input)
+-                            .ok()
+-                            .filter(|_| {
+-                                !strip_metadata && SUPPORTS_EXIF.contains(&subcommand)
+-                            });
++                        let animated_output = matches!(output_extension, "webp" | "png");
++                        let (mut img, mut playback) =
++                            handle_error!(input, decode(&input, animated_output));
++                        let keep_exif = !strip_metadata && SUPPORTS_EXIF.contains(&subcommand);
++                        if !keep_exif && let Some(playback) = &mut playback {
++                            playback.exif = None;
++                        }
++                        let exif_metadata = if playback.is_none() && keep_exif {
++                            ExifMetadata::new_from_path(&input).ok()
++                        } else {
++                            None
++                        };
+ 
+                         pb.set_style(sty_aux_operations.clone());
+ 
+@@ -851,13 +857,20 @@ fn main() -> std::process::ExitCode {
+                             ops.push(Box::new(ApplySRGB));
+                         }
+ 
+-                        if strip_metadata || !SUPPORTS_EXIF.contains(&subcommand) {
++                        if !keep_exif {
+                             ops.push(Box::new(AutoOrient));
+                         }
+ 
+-                        operations(matches, &img)
+-                            .into_iter()
+-                            .for_each(|(_, operations)| match operations.name() {
++                        let (preprocessors, output_dimensions) = operations(matches, &img);
++                        if playback.is_some() {
++                            handle_error!(
++                                output,
++                                available_encoder.validate_animation_canvas(output_dimensions)
++                            );
++                        }
++                        preprocessors
++                            .into_values()
++                            .for_each(|operations| match operations.name() {
+                                 "quantize" => {
+                                     ops.push(Box::new(Depth::new(BitDepth::Eight)));
+                                     ops.push(Box::new(ColorspaceConv::new(ColorSpace::RGBA)));
+@@ -881,7 +894,10 @@ fn main() -> std::process::ExitCode {
+                         let (temporary, output_file) =
+                             handle_error!(output, TemporaryOutput::new(&output));
+ 
+-                        handle_error!(output, available_encoder.encode(&img, output_file));
++                        handle_error!(
++                            output,
++                            available_encoder.encode(&img, playback.as_ref(), output_file)
++                        );
+ 
+                         if let Some(actual_metadata) = exif_metadata {
+                             handle_error!(
+diff --git a/src/operations/resize/mod.rs b/src/operations/resize/mod.rs
+index 1c6b93c..ed70fb6 100644
+--- a/src/operations/resize/mod.rs
++++ b/src/operations/resize/mod.rs
+@@ -1,4 +1,4 @@
+-use fast_image_resize as fr;
++use fast_image_resize::{self as fr, ResizeOptions};
+ pub use fast_image_resize::{FilterType, ResizeAlg};
+ use zune_core::bit_depth::BitType;
+ use zune_image::{
+@@ -66,126 +66,67 @@ impl OperationsTrait for Resize {
+                 "Destination image allocation size overflow",
+             ))?;
+ 
+-        #[cfg(feature = "threads")]
+-        std::thread::scope(|f| {
+-            let mut errors = vec![];
+-
+-            for old_channel in image.channels_mut(false) {
+-                let result = f.spawn(|| {
+-                    use fast_image_resize::ResizeOptions;
+-
+-                    let mut new_channel = Channel::new_with_bit_type(new_length, depth);
+-
+-                    // SAFETY: old_channel.alias_mut() provides a mutable byte slice
+-                    // view of the channel data. from_slice_u8 reads this data for the
+-                    // resize operation. The alias is only used within this scope;
+-                    // old_channel is replaced atomically at the end. Each channel is
+-                    // processed in its own thread so there is no aliasing across threads.
+-                    let src_image = fr::images::Image::from_slice_u8(
+-                        src_width,
+-                        src_height,
+-                        unsafe { old_channel.alias_mut() },
+-                        match depth {
+-                            BitType::U8 => fr::PixelType::U8,
+-                            BitType::U16 => fr::PixelType::U16,
+-                            BitType::F32 => fr::PixelType::F32,
+-
+-                            d => {
+-                                return Err(ImageErrors::ImageOperationNotImplemented("resize", d));
+-                            }
+-                        },
+-                    )
+-                    .map_err(|e| ImageOperationsErrors::GenericString(e.to_string()))?;
+-
+-                    let mut dst_image = fr::images::Image::new(
+-                        dst_width_u32,
+-                        dst_height_u32,
+-                        src_image.pixel_type(),
+-                    );
+-
+-                    let mut resizer = fr::Resizer::new();
+-
+-                    resizer
+-                        .resize(
+-                            &src_image,
+-                            &mut dst_image,
+-                            Some(&ResizeOptions {
+-                                algorithm: self.algorithm,
+-                                ..ResizeOptions::default()
+-                            }),
+-                        )
+-                        .map_err(|e| ImageOperationsErrors::GenericString(e.to_string()))?;
+-
+-                    // SAFETY: new_channel is pre-allocated with new_length bytes.
+-                    // dst_image.buffer() contains exactly the resized output with
+-                    // the same byte length as new_channel (dst_width * dst_height * pixel_size).
+-                    unsafe {
+-                        new_channel.alias_mut().copy_from_slice(dst_image.buffer());
+-                    }
+-
+-                    *old_channel = new_channel;
+-                    Ok(())
+-                });
+-                errors.push(result);
+-            }
+-
+-            errors
+-                .into_iter()
+-                .map(|result| {
+-                    result.join().map_err(|_| {
+-                        ImageErrors::OperationsError(ImageOperationsErrors::Generic(
+-                            "Resize worker panicked",
+-                        ))
+-                    })?
+-                })
+-                .collect::<Result<Vec<()>, ImageErrors>>()
+-        })?;
+-
+-        #[cfg(not(feature = "threads"))]
+-        for old_channel in image.channels_mut(false) {
+-            let mut new_channel = Channel::new_with_bit_type(new_length, depth);
+-
+-            // SAFETY: old_channel.alias_mut() provides a mutable byte slice view
+-            // that is consumed by from_slice_u8 for source data. The reference
+-            // is used only within this iteration and old_channel is replaced
+-            // before the next iteration.
+-            let src_image = fr::images::Image::from_slice_u8(
++        let pixel_type = match depth {
++            BitType::U8 => fr::PixelType::U8,
++            BitType::U16 => fr::PixelType::U16,
++            BitType::F32 => fr::PixelType::F32,
++            d => return Err(ImageErrors::ImageOperationNotImplemented("resize", d)),
++        };
++        let resize_channel = |channel: &mut Channel| -> Result<(), ImageErrors> {
++            // SAFETY: The source slice borrows this channel exclusively until
++            // resizing is complete, and the channel is replaced after the last read.
++            let source = fr::images::Image::from_slice_u8(
+                 src_width,
+                 src_height,
+-                unsafe { old_channel.alias_mut() },
+-                match depth {
+-                    BitType::U8 => fr::PixelType::U8,
+-                    BitType::U16 => fr::PixelType::U16,
+-                    BitType::F32 => fr::PixelType::F32,
+-
+-                    d => return Err(ImageErrors::ImageOperationNotImplemented("resize", d)),
+-                },
++                unsafe { channel.alias_mut() },
++                pixel_type,
+             )
+             .map_err(|e| ImageOperationsErrors::GenericString(e.to_string()))?;
+-
+-            let mut dst_image =
+-                fr::images::Image::new(dst_width_u32, dst_height_u32, src_image.pixel_type());
+-
+-            let mut resizer = fr::Resizer::new();
+-
+-            resizer
++            let mut dest = fr::images::Image::new(dst_width_u32, dst_height_u32, pixel_type);
++            fr::Resizer::new()
+                 .resize(
+-                    &src_image,
+-                    &mut dst_image,
+-                    Some(&fr::ResizeOptions {
++                    &source,
++                    &mut dest,
++                    Some(&ResizeOptions {
+                         algorithm: self.algorithm,
+-                        ..fr::ResizeOptions::default()
++                        ..ResizeOptions::default()
+                     }),
+                 )
+                 .map_err(|e| ImageOperationsErrors::GenericString(e.to_string()))?;
+ 
+-            // SAFETY: new_channel was allocated with new_length bytes.
+-            // dst_image.buffer() has exactly the same length.
++            let mut resized = Channel::new_with_bit_type(new_length, depth);
++            // SAFETY: The destination has the same number of bytes as the new channel.
+             unsafe {
+-                new_channel.alias_mut().copy_from_slice(dst_image.buffer());
++                resized.alias_mut().copy_from_slice(dest.buffer());
+             }
++            *channel = resized;
++            Ok(())
++        };
+ 
+-            *old_channel = new_channel;
++        #[cfg(feature = "threads")]
++        {
++            let colorspace = image.colorspace();
++            // Limit resize workers to one frame's channels at a time.
++            for frame in image.frames_mut() {
++                std::thread::scope(|scope| {
++                    let workers: Vec<_> = frame
++                        .channels_mut(colorspace, false)
++                        .iter_mut()
++                        .map(|channel| scope.spawn(|| resize_channel(channel)))
++                        .collect();
++                    for worker in workers {
++                        worker.join().map_err(|_| {
++                            ImageOperationsErrors::Generic("Resize worker panicked")
++                        })??;
++                    }
++                    Ok::<(), ImageErrors>(())
++                })?;
++            }
++        }
++
++        #[cfg(not(feature = "threads"))]
++        for channel in image.channels_mut(false) {
++            resize_channel(channel)?;
+         }
+ 
+         image.set_dimensions(dst_width, dst_height);

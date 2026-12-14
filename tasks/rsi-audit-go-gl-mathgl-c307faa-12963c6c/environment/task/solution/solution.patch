@@ -1,0 +1,1552 @@
+diff --git a/mgl32/bezier_patch.go b/mgl32/bezier_patch.go
+new file mode 100644
+index 0000000..78503be
+--- /dev/null
++++ b/mgl32/bezier_patch.go
+@@ -0,0 +1,392 @@
++// Copyright 2026 The go-gl Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package mgl32
++
++import (
++	"errors"
++	"math"
++)
++
++// TessellateBezierPatch meshes a bicubic Bézier patch defined by a 4×4
++// control grid indexed as cPoints[u][v]. The returned object-space positions
++// and UVs are in triangle order, counterclockwise in the unit square.
++//
++// At every UV, the projection of the triangle's barycentric interpolation
++// is within pixelTolerance pixels of the exact patch projection. Projection
++// uses the OpenGL MVP matrix and perspective division. Boundaries with
++// matching control points get the same segments under the same view and
++// tolerance, including when their control points are reversed.
++//
++// The control points, matrix, and tolerance must be finite. Both viewport
++// dimensions must be positive, the tolerance must be nonnegative, and each
++// control point must have positive clip-space w. If a mesh cannot be produced
++// within maxTriangles or the available precision, TessellateBezierPatch
++// returns an error and no triangles.
++func TessellateBezierPatch(cPoints [][]Vec3, mvp Mat4, width, height int, pixelTolerance float32, maxTriangles int) ([]Vec3, []Vec2, error) {
++	if width <= 0 || height <= 0 || pixelTolerance < 0 || !patchFinite(float64(pixelTolerance)) {
++		return nil, nil, errors.New("invalid Bézier patch viewport or pixel tolerance")
++	}
++	if maxTriangles < 2 {
++		return nil, nil, errPatchTriangleLimit
++	}
++	for _, x := range mvp {
++		if !patchFinite(float64(x)) {
++			return nil, nil, errors.New("Bézier patch MVP must be finite")
++		}
++	}
++
++	mesh := patchMesh{
++		edges:     make(map[[2]int]int),
++		viewport:  [2]float64{float64(width) / 2, float64(height) / 2},
++		tolerance: float64(pixelTolerance),
++		limit:     maxTriangles,
++	}
++	// Only x, y, and w are used in the screen-space comparison.
++	for axis, row := range [3]int{0, 1, 3} {
++		for col := 0; col < 4; col++ {
++			mesh.rows[axis][col] = float64(mvp.At(row, col))
++		}
++	}
++	wTerms, wColumn := 0, 0
++	for i, x := range mesh.rows[2] {
++		if x != 0 {
++			wTerms, wColumn = wTerms+1, i
++		}
++	}
++	if wTerms == 1 {
++		// With one w term, the matching x and y terms contribute a
++		// constant screen translation. Remove it before the dot
++		// products can round away small displacements.
++		mesh.rows[0][wColumn], mesh.rows[1][wColumn] = 0, 0
++		mesh.constantW = wColumn == 3
++	}
++	if len(cPoints) != 4 {
++		return nil, nil, errPatchGrid
++	}
++	var clip [16]patchClip
++	for i, row := range cPoints {
++		if len(row) != 4 {
++			return nil, nil, errPatchGrid
++		}
++		for j, p := range row {
++			point := patchPoint{float64(p[0]), float64(p[1]), float64(p[2])}
++			for _, x := range point {
++				if !patchFinite(x) {
++					return nil, nil, errors.New("Bézier patch control points must be finite")
++				}
++			}
++			mesh.object[i][j] = point
++			clip[4*i+j] = mesh.project(point)
++			if clip[4*i+j][2].fraction <= 0 {
++				return nil, nil, errors.New("Bézier patch control points must have positive clip-space w")
++			}
++		}
++	}
++	corners := [4]Vec2{{0, 0}, {1, 0}, {1, 1}, {0, 1}}
++	initial := [2][3]int{{0, 1, 2}, {0, 2, 3}}
++	if mesh.object.affine() {
++		positions := make([]Vec3, 0, 6)
++		uvs := make([]Vec2, 0, 6)
++		for _, tri := range initial {
++			for _, i := range tri {
++				uv := corners[i]
++				positions = append(positions, cPoints[3*int(uv[0])][3*int(uv[1])])
++				uvs = append(uvs, uv)
++			}
++		}
++		return positions, uvs, nil
++	}
++
++	mesh.frame = patchClipFrame(clip[:], mesh.constantW)
++	for i := range mesh.clip {
++		for j := range mesh.clip[i] {
++			mesh.clip[i][j] = mesh.frame.point(clip[4*i+j])
++			if mesh.clip[i][j][2] == 0 {
++				return nil, nil, errPatchPrecision
++			}
++		}
++	}
++
++	for _, uv := range corners {
++		if err := mesh.addVertex(uv, mesh.object[3*int(uv[0])][3*int(uv[1])]); err != nil {
++			return nil, nil, err
++		}
++	}
++	for i, tri := range initial {
++		mesh.setTriangle(i, tri)
++	}
++	for a, start := range corners {
++		b := (a + 1) % len(corners)
++		end := corners[b]
++		var curve patchCurve
++		var projected [4]patchClip
++		for k := range curve {
++			u := (3-k)*int(start[0]) + k*int(end[0])
++			v := (3-k)*int(start[1]) + k*int(end[1])
++			curve[k], projected[k] = mesh.object[u][v], clip[4*u+v]
++		}
++		if err := mesh.refineBoundary(a, b, curve, projected); err != nil {
++			return nil, nil, err
++		}
++	}
++	if err := mesh.refineInterior(); err != nil {
++		return nil, nil, err
++	}
++
++	positions := make([]Vec3, 0, 3*len(mesh.triangles))
++	uvs := make([]Vec2, 0, cap(positions))
++	for _, triangle := range mesh.triangles {
++		for _, i := range triangle.vertices {
++			positions = append(positions, mesh.vertices[i].position)
++			uvs = append(uvs, mesh.vertices[i].uv)
++		}
++	}
++	return positions, uvs, nil
++}
++
++var (
++	errPatchGrid          = errors.New("Bézier patch requires a 4×4 control grid")
++	errPatchTriangleLimit = errors.New("Bézier patch triangle limit exceeded")
++	errPatchPrecision     = errors.New("insufficient precision to tessellate Bézier patch")
++)
++
++type patchVertex struct {
++	position Vec3
++	uv       Vec2
++	clip     patchClip
++	sample   patchSample
++}
++
++type patchTriangle struct {
++	vertices [3]int
++	checked  bool
++}
++
++type patchMesh struct {
++	object, clip patchGrid
++	rows         [3][4]float64
++	frame        patchFrame
++	constantW    bool
++	viewport     [2]float64
++	tolerance    float64
++	limit        int
++	vertices     []patchVertex
++	triangles    []patchTriangle
++	edges        map[[2]int]int // directed edge to its counterclockwise triangle
++}
++
++func (m *patchMesh) project(p patchPoint) patchClip {
++	v := [4]float64{p[0], p[1], p[2], 1}
++	return patchClip{patchDot(m.rows[0], v), patchDot(m.rows[1], v), patchDot(m.rows[2], v)}
++}
++
++func (m *patchMesh) addVertex(uv Vec2, p patchPoint) error {
++	position := Vec3{float32(p[0]), float32(p[1]), float32(p[2])}
++	clip := m.project(patchPoint{float64(position[0]), float64(position[1]), float64(position[2])})
++	returned := m.frame.point(clip)
++	if returned[2] <= 0 || !patchFinite(returned[2]) || !patchFinite(returned[0]) || !patchFinite(returned[1]) {
++		return errPatchPrecision
++	}
++	m.vertices = append(m.vertices, patchVertex{
++		position: position,
++		uv:       uv,
++		clip:     clip,
++		sample:   patchSample{m.clip.at(uv), returned},
++	})
++	return nil
++}
++
++func (m *patchMesh) setTriangle(i int, tri [3]int) {
++	if i == len(m.triangles) {
++		m.triangles = append(m.triangles, patchTriangle{vertices: tri})
++	} else {
++		old := m.triangles[i].vertices
++		for j, a := range old {
++			delete(m.edges, [2]int{a, old[(j+1)%3]})
++		}
++		m.triangles[i] = patchTriangle{vertices: tri}
++	}
++	for j, a := range tri {
++		m.edges[[2]int{a, tri[(j+1)%3]}] = i
++	}
++}
++
++// Split all triangles incident on the edge, so there are no hanging nodes.
++func (m *patchMesh) splitEdge(a, b, mid int, pending *[]int) {
++	for _, edge := range [2][2]int{{a, b}, {b, a}} {
++		i, ok := m.edges[edge]
++		if !ok {
++			continue
++		}
++		for _, c := range m.triangles[i].vertices {
++			if c != a && c != b {
++				j := len(m.triangles)
++				m.setTriangle(i, [3]int{edge[0], mid, c})
++				m.setTriangle(j, [3]int{mid, edge[1], c})
++				if pending != nil {
++					*pending = append(*pending, i, j)
++				}
++				break
++			}
++		}
++	}
++}
++
++// Only return exact, representable midpoints. Moving a midpoint off the
++// split edge could change winding or leave a gap between its two triangles.
++func patchMidpoint(a, b Vec2) (mid Vec2, ok bool) {
++	for i := range mid {
++		x, y := float64(a[i]), float64(b[i])
++		if x < y {
++			x, y = y, x
++		}
++		sum := x + y
++		mid[i] = float32(sum / 2)
++		// x >= y >= 0 makes sum - x exact by Sterbenz's lemma.
++		if sum-x != y || 2*float64(mid[i]) != sum {
++			return mid, false
++		}
++	}
++	return mid, mid != a && mid != b
++}
++
++func (m *patchMesh) refineBoundary(a, b int, curve patchCurve, projected [4]patchClip) error {
++	if curve.affine() {
++		return nil
++	}
++	// Canonicalize the order of the entire control sequence, including
++	// when the two endpoints are equal.
++	if patchCurveReversed(curve) {
++		a, b = b, a
++		for i := 0; i < 2; i++ {
++			curve[i], curve[3-i] = curve[3-i], curve[i]
++			projected[i], projected[3-i] = projected[3-i], projected[i]
++		}
++	}
++	frame := patchClipFrame(projected[:], m.constantW)
++	var clip patchCurve
++	for i, point := range projected {
++		clip[i] = frame.point(point)
++	}
++	type segment struct {
++		a, b         int
++		object, clip patchCurve
++	}
++	stack := []segment{{a, b, curve, clip}}
++	for len(stack) > 0 {
++		s := stack[len(stack)-1]
++		stack = stack[:len(stack)-1]
++		ends := [2]patchSample{
++			{s.clip[0], frame.point(m.vertices[s.a].clip)},
++			{s.clip[3], frame.point(m.vertices[s.b].clip)},
++		}
++		// The bound also applies to triangles collapsed onto this
++		// interval. Leave slack so thin triangles incident on the fixed
++		// boundary can pass the same bound with nonzero height.
++		net := patchGrid{s.clip, s.clip, s.clip, s.clip}
++		if net.pixelError(frame, m.viewport, ends[:]) <= m.tolerance/2 {
++			continue
++		}
++		if len(m.triangles) >= m.limit {
++			return errPatchTriangleLimit
++		}
++		first, last := m.vertices[s.a].uv, m.vertices[s.b].uv
++		uv, ok := patchMidpoint(first, last)
++		// A boundary parameter must be representable in either
++		// orientation, even if this patch uses only one of them.
++		mirror := Vec2{1 - first[0], 1 - first[1]}
++		mirrorEnd := Vec2{1 - last[0], 1 - last[1]}
++		if _, mirrorOK := patchMidpoint(mirror, mirrorEnd); !ok || !mirrorOK {
++			return errPatchPrecision
++		}
++		left, right := s.object.bisect()
++		leftClip, rightClip := s.clip.bisect()
++		mid := len(m.vertices)
++		if err := m.addVertex(uv, left[3]); err != nil {
++			return err
++		}
++		m.splitEdge(s.a, s.b, mid, nil)
++		stack = append(stack, segment{mid, s.b, right, rightClip}, segment{s.a, mid, left, leftClip})
++	}
++	return nil
++}
++
++func patchCurveReversed(c patchCurve) bool {
++	for i := 0; i < 2; i++ {
++		for axis, x := range c[i] {
++			if y := c[3-i][axis]; x != y {
++				return x > y
++			}
++		}
++	}
++	return false
++}
++
++func (m *patchMesh) triangleError(tri [3]int) float64 {
++	first := m.vertices[tri[0]].uv
++	lo := [2]float64{float64(first[0]), float64(first[1])}
++	hi := lo
++	var samples [3]patchSample
++	for j, index := range tri {
++		vertex := m.vertices[index]
++		samples[j] = vertex.sample
++		for axis, x := range vertex.uv {
++			lo[axis] = math.Min(lo[axis], float64(x))
++			hi[axis] = math.Max(hi[axis], float64(x))
++		}
++	}
++	return m.clip.restrict(lo, hi).pixelError(m.frame, m.viewport, samples[:])
++}
++
++func (m *patchMesh) refineInterior() error {
++	pending := make([]int, len(m.triangles))
++	for i := range pending {
++		pending[i] = i
++	}
++	// Work breadth first to refine adjacent triangles at similar scales.
++	for next := 0; next < len(pending); next++ {
++		i := pending[next]
++		if m.triangles[i].checked {
++			continue
++		}
++		tri := m.triangles[i].vertices
++		if m.triangleError(tri) <= m.tolerance {
++			m.triangles[i].checked = true
++			continue
++		}
++		if m.limit-len(m.triangles) < 2 {
++			return errPatchTriangleLimit
++		}
++
++		// Bisect the longest available interior edge. For a triangle
++		// touching a fixed boundary segment, this also reduces its height.
++		var side int
++		var midUV Vec2
++		longest := -1.0
++		for j, from := range tri {
++			to := tri[(j+1)%3]
++			if _, interior := m.edges[[2]int{to, from}]; !interior {
++				continue
++			}
++			p, q := m.vertices[from].uv, m.vertices[to].uv
++			du, dv := float64(p[0])-float64(q[0]), float64(p[1])-float64(q[1])
++			length := du*du + dv*dv
++			if length > longest {
++				if uv, ok := patchMidpoint(p, q); ok {
++					side, midUV, longest = j, uv, length
++				}
++			}
++		}
++		if longest < 0 {
++			return errPatchPrecision
++		}
++		mid := len(m.vertices)
++		if err := m.addVertex(midUV, m.object.at(midUV)); err != nil {
++			return err
++		}
++		m.splitEdge(tri[side], tri[(side+1)%3], mid, &pending)
++	}
++	return nil
++}
+diff --git a/mgl32/bezier_patch_bounds.go b/mgl32/bezier_patch_bounds.go
+new file mode 100644
+index 0000000..6b8b107
+--- /dev/null
++++ b/mgl32/bezier_patch_bounds.go
+@@ -0,0 +1,370 @@
++// Copyright 2026 The go-gl Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package mgl32
++
++import (
++	"math"
++	"math/big"
++)
++
++type patchPoint [3]float64
++type patchCurve [4]patchPoint
++type patchGrid [4]patchCurve
++
++// Compare differences exactly, using the roundoff term from FastTwoSum.
++func patchSameStep(a, b, c, d patchPoint) bool {
++	difference := func(x, y float64) (float64, float64) {
++		delta := x - y
++		if math.Abs(x) >= math.Abs(y) {
++			return delta, -y - (delta - x)
++		}
++		return delta, x - (delta + y)
++	}
++	for i := range a {
++		x, xerr := difference(a[i], b[i])
++		y, yerr := difference(c[i], d[i])
++		if x != y || xerr != yerr || !patchFinite(x) {
++			return false
++		}
++	}
++	return true
++}
++
++func (c patchCurve) affine() bool {
++	return patchSameStep(c[1], c[0], c[2], c[1]) && patchSameStep(c[1], c[0], c[3], c[2])
++}
++
++func (p patchGrid) affine() bool {
++	for i, row := range p {
++		for j := range row {
++			if i > 0 && !patchSameStep(p[1][0], p[0][0], p[i][j], p[i-1][j]) {
++				return false
++			}
++			if j > 0 && !patchSameStep(p[0][1], p[0][0], row[j], row[j-1]) {
++				return false
++			}
++		}
++	}
++	return true
++}
++
++func patchFinite(x float64) bool {
++	return !math.IsNaN(x) && !math.IsInf(x, 0)
++}
++
++func patchLerp(a, b patchPoint, t float64) patchPoint {
++	if t == 0 {
++		return a
++	}
++	if t == 1 {
++		return b
++	}
++	var point patchPoint
++	for i, x := range a {
++		y := b[i]
++		switch {
++		case x == y:
++			point[i] = x
++		case t == 0.5 && !math.IsInf(x+y, 0):
++			point[i] = (x + y) / 2
++		default:
++			point[i] = (1-t)*x + t*y
++			// A convex combination stays within the finite input range,
++			// even if rounding the two products made their sum overflow.
++			point[i] = math.Max(math.Min(x, y), math.Min(math.Max(x, y), point[i]))
++		}
++	}
++	return point
++}
++
++func (c patchCurve) at(t float64) patchPoint {
++	a, b, d := patchLerp(c[0], c[1], t), patchLerp(c[1], c[2], t), patchLerp(c[2], c[3], t)
++	return patchLerp(patchLerp(a, b, t), patchLerp(b, d, t), t)
++}
++
++func (c patchCurve) bisect() (patchCurve, patchCurve) {
++	a, b, d := patchLerp(c[0], c[1], 0.5), patchLerp(c[1], c[2], 0.5), patchLerp(c[2], c[3], 0.5)
++	e, f := patchLerp(a, b, 0.5), patchLerp(b, d, 0.5)
++	mid := patchLerp(e, f, 0.5)
++	return patchCurve{c[0], a, e, mid}, patchCurve{mid, f, d, c[3]}
++}
++
++// Restrict the cubic to [lo, hi] by evaluating its blossom at lo and hi.
++// This also works when lo == hi, without division by the interval length.
++func (c patchCurve) restrict(lo, hi float64) patchCurve {
++	if lo == 0 && hi == 1 {
++		return c
++	}
++	var a, b [3]patchPoint
++	for i := range a {
++		a[i] = patchLerp(c[i], c[i+1], lo)
++		b[i] = patchLerp(c[i], c[i+1], hi)
++	}
++	aa0, aa1 := patchLerp(a[0], a[1], lo), patchLerp(a[1], a[2], lo)
++	ab0, ab1 := patchLerp(a[0], a[1], hi), patchLerp(a[1], a[2], hi)
++	bb0, bb1 := patchLerp(b[0], b[1], hi), patchLerp(b[1], b[2], hi)
++	return patchCurve{
++		patchLerp(aa0, aa1, lo),
++		patchLerp(aa0, aa1, hi),
++		patchLerp(ab0, ab1, hi),
++		patchLerp(bb0, bb1, hi),
++	}
++}
++
++func (p patchGrid) at(uv Vec2) patchPoint {
++	var c patchCurve
++	for i, row := range p {
++		c[i] = row.at(float64(uv[1]))
++	}
++	return c.at(float64(uv[0]))
++}
++
++func (p patchGrid) restrict(lo, hi [2]float64) patchGrid {
++	for i := range p {
++		p[i] = p[i].restrict(lo[1], hi[1])
++	}
++	if lo[0] != 0 || hi[0] != 1 {
++		for j := range p[0] {
++			col := patchCurve{p[0][j], p[1][j], p[2][j], p[3][j]}.restrict(lo[0], hi[0])
++			for i := range p {
++				p[i][j] = col[i]
++			}
++		}
++	}
++	return p
++}
++
++// Keep the clip coordinates' exponents separate until choosing a common
++// scale for each component. An MVP can produce useful projections even when
++// its unscaled clip coordinates would overflow or underflow.
++type patchFloat struct {
++	fraction float64
++	exponent int
++}
++
++type patchClip [3]patchFloat
++
++type patchFrame struct {
++	exponent  [3]int
++	nonzero   [3]bool
++	constantW bool
++}
++
++func patchDot(row, p [4]float64) patchFloat {
++	var sum, magnitude float64
++	safe := true
++	for i, x := range row {
++		term := x * p[i]
++		if x != 0 && p[i] != 0 && math.Abs(term) < 2.2250738585072014e-308 {
++			safe = false
++		}
++		sum += term
++		magnitude += math.Abs(term)
++	}
++	if safe && patchFinite(magnitude) && (magnitude == 0 || math.Abs(sum) >= magnitude/16) {
++		f, e := math.Frexp(sum)
++		return patchFloat{f, e}
++	}
++
++	// A product of two float64s can use 106 significand bits and its
++	// nonzero bits lie between powers -2148 and 2047. The sum of four
++	// such products fits exactly in 4200 bits, even with cancellation.
++	var total, term, factor, fraction big.Float
++	total.SetPrec(4200)
++	term.SetPrec(106)
++	for i, x := range row {
++		term.SetFloat64(x)
++		factor.SetFloat64(p[i])
++		total.Add(&total, term.Mul(&term, &factor))
++	}
++	e := total.MantExp(&fraction)
++	f, _ := fraction.Float64()
++	return patchFloat{f, e}
++}
++
++func patchClipFrame(points []patchClip, constantW bool) patchFrame {
++	frame := patchFrame{constantW: constantW}
++	for _, point := range points {
++		for i, x := range point {
++			if x.fraction != 0 && (!frame.nonzero[i] || x.exponent > frame.exponent[i]) {
++				frame.exponent[i], frame.nonzero[i] = x.exponent, true
++			}
++		}
++	}
++	return frame
++}
++
++func (f patchFrame) point(p patchClip) patchPoint {
++	return patchPoint{
++		math.Ldexp(p[0].fraction, p[0].exponent-f.exponent[0]),
++		math.Ldexp(p[1].fraction, p[1].exponent-f.exponent[1]),
++		math.Ldexp(p[2].fraction, p[2].exponent-f.exponent[2]),
++	}
++}
++
++type patchSample struct {
++	exact, returned patchPoint
++}
++
++// pixelError bounds interpolation error for a triangle (or a segment)
++// contained in this net's parameter rectangle. The restricted net uses
++// coordinates in [0,1]², so each barycentric variance is at most 1/4.
++// Taylor's remainder therefore bounds the homogeneous interpolation error
++// by (max |Puu| + 2 max |Puv| + max |Pvv|) / 8, componentwise.
++func (p patchGrid) pixelError(frame patchFrame, viewport [2]float64, samples []patchSample) float64 {
++	// The fast dot product limits cancellation to a factor of 16.
++	// Allow for that and the rounding in de Casteljau's algorithm.
++	// Boundary bisection is limited by the precision of both t and 1-t.
++	const roundoff = 1e-13
++	const subnormalRoundoff = 256 * math.SmallestNonzeroFloat64
++	lowerW := func(w float64) float64 {
++		if frame.constantW {
++			return w
++		}
++		return w*(1-roundoff) - subnormalRoundoff
++	}
++	minW := p[0][0][2]
++	anchor := p[0][0]
++	var magnitude patchPoint
++	for i, nonzero := range frame.nonzero {
++		if nonzero && i != 2 {
++			magnitude[i] = 1
++		}
++	}
++	for _, row := range p {
++		for _, point := range row {
++			minW = math.Min(minW, point[2])
++			// Break ties independently of input order, including
++			// for the two halves of a palindromic boundary curve.
++			if point[2] > anchor[2] || point[2] == anchor[2] &&
++				(point[0] > anchor[0] || point[0] == anchor[0] && point[1] > anchor[1]) {
++				anchor = point
++			}
++		}
++	}
++	minW = lowerW(minW)
++	if minW <= 0 {
++		return math.Inf(1)
++	}
++	magnitude[2] = anchor[2]
++	for _, s := range samples {
++		for i, x := range s.returned {
++			magnitude[i] = math.Max(magnitude[i], math.Abs(x))
++		}
++	}
++	// Shift the projected origin to keep a constant screen translation
++	// from inflating the bound when w varies.
++	var origin [2]float64
++	for i := range origin {
++		if q := anchor[i] / anchor[2]; patchFinite(q) {
++			origin[i] = q
++		}
++	}
++	var uncertainty patchPoint
++	for i, size := range magnitude {
++		if size != 0 && (i != 2 || !frame.constantW) {
++			uncertainty[i] = roundoff*size + subnormalRoundoff
++		}
++	}
++	for i := range origin {
++		uncertainty[i] += math.Abs(origin[i]) * uncertainty[2]
++	}
++	var radius [2]patchFloat
++	include := func(point patchPoint) bool {
++		w, we := math.Frexp(lowerW(point[2]))
++		if w <= 0 {
++			return false
++		}
++		for i := range radius {
++			x, xe := math.Frexp(math.Abs(point[i]-origin[i]*point[2]) + uncertainty[i])
++			if !patchFinite(x) {
++				return false
++			}
++			if x != 0 {
++				f, e := math.Frexp(x / w)
++				e += xe - we
++				if radius[i].fraction == 0 || e > radius[i].exponent || e == radius[i].exponent && f > radius[i].fraction {
++					radius[i] = patchFloat{f, e}
++				}
++			}
++		}
++		return true
++	}
++	for _, row := range p {
++		for _, point := range row {
++			if !include(point) {
++				return math.Inf(1)
++			}
++		}
++	}
++	var rounded patchPoint
++	for _, s := range samples {
++		if !include(s.returned) {
++			return math.Inf(1)
++		}
++		dw := s.exact[2] - s.returned[2]
++		for axis := range rounded {
++			d := s.exact[axis] - s.returned[axis]
++			if axis < 2 {
++				d -= origin[axis] * dw
++			}
++			rounded[axis] = math.Max(rounded[axis], math.Abs(d))
++		}
++	}
++
++	var bound patchPoint
++	for axis := range bound {
++		var uu, uv, vv float64
++		// Bernstein coefficients of the second derivatives are the
++		// corresponding second differences, scaled by 6, 9, and 6.
++		shifted := func(d, w float64) float64 {
++			if axis < 2 {
++				d -= origin[axis] * w
++			}
++			return math.Abs(d)
++		}
++		for i, row := range p {
++			for j, a := range row {
++				if i+2 < 4 {
++					b, c := p[i+1][j], p[i+2][j]
++					uu = math.Max(uu, shifted((a[axis]-b[axis])+(c[axis]-b[axis]), (a[2]-b[2])+(c[2]-b[2])))
++				}
++				if j+2 < 4 {
++					b, c := row[j+1], row[j+2]
++					vv = math.Max(vv, shifted((a[axis]-b[axis])+(c[axis]-b[axis]), (a[2]-b[2])+(c[2]-b[2])))
++				}
++				if i+1 < 4 && j+1 < 4 {
++					b, c, d := p[i+1][j], row[j+1], p[i+1][j+1]
++					uv = math.Max(uv, shifted((d[axis]-b[axis])-(c[axis]-a[axis]), (d[2]-b[2])-(c[2]-a[2])))
++				}
++			}
++		}
++		// Each second difference uses at most four uncertain values.
++		// Allow extra room for evaluating the differences and summing
++		// the derivative bounds and the vertex residual.
++		bound[axis] = (6*uu+18*uv+6*vv)/8 + rounded[axis] + 32*uncertainty[axis]
++	}
++
++	// With D = P - L in homogeneous coordinates, the projected
++	// difference is (D.xy - project(L)*D.w)/P.w. Positive weights put
++	// project(L) in the convex hull of the returned vertices' projections.
++	w, we := math.Frexp(minW)
++	dw, dwe := math.Frexp(bound[2])
++	scaleUp := func(fraction float64, exponent int) float64 {
++		if fraction == 0 {
++			return 0
++		}
++		return math.Nextafter(math.Ldexp(fraction, exponent), math.Inf(1))
++	}
++	var pixels [2]float64
++	for i := range pixels {
++		d, de := math.Frexp(bound[i])
++		scale := viewport[i] / w
++		e := frame.exponent[i] - frame.exponent[2] - we
++		pixels[i] = scaleUp(d*scale, de+e) +
++			scaleUp(dw*radius[i].fraction*scale, dwe+radius[i].exponent+e)
++	}
++	return math.Hypot(pixels[0], pixels[1])
++}
+diff --git a/mgl64/bezier_patch.go b/mgl64/bezier_patch.go
+new file mode 100644
+index 0000000..4bf1edf
+--- /dev/null
++++ b/mgl64/bezier_patch.go
+@@ -0,0 +1,394 @@
++// This file is generated from mgl32/bezier_patch.go; DO NOT EDIT
++
++// Copyright 2026 The go-gl Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package mgl64
++
++import (
++	"errors"
++	"math"
++)
++
++// TessellateBezierPatch meshes a bicubic Bézier patch defined by a 4×4
++// control grid indexed as cPoints[u][v]. The returned object-space positions
++// and UVs are in triangle order, counterclockwise in the unit square.
++//
++// At every UV, the projection of the triangle's barycentric interpolation
++// is within pixelTolerance pixels of the exact patch projection. Projection
++// uses the OpenGL MVP matrix and perspective division. Boundaries with
++// matching control points get the same segments under the same view and
++// tolerance, including when their control points are reversed.
++//
++// The control points, matrix, and tolerance must be finite. Both viewport
++// dimensions must be positive, the tolerance must be nonnegative, and each
++// control point must have positive clip-space w. If a mesh cannot be produced
++// within maxTriangles or the available precision, TessellateBezierPatch
++// returns an error and no triangles.
++func TessellateBezierPatch(cPoints [][]Vec3, mvp Mat4, width, height int, pixelTolerance float64, maxTriangles int) ([]Vec3, []Vec2, error) {
++	if width <= 0 || height <= 0 || pixelTolerance < 0 || !patchFinite(float64(pixelTolerance)) {
++		return nil, nil, errors.New("invalid Bézier patch viewport or pixel tolerance")
++	}
++	if maxTriangles < 2 {
++		return nil, nil, errPatchTriangleLimit
++	}
++	for _, x := range mvp {
++		if !patchFinite(float64(x)) {
++			return nil, nil, errors.New("Bézier patch MVP must be finite")
++		}
++	}
++
++	mesh := patchMesh{
++		edges:     make(map[[2]int]int),
++		viewport:  [2]float64{float64(width) / 2, float64(height) / 2},
++		tolerance: float64(pixelTolerance),
++		limit:     maxTriangles,
++	}
++	// Only x, y, and w are used in the screen-space comparison.
++	for axis, row := range [3]int{0, 1, 3} {
++		for col := 0; col < 4; col++ {
++			mesh.rows[axis][col] = float64(mvp.At(row, col))
++		}
++	}
++	wTerms, wColumn := 0, 0
++	for i, x := range mesh.rows[2] {
++		if x != 0 {
++			wTerms, wColumn = wTerms+1, i
++		}
++	}
++	if wTerms == 1 {
++		// With one w term, the matching x and y terms contribute a
++		// constant screen translation. Remove it before the dot
++		// products can round away small displacements.
++		mesh.rows[0][wColumn], mesh.rows[1][wColumn] = 0, 0
++		mesh.constantW = wColumn == 3
++	}
++	if len(cPoints) != 4 {
++		return nil, nil, errPatchGrid
++	}
++	var clip [16]patchClip
++	for i, row := range cPoints {
++		if len(row) != 4 {
++			return nil, nil, errPatchGrid
++		}
++		for j, p := range row {
++			point := patchPoint{float64(p[0]), float64(p[1]), float64(p[2])}
++			for _, x := range point {
++				if !patchFinite(x) {
++					return nil, nil, errors.New("Bézier patch control points must be finite")
++				}
++			}
++			mesh.object[i][j] = point
++			clip[4*i+j] = mesh.project(point)
++			if clip[4*i+j][2].fraction <= 0 {
++				return nil, nil, errors.New("Bézier patch control points must have positive clip-space w")
++			}
++		}
++	}
++	corners := [4]Vec2{{0, 0}, {1, 0}, {1, 1}, {0, 1}}
++	initial := [2][3]int{{0, 1, 2}, {0, 2, 3}}
++	if mesh.object.affine() {
++		positions := make([]Vec3, 0, 6)
++		uvs := make([]Vec2, 0, 6)
++		for _, tri := range initial {
++			for _, i := range tri {
++				uv := corners[i]
++				positions = append(positions, cPoints[3*int(uv[0])][3*int(uv[1])])
++				uvs = append(uvs, uv)
++			}
++		}
++		return positions, uvs, nil
++	}
++
++	mesh.frame = patchClipFrame(clip[:], mesh.constantW)
++	for i := range mesh.clip {
++		for j := range mesh.clip[i] {
++			mesh.clip[i][j] = mesh.frame.point(clip[4*i+j])
++			if mesh.clip[i][j][2] == 0 {
++				return nil, nil, errPatchPrecision
++			}
++		}
++	}
++
++	for _, uv := range corners {
++		if err := mesh.addVertex(uv, mesh.object[3*int(uv[0])][3*int(uv[1])]); err != nil {
++			return nil, nil, err
++		}
++	}
++	for i, tri := range initial {
++		mesh.setTriangle(i, tri)
++	}
++	for a, start := range corners {
++		b := (a + 1) % len(corners)
++		end := corners[b]
++		var curve patchCurve
++		var projected [4]patchClip
++		for k := range curve {
++			u := (3-k)*int(start[0]) + k*int(end[0])
++			v := (3-k)*int(start[1]) + k*int(end[1])
++			curve[k], projected[k] = mesh.object[u][v], clip[4*u+v]
++		}
++		if err := mesh.refineBoundary(a, b, curve, projected); err != nil {
++			return nil, nil, err
++		}
++	}
++	if err := mesh.refineInterior(); err != nil {
++		return nil, nil, err
++	}
++
++	positions := make([]Vec3, 0, 3*len(mesh.triangles))
++	uvs := make([]Vec2, 0, cap(positions))
++	for _, triangle := range mesh.triangles {
++		for _, i := range triangle.vertices {
++			positions = append(positions, mesh.vertices[i].position)
++			uvs = append(uvs, mesh.vertices[i].uv)
++		}
++	}
++	return positions, uvs, nil
++}
++
++var (
++	errPatchGrid          = errors.New("Bézier patch requires a 4×4 control grid")
++	errPatchTriangleLimit = errors.New("Bézier patch triangle limit exceeded")
++	errPatchPrecision     = errors.New("insufficient precision to tessellate Bézier patch")
++)
++
++type patchVertex struct {
++	position Vec3
++	uv       Vec2
++	clip     patchClip
++	sample   patchSample
++}
++
++type patchTriangle struct {
++	vertices [3]int
++	checked  bool
++}
++
++type patchMesh struct {
++	object, clip patchGrid
++	rows         [3][4]float64
++	frame        patchFrame
++	constantW    bool
++	viewport     [2]float64
++	tolerance    float64
++	limit        int
++	vertices     []patchVertex
++	triangles    []patchTriangle
++	edges        map[[2]int]int // directed edge to its counterclockwise triangle
++}
++
++func (m *patchMesh) project(p patchPoint) patchClip {
++	v := [4]float64{p[0], p[1], p[2], 1}
++	return patchClip{patchDot(m.rows[0], v), patchDot(m.rows[1], v), patchDot(m.rows[2], v)}
++}
++
++func (m *patchMesh) addVertex(uv Vec2, p patchPoint) error {
++	position := Vec3{float64(p[0]), float64(p[1]), float64(p[2])}
++	clip := m.project(patchPoint{float64(position[0]), float64(position[1]), float64(position[2])})
++	returned := m.frame.point(clip)
++	if returned[2] <= 0 || !patchFinite(returned[2]) || !patchFinite(returned[0]) || !patchFinite(returned[1]) {
++		return errPatchPrecision
++	}
++	m.vertices = append(m.vertices, patchVertex{
++		position: position,
++		uv:       uv,
++		clip:     clip,
++		sample:   patchSample{m.clip.at(uv), returned},
++	})
++	return nil
++}
++
++func (m *patchMesh) setTriangle(i int, tri [3]int) {
++	if i == len(m.triangles) {
++		m.triangles = append(m.triangles, patchTriangle{vertices: tri})
++	} else {
++		old := m.triangles[i].vertices
++		for j, a := range old {
++			delete(m.edges, [2]int{a, old[(j+1)%3]})
++		}
++		m.triangles[i] = patchTriangle{vertices: tri}
++	}
++	for j, a := range tri {
++		m.edges[[2]int{a, tri[(j+1)%3]}] = i
++	}
++}
++
++// Split all triangles incident on the edge, so there are no hanging nodes.
++func (m *patchMesh) splitEdge(a, b, mid int, pending *[]int) {
++	for _, edge := range [2][2]int{{a, b}, {b, a}} {
++		i, ok := m.edges[edge]
++		if !ok {
++			continue
++		}
++		for _, c := range m.triangles[i].vertices {
++			if c != a && c != b {
++				j := len(m.triangles)
++				m.setTriangle(i, [3]int{edge[0], mid, c})
++				m.setTriangle(j, [3]int{mid, edge[1], c})
++				if pending != nil {
++					*pending = append(*pending, i, j)
++				}
++				break
++			}
++		}
++	}
++}
++
++// Only return exact, representable midpoints. Moving a midpoint off the
++// split edge could change winding or leave a gap between its two triangles.
++func patchMidpoint(a, b Vec2) (mid Vec2, ok bool) {
++	for i := range mid {
++		x, y := float64(a[i]), float64(b[i])
++		if x < y {
++			x, y = y, x
++		}
++		sum := x + y
++		mid[i] = float64(sum / 2)
++		// x >= y >= 0 makes sum - x exact by Sterbenz's lemma.
++		if sum-x != y || 2*float64(mid[i]) != sum {
++			return mid, false
++		}
++	}
++	return mid, mid != a && mid != b
++}
++
++func (m *patchMesh) refineBoundary(a, b int, curve patchCurve, projected [4]patchClip) error {
++	if curve.affine() {
++		return nil
++	}
++	// Canonicalize the order of the entire control sequence, including
++	// when the two endpoints are equal.
++	if patchCurveReversed(curve) {
++		a, b = b, a
++		for i := 0; i < 2; i++ {
++			curve[i], curve[3-i] = curve[3-i], curve[i]
++			projected[i], projected[3-i] = projected[3-i], projected[i]
++		}
++	}
++	frame := patchClipFrame(projected[:], m.constantW)
++	var clip patchCurve
++	for i, point := range projected {
++		clip[i] = frame.point(point)
++	}
++	type segment struct {
++		a, b         int
++		object, clip patchCurve
++	}
++	stack := []segment{{a, b, curve, clip}}
++	for len(stack) > 0 {
++		s := stack[len(stack)-1]
++		stack = stack[:len(stack)-1]
++		ends := [2]patchSample{
++			{s.clip[0], frame.point(m.vertices[s.a].clip)},
++			{s.clip[3], frame.point(m.vertices[s.b].clip)},
++		}
++		// The bound also applies to triangles collapsed onto this
++		// interval. Leave slack so thin triangles incident on the fixed
++		// boundary can pass the same bound with nonzero height.
++		net := patchGrid{s.clip, s.clip, s.clip, s.clip}
++		if net.pixelError(frame, m.viewport, ends[:]) <= m.tolerance/2 {
++			continue
++		}
++		if len(m.triangles) >= m.limit {
++			return errPatchTriangleLimit
++		}
++		first, last := m.vertices[s.a].uv, m.vertices[s.b].uv
++		uv, ok := patchMidpoint(first, last)
++		// A boundary parameter must be representable in either
++		// orientation, even if this patch uses only one of them.
++		mirror := Vec2{1 - first[0], 1 - first[1]}
++		mirrorEnd := Vec2{1 - last[0], 1 - last[1]}
++		if _, mirrorOK := patchMidpoint(mirror, mirrorEnd); !ok || !mirrorOK {
++			return errPatchPrecision
++		}
++		left, right := s.object.bisect()
++		leftClip, rightClip := s.clip.bisect()
++		mid := len(m.vertices)
++		if err := m.addVertex(uv, left[3]); err != nil {
++			return err
++		}
++		m.splitEdge(s.a, s.b, mid, nil)
++		stack = append(stack, segment{mid, s.b, right, rightClip}, segment{s.a, mid, left, leftClip})
++	}
++	return nil
++}
++
++func patchCurveReversed(c patchCurve) bool {
++	for i := 0; i < 2; i++ {
++		for axis, x := range c[i] {
++			if y := c[3-i][axis]; x != y {
++				return x > y
++			}
++		}
++	}
++	return false
++}
++
++func (m *patchMesh) triangleError(tri [3]int) float64 {
++	first := m.vertices[tri[0]].uv
++	lo := [2]float64{float64(first[0]), float64(first[1])}
++	hi := lo
++	var samples [3]patchSample
++	for j, index := range tri {
++		vertex := m.vertices[index]
++		samples[j] = vertex.sample
++		for axis, x := range vertex.uv {
++			lo[axis] = math.Min(lo[axis], float64(x))
++			hi[axis] = math.Max(hi[axis], float64(x))
++		}
++	}
++	return m.clip.restrict(lo, hi).pixelError(m.frame, m.viewport, samples[:])
++}
++
++func (m *patchMesh) refineInterior() error {
++	pending := make([]int, len(m.triangles))
++	for i := range pending {
++		pending[i] = i
++	}
++	// Work breadth first to refine adjacent triangles at similar scales.
++	for next := 0; next < len(pending); next++ {
++		i := pending[next]
++		if m.triangles[i].checked {
++			continue
++		}
++		tri := m.triangles[i].vertices
++		if m.triangleError(tri) <= m.tolerance {
++			m.triangles[i].checked = true
++			continue
++		}
++		if m.limit-len(m.triangles) < 2 {
++			return errPatchTriangleLimit
++		}
++
++		// Bisect the longest available interior edge. For a triangle
++		// touching a fixed boundary segment, this also reduces its height.
++		var side int
++		var midUV Vec2
++		longest := -1.0
++		for j, from := range tri {
++			to := tri[(j+1)%3]
++			if _, interior := m.edges[[2]int{to, from}]; !interior {
++				continue
++			}
++			p, q := m.vertices[from].uv, m.vertices[to].uv
++			du, dv := float64(p[0])-float64(q[0]), float64(p[1])-float64(q[1])
++			length := du*du + dv*dv
++			if length > longest {
++				if uv, ok := patchMidpoint(p, q); ok {
++					side, midUV, longest = j, uv, length
++				}
++			}
++		}
++		if longest < 0 {
++			return errPatchPrecision
++		}
++		mid := len(m.vertices)
++		if err := m.addVertex(midUV, m.object.at(midUV)); err != nil {
++			return err
++		}
++		m.splitEdge(tri[side], tri[(side+1)%3], mid, &pending)
++	}
++	return nil
++}
+diff --git a/mgl64/bezier_patch_bounds.go b/mgl64/bezier_patch_bounds.go
+new file mode 100644
+index 0000000..e4a223e
+--- /dev/null
++++ b/mgl64/bezier_patch_bounds.go
+@@ -0,0 +1,372 @@
++// This file is generated from mgl32/bezier_patch_bounds.go; DO NOT EDIT
++
++// Copyright 2026 The go-gl Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package mgl64
++
++import (
++	"math"
++	"math/big"
++)
++
++type patchPoint [3]float64
++type patchCurve [4]patchPoint
++type patchGrid [4]patchCurve
++
++// Compare differences exactly, using the roundoff term from FastTwoSum.
++func patchSameStep(a, b, c, d patchPoint) bool {
++	difference := func(x, y float64) (float64, float64) {
++		delta := x - y
++		if math.Abs(x) >= math.Abs(y) {
++			return delta, -y - (delta - x)
++		}
++		return delta, x - (delta + y)
++	}
++	for i := range a {
++		x, xerr := difference(a[i], b[i])
++		y, yerr := difference(c[i], d[i])
++		if x != y || xerr != yerr || !patchFinite(x) {
++			return false
++		}
++	}
++	return true
++}
++
++func (c patchCurve) affine() bool {
++	return patchSameStep(c[1], c[0], c[2], c[1]) && patchSameStep(c[1], c[0], c[3], c[2])
++}
++
++func (p patchGrid) affine() bool {
++	for i, row := range p {
++		for j := range row {
++			if i > 0 && !patchSameStep(p[1][0], p[0][0], p[i][j], p[i-1][j]) {
++				return false
++			}
++			if j > 0 && !patchSameStep(p[0][1], p[0][0], row[j], row[j-1]) {
++				return false
++			}
++		}
++	}
++	return true
++}
++
++func patchFinite(x float64) bool {
++	return !math.IsNaN(x) && !math.IsInf(x, 0)
++}
++
++func patchLerp(a, b patchPoint, t float64) patchPoint {
++	if t == 0 {
++		return a
++	}
++	if t == 1 {
++		return b
++	}
++	var point patchPoint
++	for i, x := range a {
++		y := b[i]
++		switch {
++		case x == y:
++			point[i] = x
++		case t == 0.5 && !math.IsInf(x+y, 0):
++			point[i] = (x + y) / 2
++		default:
++			point[i] = (1-t)*x + t*y
++			// A convex combination stays within the finite input range,
++			// even if rounding the two products made their sum overflow.
++			point[i] = math.Max(math.Min(x, y), math.Min(math.Max(x, y), point[i]))
++		}
++	}
++	return point
++}
++
++func (c patchCurve) at(t float64) patchPoint {
++	a, b, d := patchLerp(c[0], c[1], t), patchLerp(c[1], c[2], t), patchLerp(c[2], c[3], t)
++	return patchLerp(patchLerp(a, b, t), patchLerp(b, d, t), t)
++}
++
++func (c patchCurve) bisect() (patchCurve, patchCurve) {
++	a, b, d := patchLerp(c[0], c[1], 0.5), patchLerp(c[1], c[2], 0.5), patchLerp(c[2], c[3], 0.5)
++	e, f := patchLerp(a, b, 0.5), patchLerp(b, d, 0.5)
++	mid := patchLerp(e, f, 0.5)
++	return patchCurve{c[0], a, e, mid}, patchCurve{mid, f, d, c[3]}
++}
++
++// Restrict the cubic to [lo, hi] by evaluating its blossom at lo and hi.
++// This also works when lo == hi, without division by the interval length.
++func (c patchCurve) restrict(lo, hi float64) patchCurve {
++	if lo == 0 && hi == 1 {
++		return c
++	}
++	var a, b [3]patchPoint
++	for i := range a {
++		a[i] = patchLerp(c[i], c[i+1], lo)
++		b[i] = patchLerp(c[i], c[i+1], hi)
++	}
++	aa0, aa1 := patchLerp(a[0], a[1], lo), patchLerp(a[1], a[2], lo)
++	ab0, ab1 := patchLerp(a[0], a[1], hi), patchLerp(a[1], a[2], hi)
++	bb0, bb1 := patchLerp(b[0], b[1], hi), patchLerp(b[1], b[2], hi)
++	return patchCurve{
++		patchLerp(aa0, aa1, lo),
++		patchLerp(aa0, aa1, hi),
++		patchLerp(ab0, ab1, hi),
++		patchLerp(bb0, bb1, hi),
++	}
++}
++
++func (p patchGrid) at(uv Vec2) patchPoint {
++	var c patchCurve
++	for i, row := range p {
++		c[i] = row.at(float64(uv[1]))
++	}
++	return c.at(float64(uv[0]))
++}
++
++func (p patchGrid) restrict(lo, hi [2]float64) patchGrid {
++	for i := range p {
++		p[i] = p[i].restrict(lo[1], hi[1])
++	}
++	if lo[0] != 0 || hi[0] != 1 {
++		for j := range p[0] {
++			col := patchCurve{p[0][j], p[1][j], p[2][j], p[3][j]}.restrict(lo[0], hi[0])
++			for i := range p {
++				p[i][j] = col[i]
++			}
++		}
++	}
++	return p
++}
++
++// Keep the clip coordinates' exponents separate until choosing a common
++// scale for each component. An MVP can produce useful projections even when
++// its unscaled clip coordinates would overflow or underflow.
++type patchFloat struct {
++	fraction float64
++	exponent int
++}
++
++type patchClip [3]patchFloat
++
++type patchFrame struct {
++	exponent  [3]int
++	nonzero   [3]bool
++	constantW bool
++}
++
++func patchDot(row, p [4]float64) patchFloat {
++	var sum, magnitude float64
++	safe := true
++	for i, x := range row {
++		term := x * p[i]
++		if x != 0 && p[i] != 0 && math.Abs(term) < 2.2250738585072014e-308 {
++			safe = false
++		}
++		sum += term
++		magnitude += math.Abs(term)
++	}
++	if safe && patchFinite(magnitude) && (magnitude == 0 || math.Abs(sum) >= magnitude/16) {
++		f, e := math.Frexp(sum)
++		return patchFloat{f, e}
++	}
++
++	// A product of two float64s can use 106 significand bits and its
++	// nonzero bits lie between powers -2148 and 2047. The sum of four
++	// such products fits exactly in 4200 bits, even with cancellation.
++	var total, term, factor, fraction big.Float
++	total.SetPrec(4200)
++	term.SetPrec(106)
++	for i, x := range row {
++		term.SetFloat64(x)
++		factor.SetFloat64(p[i])
++		total.Add(&total, term.Mul(&term, &factor))
++	}
++	e := total.MantExp(&fraction)
++	f, _ := fraction.Float64()
++	return patchFloat{f, e}
++}
++
++func patchClipFrame(points []patchClip, constantW bool) patchFrame {
++	frame := patchFrame{constantW: constantW}
++	for _, point := range points {
++		for i, x := range point {
++			if x.fraction != 0 && (!frame.nonzero[i] || x.exponent > frame.exponent[i]) {
++				frame.exponent[i], frame.nonzero[i] = x.exponent, true
++			}
++		}
++	}
++	return frame
++}
++
++func (f patchFrame) point(p patchClip) patchPoint {
++	return patchPoint{
++		math.Ldexp(p[0].fraction, p[0].exponent-f.exponent[0]),
++		math.Ldexp(p[1].fraction, p[1].exponent-f.exponent[1]),
++		math.Ldexp(p[2].fraction, p[2].exponent-f.exponent[2]),
++	}
++}
++
++type patchSample struct {
++	exact, returned patchPoint
++}
++
++// pixelError bounds interpolation error for a triangle (or a segment)
++// contained in this net's parameter rectangle. The restricted net uses
++// coordinates in [0,1]², so each barycentric variance is at most 1/4.
++// Taylor's remainder therefore bounds the homogeneous interpolation error
++// by (max |Puu| + 2 max |Puv| + max |Pvv|) / 8, componentwise.
++func (p patchGrid) pixelError(frame patchFrame, viewport [2]float64, samples []patchSample) float64 {
++	// The fast dot product limits cancellation to a factor of 16.
++	// Allow for that and the rounding in de Casteljau's algorithm.
++	// Boundary bisection is limited by the precision of both t and 1-t.
++	const roundoff = 1e-13
++	const subnormalRoundoff = 256 * math.SmallestNonzeroFloat64
++	lowerW := func(w float64) float64 {
++		if frame.constantW {
++			return w
++		}
++		return w*(1-roundoff) - subnormalRoundoff
++	}
++	minW := p[0][0][2]
++	anchor := p[0][0]
++	var magnitude patchPoint
++	for i, nonzero := range frame.nonzero {
++		if nonzero && i != 2 {
++			magnitude[i] = 1
++		}
++	}
++	for _, row := range p {
++		for _, point := range row {
++			minW = math.Min(minW, point[2])
++			// Break ties independently of input order, including
++			// for the two halves of a palindromic boundary curve.
++			if point[2] > anchor[2] || point[2] == anchor[2] &&
++				(point[0] > anchor[0] || point[0] == anchor[0] && point[1] > anchor[1]) {
++				anchor = point
++			}
++		}
++	}
++	minW = lowerW(minW)
++	if minW <= 0 {
++		return math.Inf(1)
++	}
++	magnitude[2] = anchor[2]
++	for _, s := range samples {
++		for i, x := range s.returned {
++			magnitude[i] = math.Max(magnitude[i], math.Abs(x))
++		}
++	}
++	// Shift the projected origin to keep a constant screen translation
++	// from inflating the bound when w varies.
++	var origin [2]float64
++	for i := range origin {
++		if q := anchor[i] / anchor[2]; patchFinite(q) {
++			origin[i] = q
++		}
++	}
++	var uncertainty patchPoint
++	for i, size := range magnitude {
++		if size != 0 && (i != 2 || !frame.constantW) {
++			uncertainty[i] = roundoff*size + subnormalRoundoff
++		}
++	}
++	for i := range origin {
++		uncertainty[i] += math.Abs(origin[i]) * uncertainty[2]
++	}
++	var radius [2]patchFloat
++	include := func(point patchPoint) bool {
++		w, we := math.Frexp(lowerW(point[2]))
++		if w <= 0 {
++			return false
++		}
++		for i := range radius {
++			x, xe := math.Frexp(math.Abs(point[i]-origin[i]*point[2]) + uncertainty[i])
++			if !patchFinite(x) {
++				return false
++			}
++			if x != 0 {
++				f, e := math.Frexp(x / w)
++				e += xe - we
++				if radius[i].fraction == 0 || e > radius[i].exponent || e == radius[i].exponent && f > radius[i].fraction {
++					radius[i] = patchFloat{f, e}
++				}
++			}
++		}
++		return true
++	}
++	for _, row := range p {
++		for _, point := range row {
++			if !include(point) {
++				return math.Inf(1)
++			}
++		}
++	}
++	var rounded patchPoint
++	for _, s := range samples {
++		if !include(s.returned) {
++			return math.Inf(1)
++		}
++		dw := s.exact[2] - s.returned[2]
++		for axis := range rounded {
++			d := s.exact[axis] - s.returned[axis]
++			if axis < 2 {
++				d -= origin[axis] * dw
++			}
++			rounded[axis] = math.Max(rounded[axis], math.Abs(d))
++		}
++	}
++
++	var bound patchPoint
++	for axis := range bound {
++		var uu, uv, vv float64
++		// Bernstein coefficients of the second derivatives are the
++		// corresponding second differences, scaled by 6, 9, and 6.
++		shifted := func(d, w float64) float64 {
++			if axis < 2 {
++				d -= origin[axis] * w
++			}
++			return math.Abs(d)
++		}
++		for i, row := range p {
++			for j, a := range row {
++				if i+2 < 4 {
++					b, c := p[i+1][j], p[i+2][j]
++					uu = math.Max(uu, shifted((a[axis]-b[axis])+(c[axis]-b[axis]), (a[2]-b[2])+(c[2]-b[2])))
++				}
++				if j+2 < 4 {
++					b, c := row[j+1], row[j+2]
++					vv = math.Max(vv, shifted((a[axis]-b[axis])+(c[axis]-b[axis]), (a[2]-b[2])+(c[2]-b[2])))
++				}
++				if i+1 < 4 && j+1 < 4 {
++					b, c, d := p[i+1][j], row[j+1], p[i+1][j+1]
++					uv = math.Max(uv, shifted((d[axis]-b[axis])-(c[axis]-a[axis]), (d[2]-b[2])-(c[2]-a[2])))
++				}
++			}
++		}
++		// Each second difference uses at most four uncertain values.
++		// Allow extra room for evaluating the differences and summing
++		// the derivative bounds and the vertex residual.
++		bound[axis] = (6*uu+18*uv+6*vv)/8 + rounded[axis] + 32*uncertainty[axis]
++	}
++
++	// With D = P - L in homogeneous coordinates, the projected
++	// difference is (D.xy - project(L)*D.w)/P.w. Positive weights put
++	// project(L) in the convex hull of the returned vertices' projections.
++	w, we := math.Frexp(minW)
++	dw, dwe := math.Frexp(bound[2])
++	scaleUp := func(fraction float64, exponent int) float64 {
++		if fraction == 0 {
++			return 0
++		}
++		return math.Nextafter(math.Ldexp(fraction, exponent), math.Inf(1))
++	}
++	var pixels [2]float64
++	for i := range pixels {
++		d, de := math.Frexp(bound[i])
++		scale := viewport[i] / w
++		e := frame.exponent[i] - frame.exponent[2] - we
++		pixels[i] = scaleUp(d*scale, de+e) +
++			scaleUp(dw*radius[i].fraction*scale, dwe+radius[i].exponent+e)
++	}
++	return math.Hypot(pixels[0], pixels[1])
++}

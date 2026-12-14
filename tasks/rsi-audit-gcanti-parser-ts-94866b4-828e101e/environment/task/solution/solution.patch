@@ -1,0 +1,355 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 909a051..5f45f25 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -13,6 +13,13 @@
+ **Note**: Gaps between patch versions are faulty/broken releases. **Note**: A feature tagged as Experimental is in a
+ high state of flux, you're at risk of it changing without notice.
+ 
++# 0.7.1
++
++- **Polish**
++  - report parse errors at the furthest position where a parser failed, listing every expectation recorded there
++    (including the ones from backtracked alternatives, from the attempt that ended a `many` / `sepBy` / `manyTill` and
++    from `lookAhead`)
++
+ # 0.7.0
+ 
+ Upgrade `peerDependencies` to latest `fp-ts` (2.14.0), #60
+diff --git a/docs/modules/Parser.ts.md b/docs/modules/Parser.ts.md
+index 061c19b..f03a1ad 100644
+--- a/docs/modules/Parser.ts.md
++++ b/docs/modules/Parser.ts.md
+@@ -267,7 +267,11 @@ Added in v0.6.0
+ 
+ A parser combinator which returns the provided parser unchanged, except
+ that if it fails, the provided error message will be returned in the
+-ParseError`.
++`ParseError`.
++
++The provided parser is treated as a unit: if it fails, every failure that
++happened inside it is reported as `message` (at its own position); if it
++succeeds, the failures that happened inside it are discarded.
+ 
+ **Signature**
+ 
+diff --git a/src/ParseResult.ts b/src/ParseResult.ts
+index feb6dc5..0622fe9 100644
+--- a/src/ParseResult.ts
++++ b/src/ParseResult.ts
+@@ -1,9 +1,10 @@
+ /**
+  * @since 0.6.0
+  */
+-import { getMonoid } from 'fp-ts/lib/Array'
++import { getMonoid, uniq } from 'fp-ts/lib/Array'
+ import { Either, left, right } from 'fp-ts/lib/Either'
+ import { first, last, Semigroup, struct } from 'fp-ts/lib/Semigroup'
++import { Eq as StringEq } from 'fp-ts/lib/string'
+ 
+ import { Stream } from './Stream'
+ 
+@@ -77,19 +78,14 @@ export const error: <I, A = never>(input: Stream<I>, expected?: Array<string>, f
+  * @category combinators
+  * @since 0.6.0
+  */
+-export const withExpected: <I>(err: ParseError<I>, expected: Array<string>) => ParseError<I> = (err, expected) => ({
+-  ...err,
+-  expected
+-})
++export const withExpected: <I>(err: ParseError<I>, expected: Array<string>) => ParseError<I> = (err, expected) =>
++  failure({ ...err, expected }, getFailurePosition(err), err.fatal)
+ 
+ /**
+  * @category combinators
+  * @since 0.6.0
+  */
+-export const escalate: <I>(err: ParseError<I>) => ParseError<I> = (err) => ({
+-  ...err,
+-  fatal: true
+-})
++export const escalate: <I>(err: ParseError<I>) => ParseError<I> = (err) => failure(err, getFailurePosition(err), true)
+ 
+ /**
+  * @category combinators
+@@ -114,3 +110,86 @@ const getSemigroup = <I>(): Semigroup<ParseError<I>> => ({
+     }).concat(x, y)
+   }
+ })
++
++// -------------------------------------------------------------------------------------
++// furthest failure tracking
++// -------------------------------------------------------------------------------------
++
++/**
++ * Failures recorded while producing a successful result (e.g. the attempt that ended a `many`, an alternative that
++ * was backtracked over, a `lookAhead`), keyed by the success they were recorded in. They are kept out of the
++ * `ParseSuccess` object itself so that successful results stay structurally equal to the ones built by `success`.
++ */
++const furthestFailures = new WeakMap<ParseSuccess<any, any>, ParseError<any>>()
++
++/**
++ * Returns the furthest failure recorded while producing the given successful result, if any.
++ *
++ * @internal
++ */
++export const getFurthestFailure = <I>(s: ParseSuccess<I, unknown>): ParseError<I> | undefined => furthestFailures.get(s)
++
++/**
++ * Like `success`, but records the furthest failure encountered while producing it.
++ *
++ * @internal
++ */
++export const successWithFailure = <I, A>(
++  value: A,
++  next: Stream<I>,
++  start: Stream<I>,
++  failure: ParseError<I> | undefined
++): ParseResult<I, A> => {
++  const s: ParseSuccess<I, A> = { value, next, start }
++  if (failure !== undefined) {
++    furthestFailures.set(s, failure)
++  }
++  return right(s)
++}
++
++/**
++ * Positions where failures actually happened, when they differ from the reported (furthest) position. Used to keep
++ * the backtracking behaviour of `either` (which depends on where the alternatives failed) independent of the error
++ * reporting.
++ */
++const failurePositions = new WeakMap<ParseError<any>, number>()
++
++/**
++ * Returns the position where the given failure actually happened (as opposed to the furthest position, which is the
++ * one reported in `input`).
++ *
++ * @internal
++ */
++export const getFailurePosition = <I>(err: ParseError<I>): number => {
++  const position = failurePositions.get(err)
++  return position === undefined ? err.input.cursor : position
++}
++
++/**
++ * Builds a failure reported as `reported`, which actually happened at `position`.
++ *
++ * @internal
++ */
++export const failure = <I>(reported: ParseError<I>, position: number, fatal: boolean): ParseError<I> => {
++  const err: ParseError<I> = { input: reported.input, expected: reported.expected, fatal }
++  if (position !== err.input.cursor) {
++    failurePositions.set(err, position)
++  }
++  return err
++}
++
++/**
++ * Combines an earlier failure `x` with a later failure `y`, reporting the one at the furthest position. When both
++ * failures are at the same position their expectations are concatenated (without duplicates, in order of
++ * appearance). The result is otherwise the failure `y` (same actual position, same `fatal` flag).
++ *
++ * @internal
++ */
++export const mergeFailures = <I>(x: ParseError<I> | undefined, y: ParseError<I>): ParseError<I> => {
++  if (x === undefined || x.input.cursor < y.input.cursor) {
++    return y
++  }
++  const reported: ParseError<I> =
++    x.input.cursor > y.input.cursor ? x : { ...x, expected: uniq(StringEq)([...x.expected, ...y.expected]) }
++  return failure(reported, getFailurePosition(y), y.fatal)
++}
+diff --git a/src/Parser.ts b/src/Parser.ts
+index 832b1c6..bb9261e 100644
+--- a/src/Parser.ts
++++ b/src/Parser.ts
+@@ -20,7 +20,20 @@ import * as RNEA from 'fp-ts/lib/ReadonlyNonEmptyArray'
+ import { Refinement } from 'fp-ts/lib/Refinement'
+ import { Semigroup } from 'fp-ts/lib/Semigroup'
+ 
+-import { error, escalate, extend, ParseResult, ParseSuccess, success, withExpected } from './ParseResult'
++import {
++  error,
++  escalate,
++  failure as failureAt,
++  getFailurePosition,
++  getFurthestFailure,
++  mergeFailures,
++  ParseError,
++  ParseResult,
++  ParseSuccess,
++  success,
++  successWithFailure,
++  withExpected
++} from './ParseResult'
+ import { atEnd, getAndNext, Stream } from './Stream'
+ 
+ // -------------------------------------------------------------------------------------
+@@ -89,16 +102,23 @@ export const sat = <I>(predicate: Predicate<I>): Parser<I, I> =>
+ /**
+  * A parser combinator which returns the provided parser unchanged, except
+  * that if it fails, the provided error message will be returned in the
+- * ParseError`.
++ * `ParseError`.
++ *
++ * The provided parser is treated as a unit: if it fails, every failure that
++ * happened inside it is reported as `message` (at its own position); if it
++ * succeeds, the failures that happened inside it are discarded.
+  *
+  * @category combinators
+  * @since 0.6.0
+  */
+-export const expected: <I, A>(p: Parser<I, A>, message: string) => Parser<I, A> = (p, message) => (i) =>
+-  pipe(
+-    p(i),
+-    E.mapLeft((err) => withExpected(err, [message]))
+-  )
++export const expected: <I, A>(p: Parser<I, A>, message: string) => Parser<I, A> = (p, message) => (i) => {
++  const result = p(i)
++  if (E.isLeft(result)) {
++    return E.left(withExpected(result.left, [message]))
++  }
++  const s = result.right
++  return getFurthestFailure(s) === undefined ? result : success(s.value, s.next, s.start)
++}
+ 
+ /**
+  * The `item` parser consumes a single value, regardless of what it is,
+@@ -149,16 +169,18 @@ export const cutWith: <I, A, B>(p1: Parser<I, A>, p2: Parser<I, B>) => Parser<I,
+  * @category combinators
+  * @since 0.6.0
+  */
+-export const seq: <I, A, B>(fa: Parser<I, A>, f: (a: A) => Parser<I, B>) => Parser<I, B> = (fa, f) => (i) =>
+-  pipe(
+-    fa(i),
+-    E.chain((s) =>
+-      pipe(
+-        f(s.value)(s.next),
+-        E.chain((next) => success(next.value, next.next, i))
+-      )
+-    )
+-  )
++export const seq: <I, A, B>(fa: Parser<I, A>, f: (a: A) => Parser<I, B>) => Parser<I, B> = (fa, f) => (i) => {
++  const ra = fa(i)
++  if (E.isLeft(ra)) {
++    return ra
++  }
++  const failure = getFurthestFailure(ra.right)
++  const rb = f(ra.right.value)(ra.right.next)
++  if (E.isLeft(rb)) {
++    return failure === undefined ? rb : E.left(mergeFailures(failure, rb.left))
++  }
++  return successWithFailure(rb.right.value, rb.right.next, i, mergeOptionalFailures(failure, rb.right))
++}
+ 
+ /**
+  * The `either` combinator takes two parsers, runs the first on the input
+@@ -181,12 +203,20 @@ export const either: <I, A>(p: Parser<I, A>, f: () => Parser<I, A>) => Parser<I,
+   if (e.left.fatal) {
+     return e
+   }
+-  return pipe(
+-    f()(i),
+-    E.mapLeft((err) => extend(e.left, err))
+-  )
++  const r = f()(i)
++  if (E.isLeft(r)) {
++    // the second failure is fatal only if it happened further than the first one
++    const position1 = getFailurePosition(e.left)
++    const position2 = getFailurePosition(r.left)
++    return E.left(
++      failureAt(mergeFailures(e.left, r.left), Math.max(position1, position2), position2 > position1 && r.left.fatal)
++    )
++  }
++  return successWithFailure(r.right.value, r.right.next, r.right.start, mergeOptionalFailures(e.left, r.right))
+ }
+ 
++const withStartValue = <I, A>(a: A, start: Stream<I>): [A, Stream<I>] => [a, start]
++
+ /**
+  * Converts a parser into one which will return the point in the stream where
+  * it started parsing in addition to its parsed value.
+@@ -200,7 +230,7 @@ export const either: <I, A>(p: Parser<I, A>, f: () => Parser<I, A>) => Parser<I,
+ export const withStart: <I, A>(p: Parser<I, A>) => Parser<I, [A, Stream<I>]> = (p) => (i) =>
+   pipe(
+     p(i),
+-    E.map((s) => ({ ...s, value: [s.value, i] }))
++    E.chain((s) => successWithFailure(withStartValue(s.value, i), s.next, s.start, getFurthestFailure(s)))
+   )
+ 
+ /**
+@@ -350,7 +380,13 @@ export const filter: {
+   (i) =>
+     pipe(
+       p(i),
+-      E.chain((next) => (predicate(next.value) ? E.right(next) : error(i)))
++      E.chain((next) => {
++        if (predicate(next.value)) {
++          return E.right(next)
++        }
++        const err: ParseError<I> = { input: i, expected: [], fatal: false }
++        return E.left(mergeFailures(getFurthestFailure(next), err))
++      })
+     )
+ 
+ /**
+@@ -401,7 +437,7 @@ export const surroundedBy: <I, A>(bound: Parser<I, A>) => <B>(p: Parser<I, B>) =
+ export const lookAhead: <I, A>(p: Parser<I, A>) => Parser<I, A> = (p) => (i) =>
+   pipe(
+     p(i),
+-    E.chain((next) => success(next.value, i, i))
++    E.chain((next) => successWithFailure(next.value, i, i, getFurthestFailure(next)))
+   )
+ 
+ /**
+@@ -528,29 +564,43 @@ export const many1Till = <I, A, B>(
+ interface Next<I, A> {
+   readonly value: A
+   readonly stream: Stream<I>
++  readonly failure: ParseError<I> | undefined
++}
++
++/**
++ * Combines an earlier (optional) failure with the furthest failure recorded in a later successful result.
++ */
++const mergeOptionalFailures = <I>(
++  failure: ParseError<I> | undefined,
++  s: ParseSuccess<I, unknown>
++): ParseError<I> | undefined => {
++  const later = getFurthestFailure(s)
++  return later === undefined ? failure : mergeFailures(failure, later)
+ }
+ 
+ const map_: Monad2<URI>['map'] = (ma, f) => (i) =>
+   pipe(
+     ma(i),
+-    E.map((s) => ({ ...s, value: f(s.value) }))
++    E.chain((s) => successWithFailure(f(s.value), s.next, s.start, getFurthestFailure(s)))
+   )
+ const ap_: Monad2<URI>['ap'] = (mab, ma) => chain_(mab, (f) => map_(ma, f))
+ const chain_: Chain2<URI>['chain'] = (ma, f) => seq(ma, f)
+ const chainRec_: ChainRec2<URI>['chainRec'] = <I, A, B>(a: A, f: (a: A) => Parser<I, E.Either<A, B>>): Parser<I, B> => {
+   const split =
+-    (start: Stream<I>) =>
++    (start: Stream<I>, failure: ParseError<I> | undefined) =>
+     (result: ParseSuccess<I, E.Either<A, B>>): E.Either<Next<I, A>, ParseResult<I, B>> =>
+       E.isLeft(result.value)
+-        ? E.left({ value: result.value.left, stream: result.next })
+-        : E.right(success(result.value.right, result.next, start))
++        ? E.left({ value: result.value.left, stream: result.next, failure })
++        : E.right(successWithFailure(result.value.right, result.next, start, failure))
+   return (start) =>
+-    tailRec({ value: a, stream: start }, (state) => {
++    tailRec<Next<I, A>, ParseResult<I, B>>({ value: a, stream: start, failure: undefined }, (state) => {
+       const result = f(state.value)(state.stream)
+       if (E.isLeft(result)) {
+-        return E.right(error(state.stream, result.left.expected, result.left.fatal))
++        // the failure is located at the start of the failing step
++        const err = mergeFailures(state.failure, result.left)
++        return E.right(E.left(failureAt(err, state.stream.cursor, err.fatal)))
+       }
+-      return split(start)(result.right)
++      return split(start, mergeOptionalFailures(state.failure, result.right))(result.right)
+     })
+ }
+ const alt_: Alt2<URI>['alt'] = (fa, that) => either(fa, that)

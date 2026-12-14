@@ -1,0 +1,639 @@
+diff --git a/__tests__/bake-plan.test.ts b/__tests__/bake-plan.test.ts
+new file mode 100644
+index 0000000..c76895d
+--- /dev/null
++++ b/__tests__/bake-plan.test.ts
+@@ -0,0 +1,633 @@
++import {execFile, execFileSync} from 'node:child_process';
++import {mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
++import {createServer} from 'node:http';
++import {tmpdir} from 'node:os';
++import {dirname, join, resolve} from 'node:path';
++import {fileURLToPath} from 'node:url';
++import {build} from 'esbuild';
++import {afterAll, afterEach, beforeAll, beforeEach, describe, expect, test} from 'vitest';
++
++import repoFixture from './fixtures/repo.json' with {type: 'json'};
++
++type StepInputs = Record<string, string>;
++type TargetOverrides = Record<string, StepInputs | undefined>;
++type Declaration = {paths?: string[]; 'depends-on'?: string[]; with?: StepInputs};
++type Manifest = Record<string, Declaration>;
++type Edits = Record<string, string | null>;
++type WorkflowEvent = {name: string; ref: string; sha: string; payload: object};
++type BakeTarget = {tags?: string[]; annotations?: string[]; labels?: Record<string, string>; args?: Record<string, string>};
++type BakeFile = {group?: Record<string, {targets: string[]}>; target?: Record<string, BakeTarget>};
++type ActionRun = {status: number; output: Map<string, string>; logs: string};
++
++const manifestPath = '.github/bake-plan.json';
++const ordinaryTarget = 'ordinary-metadata';
++const bakeOutputs = ['bake-file', 'bake-file-tags', 'bake-file-labels', 'bake-file-annotations'] as const;
++type BakeOutput = (typeof bakeOutputs)[number];
++const commitTime = '2025-02-03T04:05:06Z';
++const runTime = '2025-02-04T10:12:14Z';
++const newBranchBefore = '0'.repeat(40);
++const absentCommit = '9'.repeat(40);
++
++let runRoot: string;
++let testRoot: string;
++let workspace: string;
++let bundle: string;
++let clock: string;
++let gitEnv: NodeJS.ProcessEnv;
++let apiUrl: string;
++
++const api = createServer((request, response) => {
++  const repoUrl = `/repos/${repoFixture.full_name}`;
++  response.setHeader('Content-Type', 'application/json');
++  if (request.url === repoUrl) {
++    response.end(JSON.stringify(repoFixture));
++  } else if (request.url?.startsWith(`${repoUrl}/commits/`)) {
++    response.end(JSON.stringify({commit: {committer: {date: commitTime}}}));
++  } else {
++    response.statusCode = 404;
++    response.end(JSON.stringify({message: 'Route absent from the local GitHub fixture'}));
++  }
++});
++
++beforeAll(async () => {
++  const actionRoot = fileURLToPath(new URL('..', import.meta.url));
++  const {main} = JSON.parse(readFileSync(join(actionRoot, 'package.json'), 'utf8'));
++  runRoot = mkdtempSync(join(tmpdir(), 'bake-plan-test-'));
++  bundle = join(runRoot, 'action.cjs');
++  clock = join(runRoot, 'clock.cjs');
++  // Freeze the clock inside the action and leave the test runner's clock alone.
++  writeFileSync(
++    clock,
++    `const instant = Date.parse(${JSON.stringify(runTime)});
++globalThis.Date = new Proxy(Date, {
++  apply: Target => new Target(instant).toString(),
++  construct: (Target, args, receiver) => Reflect.construct(Target, args.length ? args : [instant], receiver),
++  get: (Target, key, receiver) => key === 'now' ? () => instant : Reflect.get(Target, key, receiver)
++});
++`
++  );
++  const emptyGitConfig = join(runRoot, 'gitconfig');
++  writeFileSync(emptyGitConfig, '');
++  gitEnv = {
++    PATH: process.env.PATH,
++    TZ: 'UTC',
++    GIT_CONFIG_NOSYSTEM: '1',
++    GIT_CONFIG_GLOBAL: emptyGitConfig,
++    GIT_AUTHOR_NAME: 'Release Engineer',
++    GIT_AUTHOR_EMAIL: 'release@example.invalid',
++    GIT_AUTHOR_DATE: commitTime,
++    GIT_COMMITTER_NAME: 'Release Engineer',
++    GIT_COMMITTER_EMAIL: 'release@example.invalid',
++    GIT_COMMITTER_DATE: commitTime
++  };
++  // Use the same source entry and bundle format as the package's build command.
++  await build({absWorkingDir: actionRoot, entryPoints: [main], outfile: bundle, bundle: true, platform: 'node', target: 'node24', format: 'cjs', keepNames: true});
++  await new Promise<void>((ready, fail) => {
++    api.once('error', fail);
++    api.listen(0, '127.0.0.1', ready);
++  });
++  const address = api.address();
++  if (address === null || typeof address === 'string') {
++    throw new Error('The local GitHub fixture has no TCP address');
++  }
++  apiUrl = `http://127.0.0.1:${address.port}`;
++});
++
++afterAll(async () => {
++  if (api.listening) {
++    await new Promise<void>((done, fail) => api.close(error => (error ? fail(error) : done())));
++  }
++  rmSync(runRoot, {recursive: true, force: true});
++});
++
++beforeEach(() => {
++  testRoot = mkdtempSync(join(runRoot, 'history-'));
++  workspace = join(testRoot, 'checkout');
++  mkdirSync(workspace);
++  git('init', '--quiet', '--initial-branch=main', '--template=');
++});
++
++afterEach(() => {
++  rmSync(testRoot, {recursive: true, force: true});
++});
++
++function git(...args: string[]): string {
++  return execFileSync('git', args, {cwd: workspace, env: gitEnv, encoding: 'utf8'}).trim();
++}
++
++function editTree(edits: Edits): void {
++  for (const [name, content] of Object.entries(edits)) {
++    const filename = join(workspace, name);
++    if (content === null) {
++      rmSync(filename);
++    } else {
++      mkdirSync(dirname(filename), {recursive: true});
++      writeFileSync(filename, content);
++    }
++  }
++}
++
++function commitStaged(message: string): string {
++  git('commit', '--quiet', '--allow-empty', '-m', message);
++  return git('rev-parse', 'HEAD');
++}
++
++function commit(message: string, edits: Edits = {}): string {
++  editTree(edits);
++  git('add', '--all');
++  return commitStaged(message);
++}
++
++function manifestFile(manifest: Manifest): Edits {
++  return {[manifestPath]: JSON.stringify(manifest)};
++}
++
++function initial(manifest: Manifest, files: Edits = {}): string {
++  return commit('Initial tree', {...manifestFile(manifest), ...files});
++}
++
++function watches(...paths: string[]): Declaration {
++  return {paths};
++}
++
++function dependsOn(...targets: string[]): Declaration {
++  return {'depends-on': targets};
++}
++
++function push(before: string, after: string, flags: {created?: boolean; forced?: boolean; ref?: string} = {}): WorkflowEvent {
++  const ref = flags.ref ?? 'refs/heads/main';
++  return {name: 'push', ref, sha: after, payload: {before, after, ref, commits: [{id: after, timestamp: commitTime}], ...flags}};
++}
++
++function pullRequest(base: string, head: string, checkoutSha: string): WorkflowEvent {
++  return {
++    name: 'pull_request',
++    ref: 'refs/pull/17/merge',
++    sha: checkoutSha,
++    payload: {number: 17, pull_request: {number: 17, base: {ref: 'main', sha: base}, head: {ref: 'feature', sha: head}}}
++  };
++}
++
++function mergedPullRequest(baseEdits: Edits, headEdits: Edits): WorkflowEvent {
++  git('switch', '--quiet', '-c', 'feature');
++  const head = commit('PR head', headEdits);
++  git('switch', '--quiet', 'main');
++  const base = commit('Advance PR base', baseEdits);
++  git('merge', '--quiet', '--no-ff', '--no-edit', 'feature');
++  return pullRequest(base, head, git('rev-parse', 'HEAD'));
++}
++
++function shallowCheckout(): void {
++  const shallow = join(testRoot, 'shallow');
++  git('clone', '--quiet', '--no-local', '--depth=1', '--no-single-branch', workspace, shallow);
++  workspace = shallow;
++  git('remote', 'remove', 'origin');
++}
++
++function readOutputs(filename: string): Map<string, string> {
++  const outputs = new Map<string, string>();
++  const lines = readFileSync(filename, 'utf8').split(/\r?\n/);
++  for (let line = 0; line < lines.length; line++) {
++    const entry = lines[line];
++    if (!entry) {
++      continue;
++    }
++    const multiline = /^([^=]+?)<<(.*)$/.exec(entry);
++    if (multiline) {
++      const [, name, delimiter] = multiline;
++      const end = lines.indexOf(delimiter, line + 1);
++      if (end === -1) {
++        throw new Error(`Unterminated step output ${name}`);
++      }
++      outputs.set(name, lines.slice(line + 1, end).join('\n'));
++      line = end;
++    } else {
++      const equals = entry.indexOf('=');
++      if (equals === -1) {
++        throw new Error(`Malformed step output ${entry}`);
++      }
++      outputs.set(entry.slice(0, equals), entry.slice(equals + 1));
++    }
++  }
++  return outputs;
++}
++
++async function runAction(event: WorkflowEvent, inputs: StepInputs, extraEnv: NodeJS.ProcessEnv = {}): Promise<ActionRun> {
++  const step = mkdtempSync(join(testRoot, 'step-'));
++  const eventFile = join(step, 'event.json');
++  const outputFile = join(step, 'output');
++  const stateFile = join(step, 'state');
++  writeFileSync(eventFile, JSON.stringify({repository: repoFixture, ...event.payload}));
++  writeFileSync(outputFile, '');
++  writeFileSync(stateFile, '');
++
++  const env: NodeJS.ProcessEnv = {
++    ...gitEnv,
++    NODE_OPTIONS: `--require=${JSON.stringify(clock)}`,
++    RUNNER_TEMP: step,
++    GITHUB_API_URL: apiUrl,
++    GITHUB_EVENT_NAME: event.name,
++    GITHUB_EVENT_PATH: eventFile,
++    GITHUB_REF: event.ref,
++    GITHUB_REPOSITORY: repoFixture.full_name,
++    GITHUB_SHA: event.sha,
++    GITHUB_WORKSPACE: workspace,
++    GITHUB_OUTPUT: outputFile,
++    GITHUB_STATE: stateFile,
++    DOCKER_METADATA_SET_OUTPUT_ENV: 'false',
++    ...extraEnv
++  };
++  for (const [name, value] of Object.entries({images: 'ghcr.io/example/default', 'bake-target': ordinaryTarget, 'github-token': 'local-test-token', ...inputs})) {
++    env[`INPUT_${name.replace(/ /g, '_').toUpperCase()}`] = value;
++  }
++
++  return new Promise((done, fail) => {
++    execFile(process.execPath, [bundle], {cwd: workspace, env}, (error, stdout, stderr) => {
++      if (error && typeof error.code !== 'number') {
++        fail(error);
++        return;
++      }
++      try {
++        done({status: Number(error?.code ?? 0), output: readOutputs(outputFile), logs: stdout + stderr});
++      } catch (error) {
++        fail(error);
++      }
++    });
++  });
++}
++
++function readBake(result: ActionRun, output: BakeOutput): BakeFile {
++  const filename = result.output.get(output);
++  if (!filename) {
++    throw new Error(`The action did not publish ${output}\n${result.logs}`);
++  }
++  return JSON.parse(readFileSync(resolve(workspace, filename), 'utf8'));
++}
++
++function successfulBake(result: ActionRun, output: BakeOutput): BakeFile {
++  if (result.status !== 0) {
++    throw new Error(`The action exited with ${result.status}\n${result.logs}`);
++  }
++  return readBake(result, output);
++}
++
++function plan(event: WorkflowEvent, inputs: StepInputs = {}, env: NodeJS.ProcessEnv = {}): Promise<ActionRun> {
++  return runAction(event, {...inputs, 'bake-plan': manifestPath}, env);
++}
++
++async function affected(event: WorkflowEvent): Promise<string[] | undefined> {
++  return successfulBake(await plan(event), 'bake-file')
++    .group?.affected?.targets?.slice()
++    .sort();
++}
++
++async function rejection(event: WorkflowEvent): Promise<{failed: boolean; published: string[]}> {
++  const result = await plan(event);
++  const published = bakeOutputs.filter(output => {
++    if (!result.output.has(output)) {
++      return false;
++    }
++    const bake = readBake(result, output);
++    const names = Object.keys(bake.target ?? {});
++    return Object.hasOwn(bake.group ?? {}, 'affected') || names.length !== 1 || names[0] !== ordinaryTarget;
++  });
++  return {failed: result.status !== 0, published};
++}
++
++function comparableTarget(target: BakeTarget): BakeTarget {
++  return {
++    ...target,
++    ...(target.tags && {tags: [...target.tags].sort()}),
++    ...(target.annotations && {annotations: [...target.annotations].sort()})
++  };
++}
++
++async function compareMetadata(event: WorkflowEvent, output: BakeOutput, inputs: StepInputs, overrides: TargetOverrides, env: NodeJS.ProcessEnv = {}) {
++  const file = successfulBake(await plan(event, inputs, env), output);
++  const actual = Object.fromEntries(Object.entries(file.target ?? {}).map(([name, target]) => [name, comparableTarget(target)]));
++  const expected: Record<string, BakeTarget> = {};
++  for (const [name, inputOverrides] of Object.entries(overrides)) {
++    const standalone = await runAction(event, {...inputs, ...inputOverrides, 'bake-target': name}, env);
++    const target = successfulBake(standalone, output).target?.[name];
++    if (!target) {
++      throw new Error(`The ordinary action did not define target ${name} in ${output}\n${standalone.logs}`);
++    }
++    expected[name] = comparableTarget(target);
++  }
++  return {actual, expected};
++}
++
++describe('push comparison', () => {
++  test('includes changes earlier in a multi-commit push', async () => {
++    const before = initial({api: watches('api.txt'), data: watches('data.txt'), docs: watches('docs.txt')}, {'api.txt': 'a', 'data.txt': 'a', 'docs.txt': 'a'});
++    commit('Update API', {'api.txt': 'b'});
++    const after = commit('Update data', {'data.txt': 'b'});
++    expect(await affected(push(before, after))).toEqual(['api', 'data']);
++  });
++
++  test('ignores watched changes reverted within the push', async () => {
++    const before = initial({api: watches('api.txt')}, {'api.txt': 'old'});
++    commit('Try API change', {'api.txt': 'temporary'});
++    const after = commit('Revert API change', {'api.txt': 'old'});
++    expect(await affected(push(before, after))).toEqual([]);
++  });
++
++  test('compares the previous branch tip on a force push', async () => {
++    const fork = initial({api: watches('api.txt'), worker: watches('worker.txt')}, {'api.txt': 'old', 'worker.txt': 'old'});
++    const before = commit('Original branch tip', {'api.txt': 'original change'});
++    git('switch', '--quiet', '--detach', fork);
++    const after = commit('Rewritten branch tip', {'worker.txt': 'replacement change'});
++    expect(await affected(push(before, after, {forced: true}))).toEqual(['api', 'worker']);
++  });
++
++  test('uses the event trees when the checkout points at a different commit', async () => {
++    const before = initial({api: watches('api.txt'), worker: watches('worker.txt')}, {'api.txt': 'old', 'worker.txt': 'old'});
++    const after = commit('Update API in push', {'api.txt': 'pushed change'});
++    commit('Checkout a different revision', {'api.txt': 'old', 'worker.txt': 'checkout-only change'});
++    expect(await affected(push(before, after))).toEqual(['api']);
++  });
++
++  test('uses the committed manifest when an edited copy is staged', async () => {
++    const before = initial({api: watches('api.txt')}, {'api.txt': 'old'});
++    const after = commit('Update API', {'api.txt': 'new'});
++    editTree(manifestFile({replacement: watches('api.txt')}));
++    git('add', '--', manifestPath);
++    expect(await affected(push(before, after))).toEqual(['api']);
++  });
++
++  test('uses an empty base for a branch first pushed at an existing commit', async () => {
++    const after = initial({api: watches('api.txt'), tools: {}}, {'api.txt': 'same at the existing commit'});
++    git('switch', '--quiet', '-c', 'release');
++    expect(await affected(push(newBranchBefore, after, {created: true, ref: 'refs/heads/release'}))).toEqual(['api', 'tools']);
++  });
++
++  test('uses an empty graph when an existing branch gains its first manifest', async () => {
++    const before = commit('Already tracked build inputs', {'api.txt': 'existing'});
++    const after = commit('Start planning builds', manifestFile({api: watches('api.txt'), worker: dependsOn('api')}));
++    expect(await affected(push(before, after))).toEqual(['api', 'worker']);
++  });
++
++  test('compares a shallow push checkout when both endpoint trees are available', async () => {
++    const before = initial({api: watches('api.txt')}, {'api.txt': 'old'});
++    git('branch', 'previous-tip', before);
++    const after = commit('Update API', {'api.txt': 'new'});
++    shallowCheckout();
++    expect(await affected(push(before, after))).toEqual(['api']);
++  });
++});
++
++describe('pull request comparison', () => {
++  test('excludes base-only changes even when the runner checks out a merge commit', async () => {
++    initial({api: watches('api.txt'), worker: watches('worker.txt')}, {'api.txt': 'old', 'worker.txt': 'old'});
++    const event = mergedPullRequest({'worker.txt': 'base change'}, {'api.txt': 'PR change'});
++    expect(await affected(event)).toEqual(['api']);
++  });
++
++  test('compares declarations with the merge base when both branches made the same edit', async () => {
++    initial({api: {}, worker: {}});
++    const edit = manifestFile({api: {with: {labels: 'org.example.track=next'}}, worker: {}});
++    const event = mergedPullRequest(edit, edit);
++    expect(await affected(event)).toEqual(['api']);
++  });
++
++  test('excludes targets declared only in the merged checkout and absent from the PR head', async () => {
++    initial({api: watches('api.txt')}, {'api.txt': 'old'});
++    const event = mergedPullRequest(manifestFile({api: watches('api.txt'), baseOnly: watches('api.txt')}), {'api.txt': 'PR change'});
++    expect(await affected(event)).toEqual(['api']);
++  });
++});
++
++describe('watched Git entries', () => {
++  test.each([
++    ['selects a target when one of its watched files changes', {api: watches('api.txt', 'common.txt'), worker: watches('worker.txt')}, {'api.txt': 'old', 'common.txt': 'same', 'worker.txt': 'same'}, {'api.txt': 'new'}, ['api']],
++    ['selects a target when its watched file first appears', {api: watches('api.txt'), docs: watches('docs.txt')}, {'docs.txt': 'same'}, {'api.txt': 'new'}, ['api']],
++    ['selects a target when its watched file is deleted', {api: watches('api.txt'), docs: watches('docs.txt')}, {'api.txt': 'old', 'docs.txt': 'same'}, {'api.txt': null}, ['api']],
++    [
++      'selects a target when a nested entry in its watched tree changes',
++      {api: watches('packages/api'), worker: watches('packages/worker')},
++      {'packages/api/deep/file': 'old', 'packages/worker/file': 'same'},
++      {'packages/api/deep/file': 'new'},
++      ['api']
++    ],
++    ['ignores a changed directory sharing only a text prefix with a watched path', {api: watches('packages/api')}, {'packages/api/file': 'same', 'packages/api-old/file': 'old'}, {'packages/api-old/file': 'new'}, []],
++    [
++      'matches filename brackets literally without expanding them',
++      {literal: watches('charts/[blue].txt'), pattern: watches('versions/v[12].txt')},
++      {'charts/[blue].txt': 'old', 'versions/v[12].txt': 'same', 'versions/v1.txt': 'old'},
++      {'charts/[blue].txt': 'new', 'versions/v1.txt': 'new'},
++      ['literal']
++    ],
++    ['matches a changed file whose name contains whitespace and non-ASCII characters', {docs: watches('docs/Release notes\tπ.txt')}, {'docs/Release notes\tπ.txt': 'old'}, {'docs/Release notes\tπ.txt': 'new'}, ['docs']],
++    ['selects a target when its watched file becomes a directory', {api: watches('assets/config')}, {'assets/config': 'old'}, {'assets/config': null, 'assets/config/entry': 'new'}, ['api']]
++  ] satisfies [string, Manifest, Edits, Edits, string[]][])('%s', async (_name, manifest, files, edits, expected) => {
++    const before = initial(manifest, files);
++    const after = commit('Change build input', edits);
++    expect(await affected(push(before, after))).toEqual(expected);
++  });
++
++  test('selects both watched directories on a cross-directory rename', async () => {
++    const before = initial({api: watches('services/api'), worker: watches('services/worker'), docs: watches('docs')}, {'services/api/template': 'unchanged bytes', 'services/worker/keep': 'same', 'docs/keep': 'same'});
++    renameSync(join(workspace, 'services/api/template'), join(workspace, 'services/worker/template'));
++    const after = commit('Move template from API to worker');
++    expect(await affected(push(before, after))).toEqual(['api', 'worker']);
++  });
++
++  test('distinguishes a literal backslash in a watched path from a directory separator', async () => {
++    const literalPath = 'services/api\\worker/config.txt';
++    const nestedPath = 'services/api/worker/config.txt';
++    const before = initial({literal: watches(literalPath), nested: watches(nestedPath)}, {[literalPath]: 'old', [nestedPath]: 'same'});
++    const after = commit('Edit the file under the literal directory name', {[literalPath]: 'new'});
++    expect(await affected(push(before, after))).toEqual(['literal']);
++  });
++
++  test('selects a target when a watched file changes only its executable bit', async () => {
++    const before = initial({api: watches('build.sh')}, {'build.sh': '#!/bin/sh\n'});
++    git('update-index', '--chmod=+x', '--', 'build.sh');
++    const after = commitStaged('Make build script executable');
++    expect(await affected(push(before, after))).toEqual(['api']);
++  });
++
++  test('does not follow the referent of an unchanged watched symlink', async () => {
++    symlinkSync('build.txt', join(workspace, 'build-link'));
++    const before = initial({link: watches('build-link'), source: watches('build.txt')}, {'build.txt': 'old'});
++    const after = commit('Edit symlink referent', {'build.txt': 'new'});
++    expect(await affected(push(before, after))).toEqual(['source']);
++  });
++
++  test('selects a target when its watched submodule pointer changes', async () => {
++    const sdk1 = commit('First SDK revision', {'sdk-source.txt': 'v1'});
++    const sdk2 = commit('Second SDK revision', {'sdk-source.txt': 'v2'});
++    editTree(manifestFile({api: watches('vendor/sdk')}));
++    git('add', '--', manifestPath);
++    git('update-index', '--add', '--cacheinfo', `160000,${sdk1},vendor/sdk`);
++    const before = commitStaged('Use first SDK revision');
++    git('update-index', '--cacheinfo', `160000,${sdk2},vendor/sdk`);
++    const after = commitStaged('Update SDK revision');
++    expect(await affected(push(before, after))).toEqual(['api']);
++  });
++});
++
++describe('manifest targets and dependencies', () => {
++  test.each([
++    ['selects a newly declared target with already tracked inputs', {api: {}}, {api: {}, worker: watches('worker.txt')}, {'worker.txt': 'same'}, ['worker']],
++    ['selects a target whose watch list changes while both paths remain unchanged', {api: watches('api-v1.txt'), worker: {}}, {api: watches('api-v2.txt'), worker: {}}, {'api-v1.txt': 'same', 'api-v2.txt': 'same'}, ['api']],
++    ['selects a target whose only edit is a metadata override', {api: {with: {labels: 'org.example.track=old'}}, worker: {}}, {api: {with: {labels: 'org.example.track=new'}}, worker: {}}, {}, ['api']],
++    ['selects a target that adds a link to an unchanged dependency', {api: {}, base: {}}, {api: dependsOn('base'), base: {}}, {}, ['api']]
++  ] satisfies [string, Manifest, Manifest, Edits, string[]][])('%s', async (_name, previous, current, files, expected) => {
++    const before = initial(previous, files);
++    const after = commit('Edit declarations', manifestFile(current));
++    expect(await affected(push(before, after))).toEqual(expected);
++  });
++
++  test('selects every consumer of a target that drops a dependency without file changes', async () => {
++    const graph = {edge: dependsOn('service'), service: dependsOn('runtime'), runtime: dependsOn('base', 'tools'), base: watches('base.txt'), tools: watches('tools.txt'), idle: {}};
++    const before = initial(graph, {'base.txt': 'same', 'tools.txt': 'same'});
++    const after = commit('Stop using tools in runtime', manifestFile({...graph, runtime: dependsOn('base')}));
++    expect(await affected(push(before, after))).toEqual(['edge', 'runtime', 'service']);
++  });
++
++  test('selects consumers once when a watched dependency changes below a diamond', async () => {
++    const graph = {release: dependsOn('bundle'), bundle: dependsOn('api', 'worker'), api: dependsOn('runtime'), worker: dependsOn('runtime'), runtime: watches('base.txt'), idle: {}};
++    const before = initial(graph, {'base.txt': 'old'});
++    const after = commit('Update common runtime', {'base.txt': 'new'});
++    expect(await affected(push(before, after))).toEqual(['api', 'bundle', 'release', 'runtime', 'worker']);
++  });
++
++  test('does not carry a consumer edit back to its dependency or other consumers', async () => {
++    const before = initial({api: {...dependsOn('base'), paths: ['api.txt']}, worker: dependsOn('base'), base: watches('base.txt')}, {'api.txt': 'old', 'base.txt': 'same'});
++    const after = commit('Edit API only', {'api.txt': 'new'});
++    expect(await affected(push(before, after))).toEqual(['api']);
++  });
++
++  test('publishes an empty affected group and no Bake targets after removing the last declaration', async () => {
++    const before = initial({api: watches('api.txt')}, {'api.txt': 'old'});
++    const after = commit('Retire the API image', {...manifestFile({}), 'api.txt': 'new'});
++    const result = await plan(push(before, after));
++    expect(successfulBake(result, 'bake-file').group?.affected?.targets).toEqual([]);
++    expect(bakeOutputs.map(output => Object.keys(successfulBake(result, output).target ?? {}))).toEqual([[], [], [], []]);
++  });
++
++  test('ignores JSON formatting changes between otherwise identical declarations', async () => {
++    const graph = {api: watches('api.txt'), worker: dependsOn('api')};
++    const before = initial(graph, {'api.txt': 'same'});
++    const after = commit('Format manifest', {[manifestPath]: JSON.stringify(graph, null, 2) + '\n'});
++    expect(await affected(push(before, after))).toEqual([]);
++  });
++});
++
++describe('planned Bake metadata', () => {
++  const cases = [
++    {
++      name: 'projects target-specific images and multiline tags into the tags file',
++      output: 'bake-file-tags',
++      inputs: {images: 'ghcr.io/example/shared', tags: 'type=ref,event=branch'},
++      overrides: {api: {images: 'ghcr.io/example/api\nregistry.example/api', tags: 'type=sha,format=long\n# release channel\ntype=raw,value=next-{{branch}}'}, worker: undefined},
++      env: {}
++    },
++    {
++      name: 'renders label overrides and inherited labels like ordinary steps',
++      output: 'bake-file-labels',
++      inputs: {labels: 'org.opencontainers.image.title=Shared title\norg.example.team=release'},
++      overrides: {api: {labels: 'org.opencontainers.image.title=API {{branch}}\norg.example.release=stable=enabled'}, worker: {images: 'ghcr.io/example/worker'}},
++      env: {}
++    },
++    {
++      name: 'renders each target annotation at the configured annotation levels',
++      output: 'bake-file-annotations',
++      inputs: {annotations: 'org.example.source=workflow'},
++      overrides: {api: {annotations: 'org.example.source=api-{{sha}}\norg.example.docs=https://example.invalid/readme#api'}, worker: {annotations: 'org.example.source=worker'}},
++      env: {DOCKER_METADATA_ANNOTATIONS_LEVELS: 'index,manifest'}
++    },
++    {
++      name: 'renders combined Bake metadata and build arguments with each target flavor',
++      output: 'bake-file',
++      inputs: {flavor: 'latest=true', tags: "type=raw,value={{date 'YYYYMMDD'}}"},
++      overrides: {api: {flavor: 'latest=false\nprefix=api-', labels: "org.example.commit-day={{commit_date 'YYYY-MM-DD'}}"}, worker: {}},
++      env: {}
++    }
++  ] satisfies {name: string; output: BakeOutput; inputs: StepInputs; overrides: TargetOverrides; env: NodeJS.ProcessEnv}[];
++
++  const namedCases = cases.map(({name, ...fixture}) => [name, fixture] as const);
++  test.each(namedCases)('%s', async (_name, {output, inputs, overrides, env}) => {
++    const graph = {api: {paths: ['api.txt'], with: overrides.api}, worker: {paths: ['worker.txt'], with: overrides.worker}, docs: watches('docs.txt')};
++    const before = initial(graph, {'api.txt': 'old', 'worker.txt': 'old', 'docs.txt': 'same'});
++    const after = commit('Update the two applications', {'api.txt': 'new', 'worker.txt': 'new'});
++    const {actual, expected} = await compareMetadata(push(before, after), output, inputs, overrides, env);
++    expect(actual).toEqual(expected);
++  });
++
++  test('renders PR head overrides in the same workflow context as a separate step', async () => {
++    const overrides = {api: {tags: 'type=sha,format=long', labels: 'org.example.branch={{base_ref}}'}};
++    initial({api: {with: {tags: 'type=ref,event=pr'}}, docs: watches('docs.txt')}, {'docs.txt': 'old'});
++    const event = mergedPullRequest({'docs.txt': 'base change'}, manifestFile({api: {with: overrides.api}, docs: watches('docs.txt')}));
++    const {actual, expected} = await compareMetadata(event, 'bake-file', {}, overrides);
++    expect(actual).toEqual(expected);
++  });
++});
++
++describe('rejection before Bake publication', () => {
++  const valid = {api: watches('api.txt')};
++  const noPlan = {failed: true, published: []};
++
++  test.each([
++    ['rejects malformed head JSON', '{"api":{},'],
++    ['rejects a head manifest without an object keyed by targets', JSON.stringify([{paths: ['api.txt']}])],
++    ['rejects a non-object declaration in the head manifest', JSON.stringify({...valid, worker: 42})],
++    ['rejects an absolute watched path', JSON.stringify({...valid, worker: watches('/outside/file')})],
++    ['rejects a watched path escaping the repository', JSON.stringify({...valid, worker: watches('../outside/file')})],
++    ['rejects a cycle even in a component separate from a changed target', JSON.stringify({...valid, base: dependsOn('worker'), worker: dependsOn('runtime'), runtime: dependsOn('base')})],
++    ['rejects an override with a tag type an ordinary step rejects', JSON.stringify({...valid, worker: {with: {tags: 'type=unknown,value=next'}}})],
++    ['rejects a failed metadata expansion without leaking a partial plan', JSON.stringify({...valid, worker: {with: {labels: "org.example.build={{date 'YYYY' unsupported='value'}}"}}})]
++  ])('%s', async (_name, document) => {
++    const before = initial(valid, {'api.txt': 'old'});
++    const after = commit('Update API and its plan', {[manifestPath]: document, 'api.txt': 'new'});
++    expect(await rejection(push(before, after))).toEqual(noPlan);
++  });
++
++  test('rejects a dependency still pointing to a deleted declaration', async () => {
++    const before = initial({...valid, worker: dependsOn('api')}, {'api.txt': 'same'});
++    const after = commit('Remove API but retain the dependency', manifestFile({worker: dependsOn('api')}));
++    expect(await rejection(push(before, after))).toEqual(noPlan);
++  });
++
++  test('rejects a missing head manifest even with an untracked copy in the checkout', async () => {
++    const before = initial(valid, {'api.txt': 'old'});
++    const after = commit('Delete the tracked manifest', {[manifestPath]: null, 'api.txt': 'new'});
++    editTree(manifestFile(valid));
++    expect(await rejection(push(before, after))).toEqual(noPlan);
++  });
++
++  test('rejects an invalid base graph even when the head fixes it', async () => {
++    const before = initial({...valid, cycle: dependsOn('cycle')}, {'api.txt': 'old'});
++    const after = commit('Repair base graph', {...manifestFile(valid), 'api.txt': 'new'});
++    expect(await rejection(push(before, after))).toEqual(noPlan);
++  });
++
++  test('rejects malformed label syntax even when no targets are affected', async () => {
++    const labels = 'org.example.track={{branch';
++    const before = initial({api: {...watches('api.txt'), with: {labels}}}, {'api.txt': 'same', 'README.md': 'old'});
++    const after = commit('Update documentation', {'README.md': 'new'});
++    const event = push(before, after);
++    expect((await runAction(event, {labels})).status).not.toBe(0);
++    expect(await rejection(event)).toEqual(noPlan);
++  });
++
++  test.each([
++    ['rejects an unavailable push before commit', (before: string, after: string) => push(absentCommit, after)],
++    ['rejects an unavailable push after commit', (before: string) => push(before, absentCommit)],
++    ['rejects an unavailable PR base commit', (_before: string, after: string) => pullRequest(absentCommit, after, after)],
++    ['rejects an unavailable PR head commit', (before: string, after: string) => pullRequest(before, absentCommit, after)]
++  ] as const)('%s', async (_name, event) => {
++    const before = initial(valid, {'api.txt': 'old'});
++    const after = commit('Update API', {'api.txt': 'new'});
++    expect(await rejection(event(before, after))).toEqual(noPlan);
++  });
++
++  test('rejects a shallow PR checkout with both tips but no available merge base', async () => {
++    initial({...valid, worker: watches('worker.txt')}, {'api.txt': 'old', 'worker.txt': 'old'});
++    const event = mergedPullRequest({'worker.txt': 'base change'}, {'api.txt': 'PR change'});
++    git('branch', 'base-tip', 'HEAD^1');
++    shallowCheckout();
++    expect(await rejection(event)).toEqual(noPlan);
++  });
++});

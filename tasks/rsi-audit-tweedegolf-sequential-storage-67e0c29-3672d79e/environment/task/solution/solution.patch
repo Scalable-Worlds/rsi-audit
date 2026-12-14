@@ -1,0 +1,645 @@
+diff --git a/src/item.rs b/src/item.rs
+index 373ed90..aeb5286 100644
+--- a/src/item.rs
++++ b/src/item.rs
+@@ -172,6 +172,78 @@ impl ItemHeader {
+         }
+     }
+ 
++    /// A buffered read can use a buffer sized for the payload, and must skip a torn
++    /// append even if its header claims a length larger than that buffer.
++    pub(crate) async fn read_buffered_item<'d, S: NorFlash>(
++        self,
++        flash: &mut S,
++        data_buffer: &'d mut [u8],
++        address: u32,
++        end_address: u32,
++    ) -> Result<MaybeItem<'d>, Error<S::Error>> {
++        let len = self.length as usize;
++        if data_buffer.len() >= round_up_to_alignment_usize::<S>(len) {
++            return self
++                .read_item(flash, data_buffer, address, end_address)
++                .await;
++        }
++
++        let output = data_buffer.get_mut(..len);
++        if !self.check_data(flash, address, output).await? {
++            return Ok(MaybeItem::Corrupted(self, data_buffer));
++        }
++        if data_buffer.len() < len {
++            return Err(Error::BufferTooSmall(len));
++        }
++        Ok(MaybeItem::Present(Item {
++            header: self,
++            item_data_buffer: data_buffer,
++        }))
++    }
++
++    /// Validate an item from a checked header using a bounded, aligned read buffer.
++    /// If supplied, `output` must hold the entire payload.
++    pub(crate) async fn check_data<S: NorFlash>(
++        &self,
++        flash: &mut S,
++        address: u32,
++        mut output: Option<&mut [u8]>,
++    ) -> Result<bool, Error<S::Error>> {
++        let Some(expected_crc) = self.crc else {
++            return Ok(false);
++        };
++        let len = self.length as usize;
++        let data_address = Self::data_address::<S>(address);
++        let mut buffer = AlignedBuf([0; MAX_WORD_SIZE]);
++        let chunk_size = round_down_to_alignment_usize::<S>(buffer.len());
++
++        // Retry a checksum mismatch as in read_item.
++        for _ in 0..2 {
++            let mut crc = CRC32_INITIAL;
++            for offset in (0..len).step_by(chunk_size) {
++                let chunk_len = (len - offset).min(chunk_size);
++                let read_len = round_up_to_alignment_usize::<S>(chunk_len);
++                flash
++                    .read(data_address + offset as u32, &mut buffer[..read_len])
++                    .await
++                    .map_err(|value| Error::Storage {
++                        value,
++                        #[cfg(feature = "_test")]
++                        backtrace: std::backtrace::Backtrace::capture(),
++                    })?;
++                let chunk = &buffer[..chunk_len];
++                crc = update_crc32(crc, chunk);
++                if let Some(output) = output.as_deref_mut() {
++                    output[offset..offset + chunk_len].copy_from_slice(chunk);
++                }
++            }
++            if adapt_crc32(!crc) == expected_crc {
++                return Ok(true);
++            }
++        }
++        Ok(false)
++    }
++
+     async fn write<S: NorFlash>(&self, flash: &mut S, address: u32) -> Result<(), Error<S::Error>> {
+         let mut buffer = AlignedBuf([0xFF; MAX_WORD_SIZE]);
+ 
+@@ -448,7 +520,11 @@ fn crc16(data: &[u8]) -> u16 {
+ 
+ /// Calculate the crc32 of the data as used by the crate.
+ fn adapted_crc32(data: &[u8]) -> NonZeroU32 {
+-    match crc32(data) {
++    adapt_crc32(crc32(data))
++}
++
++fn adapt_crc32(crc: u32) -> NonZeroU32 {
++    match crc {
+         // CRC may not be 0 as that already means 'erased'
+         0 => NonZeroU32::new(1).unwrap(),
+         // To aid in early shutoff/cancellation, we make sure that if the first byte of
+@@ -461,17 +537,15 @@ fn adapted_crc32(data: &[u8]) -> NonZeroU32 {
+     }
+ }
+ 
++// The usual 0xFFFF_FFFF initial value fails the crc32_all_ones_resistant test.
++const CRC32_INITIAL: u32 = 0xEEEE_EEEE;
++
+ fn crc32(data: &[u8]) -> u32 {
+-    // We use a modified initial value because the normal 0xFFFFFFF does not pass
+-    // the `crc32_all_ones_resistant` test
+-    crc32_with_initial(data, 0xEEEE_EEEE)
++    !update_crc32(CRC32_INITIAL, data)
+ }
+ 
+-fn crc32_with_initial(data: &[u8], initial: u32) -> u32 {
++fn update_crc32(mut crc: u32, data: &[u8]) -> u32 {
+     const POLY: u32 = 0x82f6_3b78; // Castagnoli
+-
+-    let mut crc = initial;
+-
+     for byte in data {
+         crc ^= u32::from(*byte);
+ 
+@@ -484,7 +558,7 @@ fn crc32_with_initial(data: &[u8], initial: u32) -> u32 {
+         }
+     }
+ 
+-    !crc
++    crc
+ }
+ 
+ impl<S: NorFlash, C: CacheImpl<KEY>, KEY> GenericStorage<S, C, KEY> {
+diff --git a/src/queue/buffered.rs b/src/queue/buffered.rs
+index d203068..ed2c991 100644
+--- a/src/queue/buffered.rs
++++ b/src/queue/buffered.rs
+@@ -13,9 +13,10 @@
+ //!
+ //! # Ordering
+ //!
+-//! FIFO ordering is preserved: flash items are always older than RAM items.
+-//! [`pop`][BufferedQueue::pop] and [`peek`][BufferedQueue::peek] read from flash first,
+-//! falling back to the oldest RAM item if flash is empty.
++//! With flash overwriting disabled, reads take the oldest item from flash or, if flash is
++//! empty, from RAM. An interrupted drain can leave an append whose outcome is unknown.
++//! The next read or drain checks whether the item reached flash. Until then, synchronous
++//! enqueues still count the RAM copy toward capacity and can evict it under `DiscardOldest`.
+ //!
+ //! # Power-fail note
+ //!
+@@ -47,6 +48,10 @@ struct RamRing<const N: usize> {
+     /// Total bytes occupied (length prefixes + data).
+     used: usize,
+     item_count: usize,
++    /// Destination of an append that may need to be checked after an interruption.
++    drain_address: Option<u32>,
++    /// Whether the copied item is still the RAM head.
++    draining_head: bool,
+ }
+ 
+ impl<const N: usize> RamRing<N> {
+@@ -58,6 +63,8 @@ impl<const N: usize> RamRing<N> {
+             write_pos: 0,
+             used: 0,
+             item_count: 0,
++            drain_address: None,
++            draining_head: false,
+         }
+     }
+ 
+@@ -146,6 +153,17 @@ impl<const N: usize> RamRing<N> {
+             self.read_pos = (self.read_pos + 2 + len) % N;
+             self.used -= 2 + len;
+             self.item_count -= 1;
++            self.draining_head = false;
++        }
++    }
++
++    fn finish_drain(&mut self, committed: bool) {
++        self.drain_address = None;
++        let head_retained = core::mem::take(&mut self.draining_head);
++        // If an enqueue already reclaimed this item's space, a confirmed drain
++        // can be ordered just before that enqueue. Leave the new head alone.
++        if committed && head_retained {
++            self.discard_oldest();
+         }
+     }
+ 
+@@ -172,6 +190,100 @@ impl<const N: usize> Default for RamRing<N> {
+     }
+ }
+ 
++enum RingAccess<'a, const N: usize> {
++    Local(&'a mut RamRing<N>),
++    #[cfg(feature = "shared-ram-ring")]
++    Shared(&'a SharedRamRing<N>),
++}
++
++impl<const N: usize> RingAccess<'_, N> {
++    fn with_ring<T>(&mut self, f: impl FnOnce(&mut RamRing<N>) -> T) -> T {
++        match self {
++            Self::Local(ring) => f(ring),
++            #[cfg(feature = "shared-ram-ring")]
++            Self::Shared(shared) => shared.ring.lock(|ring| f(&mut ring.borrow_mut())),
++        }
++    }
++
++    async fn resolve_drain<S: NorFlash, C: CacheImpl<()>>(
++        &mut self,
++        storage: &mut QueueStorage<S, C>,
++    ) -> Result<bool, Error<S::Error>> {
++        let Some(address) = self.with_ring(|ring| ring.drain_address) else {
++            return Ok(false);
++        };
++        let committed = storage.append_is_present(address).await?;
++        self.with_ring(|ring| ring.finish_drain(committed));
++        Ok(committed)
++    }
++
++    async fn drain_one<S: NorFlash, C: CacheImpl<()>>(
++        mut self,
++        storage: &mut QueueStorage<S, C>,
++        scratch: &mut [u8],
++        allow_overwrite: bool,
++    ) -> Result<bool, Error<S::Error>> {
++        if self.resolve_drain(storage).await? {
++            return Ok(true);
++        }
++        let Some(data) = self.with_ring(|ring| {
++            let data = ring.peek_into(scratch)?;
++            ring.draining_head = !allow_overwrite;
++            Some(data)
++        }) else {
++            return Ok(false);
++        };
++
++        if allow_overwrite {
++            storage.push(data, true).await?;
++            self.with_ring(RamRing::discard_oldest);
++            return Ok(true);
++        }
++
++        let result = storage
++            .push_with_address(data, false, |address| {
++                self.with_ring(|ring| ring.drain_address = Some(address));
++            })
++            .await;
++        if result.is_ok() {
++            self.with_ring(|ring| ring.finish_drain(true));
++        } else {
++            // Retire the RAM copy if the write is already visible. If readback
++            // also fails, leave the address for the next drain or read.
++            let _ = self.resolve_drain(storage).await;
++        }
++        result.map(|()| true)
++    }
++
++    async fn read_front<'d, S: MultiwriteNorFlash, C: CacheImpl<()>>(
++        mut self,
++        storage: &mut QueueStorage<S, C>,
++        data_buffer: &'d mut [u8],
++        remove: bool,
++    ) -> Result<Option<&'d mut [u8]>, Error<S::Error>> {
++        self.resolve_drain(storage).await?;
++
++        let mut iterator = storage.iter().await?;
++        if let Some(entry) = iterator.next_entry::<true>(&mut *data_buffer).await? {
++            let len = if remove {
++                entry.pop().await?.len()
++            } else {
++                entry.into_buf().len()
++            };
++            return Ok(Some(&mut data_buffer[..len]));
++        }
++
++        let len = self.with_ring(|ring| {
++            let len = ring.peek_into(data_buffer)?.len();
++            if remove {
++                ring.discard_oldest();
++            }
++            Some(len)
++        });
++        Ok(len.map(|len| &mut data_buffer[..len]))
++    }
++}
++
+ // ── OverflowPolicy ────────────────────────────────────────────────────────────
+ 
+ /// Controls what happens when [`enqueue`][BufferedQueue::enqueue] is called on a full RAM ring.
+@@ -244,19 +356,16 @@ impl<S: NorFlash, C: CacheImpl<()>, const RAM_BYTES: usize> BufferedQueue<S, C,
+     /// `scratch` is caller-provided temporary storage; it must be at least as large as the
+     /// oldest pending item.
+     ///
+-    /// Returns `Ok(true)` if an item was committed to flash, `Ok(false)` if the ring was empty.
++    /// Returns `Ok(true)` after committing an item or confirming an interrupted append.
++    /// Returns `Ok(false)` if the ring was empty.
+     pub async fn drain_one(
+         &mut self,
+         scratch: &mut [u8],
+         allow_overwrite: bool,
+     ) -> Result<bool, Error<S::Error>> {
+-        let Some(data) = self.ram.peek_into(scratch) else {
+-            return Ok(false);
+-        };
+-        let len = data.len();
+-        self.storage.push(&scratch[..len], allow_overwrite).await?;
+-        self.ram.discard_oldest();
+-        Ok(true)
++        RingAccess::Local(&mut self.ram)
++            .drain_one(&mut self.storage, scratch, allow_overwrite)
++            .await
+     }
+ 
+     /// Drain all RAM-buffered items to flash.
+@@ -275,6 +384,7 @@ impl<S: NorFlash, C: CacheImpl<()>, const RAM_BYTES: usize> BufferedQueue<S, C,
+     ///
+     /// Flash items are always older than RAM items, so flash is read first. If flash is
+     /// empty the oldest item is taken directly from the RAM ring without writing to flash.
++    /// The buffer must be large enough for the oldest item.
+     pub async fn pop<'d>(
+         &mut self,
+         data_buffer: &'d mut [u8],
+@@ -282,23 +392,16 @@ impl<S: NorFlash, C: CacheImpl<()>, const RAM_BYTES: usize> BufferedQueue<S, C,
+     where
+         S: MultiwriteNorFlash,
+     {
+-        // Reborrow so we can reuse data_buffer if flash returns None.
+-        let flash_len = self.storage.pop(&mut *data_buffer).await?.map(|s| s.len());
+-        if let Some(len) = flash_len {
+-            return Ok(Some(&mut data_buffer[..len]));
+-        }
+-        let len = self.ram.peek_into(data_buffer).map(|s| s.len());
+-        if let Some(len) = len {
+-            self.ram.discard_oldest();
+-            return Ok(Some(&mut data_buffer[..len]));
+-        }
+-        Ok(None)
++        RingAccess::Local(&mut self.ram)
++            .read_front(&mut self.storage, data_buffer, true)
++            .await
+     }
+ 
+     /// Peek at the oldest item without removing it.
+     ///
+     /// Flash items are always older than RAM items, so flash is read first. If flash is
+     /// empty the oldest item is read directly from the RAM ring without writing to flash.
++    /// The buffer must be large enough for the oldest item.
+     pub async fn peek<'d>(
+         &mut self,
+         data_buffer: &'d mut [u8],
+@@ -306,16 +409,9 @@ impl<S: NorFlash, C: CacheImpl<()>, const RAM_BYTES: usize> BufferedQueue<S, C,
+     where
+         S: MultiwriteNorFlash,
+     {
+-        // Reborrow so we can reuse data_buffer if flash returns None.
+-        let flash_len = self.storage.peek(&mut *data_buffer).await?.map(|s| s.len());
+-        if let Some(len) = flash_len {
+-            return Ok(Some(&mut data_buffer[..len]));
+-        }
+-        let len = self.ram.peek_into(data_buffer).map(|s| s.len());
+-        if let Some(len) = len {
+-            return Ok(Some(&mut data_buffer[..len]));
+-        }
+-        Ok(None)
++        RingAccess::Local(&mut self.ram)
++            .read_front(&mut self.storage, data_buffer, false)
++            .await
+     }
+ 
+     /// Total capacity of the RAM ring in bytes (including 2-byte per-item length prefixes).
+@@ -328,7 +424,7 @@ impl<S: NorFlash, C: CacheImpl<()>, const RAM_BYTES: usize> BufferedQueue<S, C,
+         RAM_BYTES - self.ram.bytes_used()
+     }
+ 
+-    /// Number of items currently buffered in RAM (not yet committed to flash).
++    /// Number of items currently held in RAM, including an append awaiting confirmation.
+     pub fn ram_pending_count(&self) -> usize {
+         self.ram.len()
+     }
+@@ -359,7 +455,8 @@ impl<S: NorFlash, C: CacheImpl<()>, const RAM_BYTES: usize> BufferedQueue<S, C,
+ /// The [`enqueue`][SharedRamRing::enqueue] method is synchronous and interrupt-safe.
+ /// Drain and read methods (`drain_one`, `drain_all`, `pop`, `peek`) are `async` and intended
+ /// for task context; they take a `&mut QueueStorage` so flash access remains exclusive to
+-/// one task.
++/// one task. Resolve an interrupted drain through the ring with the same storage before
++/// modifying the flash queue directly.
+ ///
+ /// ## Typical wiring
+ ///
+@@ -430,25 +527,20 @@ impl<const N: usize> SharedRamRing<N> {
+     /// Drain one item from the ring to flash.
+     ///
+     /// `scratch` must be at least [`oldest_ram_item_len`][Self::oldest_ram_item_len] bytes.
+-    /// Returns `Ok(true)` if an item was written, `Ok(false)` if the ring was empty.
++    /// Returns `Ok(true)` after committing an item or confirming an interrupted append.
++    /// Returns `Ok(false)` if the ring was empty.
+     ///
+-    /// The critical section is held only for the brief ring peek/discard; the slow flash
+-    /// write runs outside it.
++    /// The critical section is held only when accessing the RAM ring. Flash I/O runs
++    /// outside it.
+     pub async fn drain_one<S: NorFlash, C: CacheImpl<()>>(
+         &self,
+         storage: &mut QueueStorage<S, C>,
+         scratch: &mut [u8],
+         allow_overwrite: bool,
+     ) -> Result<bool, Error<S::Error>> {
+-        let len = self
+-            .ring
+-            .lock(|r| r.borrow().peek_into(scratch).map(|s| s.len()));
+-        let Some(len) = len else {
+-            return Ok(false);
+-        };
+-        storage.push(&scratch[..len], allow_overwrite).await?;
+-        self.ring.lock(|r| r.borrow_mut().discard_oldest());
+-        Ok(true)
++        RingAccess::Shared(self)
++            .drain_one(storage, scratch, allow_overwrite)
++            .await
+     }
+ 
+     /// Drain all ring items to flash.
+@@ -465,6 +557,8 @@ impl<const N: usize> SharedRamRing<N> {
+     }
+ 
+     /// Wait for the signal, then drain all ring items to flash.
++    /// With overwriting disabled, cancellation or a flash I/O error can rearm the signal
++    /// if items still need to be drained.
+     ///
+     /// This is the recommended drain-task body:
+     /// ```ignore
+@@ -479,16 +573,29 @@ impl<const N: usize> SharedRamRing<N> {
+         allow_overwrite: bool,
+     ) -> Result<(), Error<S::Error>> {
+         self.wait().await;
+-        self.drain_all(storage, scratch, allow_overwrite).await
++        // The notification has been consumed even if the drain is cancelled.
++        let mut notification = DrainNotification {
++            ring: self,
++            rearm: !allow_overwrite,
++        };
++        let result = self.drain_all(storage, scratch, allow_overwrite).await;
++        notification.rearm &= matches!(&result, Err(Error::Storage { .. }));
++        result
+     }
+ 
+-    /// Pop the oldest item (drains ring to flash first to preserve ordering).
++    /// Pop the oldest item. With overwriting disabled, read flash first and fall back
++    /// to RAM when flash is empty. With overwriting enabled, drain the ring first.
+     pub async fn pop<'d, S: MultiwriteNorFlash, C: CacheImpl<()>>(
+         &self,
+         storage: &mut QueueStorage<S, C>,
+         data_buffer: &'d mut [u8],
+         allow_overwrite: bool,
+     ) -> Result<Option<&'d mut [u8]>, Error<S::Error>> {
++        if !allow_overwrite {
++            return RingAccess::Shared(self)
++                .read_front(storage, data_buffer, true)
++                .await;
++        }
+         if self.ram_pending_count() > 0 {
+             self.drain_all(storage, data_buffer, allow_overwrite)
+                 .await?;
+@@ -496,13 +603,19 @@ impl<const N: usize> SharedRamRing<N> {
+         storage.pop(data_buffer).await
+     }
+ 
+-    /// Peek at the oldest item without removing it (drains ring to flash first).
++    /// Peek at the oldest item. With overwriting disabled, read flash first and fall
++    /// back to RAM when flash is empty. With overwriting enabled, drain the ring first.
+     pub async fn peek<'d, S: MultiwriteNorFlash, C: CacheImpl<()>>(
+         &self,
+         storage: &mut QueueStorage<S, C>,
+         data_buffer: &'d mut [u8],
+         allow_overwrite: bool,
+     ) -> Result<Option<&'d mut [u8]>, Error<S::Error>> {
++        if !allow_overwrite {
++            return RingAccess::Shared(self)
++                .read_front(storage, data_buffer, false)
++                .await;
++        }
+         if self.ram_pending_count() > 0 {
+             self.drain_all(storage, data_buffer, allow_overwrite)
+                 .await?;
+@@ -540,6 +653,21 @@ impl<const N: usize> Default for SharedRamRing<N> {
+     }
+ }
+ 
++#[cfg(feature = "shared-ram-ring")]
++struct DrainNotification<'a, const N: usize> {
++    ring: &'a SharedRamRing<N>,
++    rearm: bool,
++}
++
++#[cfg(feature = "shared-ram-ring")]
++impl<const N: usize> Drop for DrainNotification<'_, N> {
++    fn drop(&mut self) {
++        if self.rearm && self.ring.ram_pending_count() > 0 {
++            self.ring.signal.signal(());
++        }
++    }
++}
++
+ // ── Unit tests ────────────────────────────────────────────────────────────────
+ 
+ #[cfg(test)]
+diff --git a/src/queue/mod.rs b/src/queue/mod.rs
+index b612c32..d01f238 100644
+--- a/src/queue/mod.rs
++++ b/src/queue/mod.rs
+@@ -164,9 +164,23 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
+         &mut self,
+         data: &[u8],
+         allow_overwrite_old_data: bool,
++    ) -> Result<(), Error<S::Error>> {
++        self.push_with_address(data, allow_overwrite_old_data, |_| {})
++            .await
++    }
++
++    // Record the append position before any item bytes can be written, even if the
++    // write later fails or the future is dropped.
++    async fn push_with_address(
++        &mut self,
++        data: &[u8],
++        allow_overwrite_old_data: bool,
++        mut on_append: impl FnMut(u32),
+     ) -> Result<(), Error<S::Error>> {
+         run_with_auto_repair!(
+-            function = self.push_inner(data, allow_overwrite_old_data).await,
++            function = self
++                .push_inner(data, allow_overwrite_old_data, &mut on_append)
++                .await,
+             repair = self.try_repair().await?
+         )
+     }
+@@ -175,6 +189,7 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
+         &mut self,
+         data: &[u8],
+         allow_overwrite_old_data: bool,
++        on_append: &mut impl FnMut(u32),
+     ) -> Result<(), Error<S::Error>> {
+         if self.inner.cache.is_dirty() {
+             self.inner.cache.invalidate_cache_state();
+@@ -257,11 +272,13 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
+             }
+         }
+ 
++        let address = next_address.unwrap();
++        on_append(address);
+         Item::write_new(
+             &mut self.inner.flash,
+             self.inner.flash_range.clone(),
+             &mut self.inner.cache,
+-            next_address.unwrap(),
++            address,
+             data,
+         )
+         .await?;
+@@ -270,6 +287,23 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
+         Ok(())
+     }
+ 
++    async fn append_is_present(&mut self, address: u32) -> Result<bool, Error<S::Error>> {
++        // This position was free before the append, so it distinguishes even
++        // consecutive items with identical data.
++        let page = calculate_page_index::<S>(self.flash_range(), address);
++        let end_address =
++            calculate_page_end_address::<S>(self.flash_range(), page) - S::WORD_SIZE as u32;
++        match ItemHeader::read_new(&mut self.inner.flash, address, end_address).await {
++            Ok(Some(header)) => {
++                header
++                    .check_data(&mut self.inner.flash, address, None)
++                    .await
++            }
++            Ok(None) | Err(Error::Corrupted { .. }) => Ok(false),
++            Err(error) => Err(error),
++        }
++    }
++
+     /// Get an iterator-like interface to iterate over the items stored in the queue.
+     /// This goes from oldest to newest.
+     ///
+@@ -677,6 +711,13 @@ impl<'s, S: NorFlash, C: CacheImpl<()>> QueueIterator<'s, S, C> {
+     pub async fn next<'d, 'q>(
+         &'q mut self,
+         data_buffer: &'d mut [u8],
++    ) -> Result<Option<QueueIteratorEntry<'s, 'd, 'q, S, C>>, Error<S::Error>> {
++        self.next_entry::<false>(data_buffer).await
++    }
++
++    async fn next_entry<'d, 'q, const BUFFERED_READ: bool>(
++        &'q mut self,
++        data_buffer: &'d mut [u8],
+     ) -> Result<Option<QueueIteratorEntry<'s, 'd, 'q, S, C>>, Error<S::Error>> {
+         // We continue from a place where the current item wasn't popped
+         // That means that from now on, the next item will have unpopped items behind it
+@@ -685,7 +726,7 @@ impl<'s, S: NorFlash, C: CacheImpl<()>> QueueIterator<'s, S, C> {
+         }
+ 
+         let value = run_with_auto_repair!(
+-            function = self.next_inner(data_buffer).await,
++            function = self.next_inner::<BUFFERED_READ>(data_buffer).await,
+             repair = self.storage.try_repair().await?
+         );
+ 
+@@ -703,7 +744,7 @@ impl<'s, S: NorFlash, C: CacheImpl<()>> QueueIterator<'s, S, C> {
+         }
+     }
+ 
+-    async fn next_inner(
++    async fn next_inner<const BUFFERED_READ: bool>(
+         &mut self,
+         data_buffer: &mut [u8],
+     ) -> Result<Option<(ItemUnborrowed, u32)>, Error<S::Error>> {
+@@ -764,14 +805,26 @@ impl<'s, S: NorFlash, C: CacheImpl<()>> QueueIterator<'s, S, C> {
+                 })
+                 .await?
+             {
+-                let maybe_item = found_item_header
+-                    .read_item(
+-                        &mut self.storage.inner.flash,
+-                        data_buffer,
+-                        found_item_address,
+-                        page_data_end_address,
+-                    )
+-                    .await?;
++                let flash = &mut self.storage.inner.flash;
++                let maybe_item = if BUFFERED_READ {
++                    found_item_header
++                        .read_buffered_item(
++                            flash,
++                            data_buffer,
++                            found_item_address,
++                            page_data_end_address,
++                        )
++                        .await?
++                } else {
++                    found_item_header
++                        .read_item(
++                            flash,
++                            data_buffer,
++                            found_item_address,
++                            page_data_end_address,
++                        )
++                        .await?
++                };
+ 
+                 match maybe_item {
+                     item::MaybeItem::Corrupted(header, _) => {

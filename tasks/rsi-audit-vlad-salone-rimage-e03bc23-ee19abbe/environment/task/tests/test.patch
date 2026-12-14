@@ -1,0 +1,2340 @@
+diff --git a/tests/animation_apng_transparency.rs b/tests/animation_apng_transparency.rs
+new file mode 100644
+index 0000000..1f462a1
+--- /dev/null
++++ b/tests/animation_apng_transparency.rs
+@@ -0,0 +1,202 @@
++//! Exercise 16-bit keyed transparency during APNG compositing.
++
++#![cfg(all(feature = "build-binary", feature = "webp"))]
++
++use std::{fs, path::PathBuf, process::Command};
++
++const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
++
++struct TestDirectory(PathBuf);
++
++impl TestDirectory {
++    fn new() -> Self {
++        for index in 0.. {
++            let path = std::env::temp_dir().join(format!(
++                "rimage-apng-transparency-{}-{index}",
++                std::process::id()
++            ));
++            match fs::create_dir(&path) {
++                Ok(()) => return Self(path),
++                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
++                Err(err) => panic!("create test directory: {err}"),
++            }
++        }
++        unreachable!()
++    }
++}
++
++impl Drop for TestDirectory {
++    fn drop(&mut self) {
++        let _ = fs::remove_dir_all(&self.0);
++    }
++}
++
++fn png_chunk(file: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
++    let mut crc = u32::MAX;
++    for byte in kind.iter().chain(data) {
++        crc ^= u32::from(*byte);
++        for _ in 0..8 {
++            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
++        }
++    }
++    file.extend_from_slice(&(data.len() as u32).to_be_bytes());
++    file.extend_from_slice(kind);
++    file.extend_from_slice(data);
++    file.extend_from_slice(&(!crc).to_be_bytes());
++}
++
++fn rgb16(pixel: [u16; 3]) -> [u8; 6] {
++    let [red, green, blue] = pixel.map(u16::to_be_bytes);
++    [red[0], red[1], green[0], green[1], blue[0], blue[1]]
++}
++
++fn row_data(pixels: &[[u16; 3]]) -> Vec<u8> {
++    // One filter-zero PNG scanline in a stored DEFLATE block.
++    let mut row = vec![0];
++    for &pixel in pixels {
++        row.extend_from_slice(&rgb16(pixel));
++    }
++    let len = u16::try_from(row.len()).unwrap();
++    let mut data = vec![0x78, 0x01, 0x01];
++    data.extend_from_slice(&len.to_le_bytes());
++    data.extend_from_slice(&(!len).to_le_bytes());
++    data.extend_from_slice(&row);
++    let (mut a, mut b) = (1u32, 0u32);
++    for byte in row {
++        a = (a + u32::from(byte)) % 65521;
++        b = (b + a) % 65521;
++    }
++    data.extend_from_slice(&((b << 16) | a).to_be_bytes());
++    data
++}
++
++fn frame_control(sequence: u32, x: u32, width: u32, delay_ms: u16, over: bool) -> [u8; 26] {
++    let mut control = [0; 26];
++    for (field, value) in control[..20]
++        .chunks_exact_mut(4)
++        .zip([sequence, width, 1, x, 0])
++    {
++        field.copy_from_slice(&value.to_be_bytes());
++    }
++    control[20..22].copy_from_slice(&delay_ms.to_be_bytes());
++    control[22..24].copy_from_slice(&1000u16.to_be_bytes());
++    control[25] = u8::from(over);
++    control
++}
++
++fn keyed_apng(base: [u16; 3], key: [u16; 3], opaque_neighbor: [u16; 3]) -> Vec<u8> {
++    let mut file = PNG_SIGNATURE.to_vec();
++    png_chunk(
++        &mut file,
++        b"IHDR",
++        &[0, 0, 0, 4, 0, 0, 0, 1, 16, 2, 0, 0, 0],
++    );
++    png_chunk(&mut file, b"tRNS", &rgb16(key));
++    png_chunk(&mut file, b"acTL", &[0, 0, 0, 2, 0, 0, 0, 2]);
++    png_chunk(&mut file, b"fcTL", &frame_control(0, 0, 4, 35, false));
++    png_chunk(&mut file, b"IDAT", &row_data(&[base; 4]));
++    png_chunk(&mut file, b"fcTL", &frame_control(1, 1, 2, 82, true));
++    let mut update = 2u32.to_be_bytes().to_vec();
++    update.extend_from_slice(&row_data(&[key, opaque_neighbor]));
++    png_chunk(&mut file, b"fdAT", &update);
++    png_chunk(&mut file, b"IEND", &[]);
++    file
++}
++
++fn riff_len(chunk: &[u8]) -> usize {
++    u32::from_le_bytes(chunk[4..8].try_into().unwrap()) as usize
++}
++
++fn riff_chunks(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
++    std::iter::from_fn(move || {
++        if bytes.is_empty() {
++            return None;
++        }
++        let len = riff_len(bytes);
++        let (chunk, rest) = bytes.split_at(8 + len + len % 2);
++        bytes = rest;
++        Some(chunk)
++    })
++}
++
++fn webp_canvases(file: &[u8]) -> Vec<Vec<[u8; 4]>> {
++    let features = webp::BitstreamFeatures::new(file).expect("read the published WebP");
++    assert!(features.has_animation(), "the published WebP is animated");
++    assert_eq!((features.width(), features.height()), (4, 1));
++
++    // Validate compressed frame data before playback. The animation wrapper
++    // cannot advance past a frame it fails to decode.
++    for chunk in
++        riff_chunks(&file[12..8 + riff_len(file)]).filter(|chunk| chunk.starts_with(b"ANMF"))
++    {
++        let frame = &chunk[8..8 + riff_len(chunk)];
++        let payload: Vec<_> = riff_chunks(&frame[16..])
++            .filter(|part| matches!(&part[..4], b"ALPH" | b"VP8 " | b"VP8L"))
++            .flatten()
++            .copied()
++            .collect();
++        let decoded = webp::Decoder::new(&payload)
++            .decode()
++            .expect("decode WebP frame data");
++        let dimension = |offset| {
++            let field = &frame[offset..offset + 3];
++            u32::from_le_bytes([field[0], field[1], field[2], 0]) + 1
++        };
++        assert_eq!(
++            (decoded.width(), decoded.height()),
++            (dimension(6), dimension(9))
++        );
++    }
++
++    let animation = webp::AnimDecoder::new(file)
++        .decode()
++        .expect("play the published WebP");
++    (&animation)
++        .into_iter()
++        .map(|frame| frame.get_image().as_chunks::<4>().0.to_vec())
++        .collect()
++}
++
++#[test]
++fn webp_composites_apng_transparency_keys_at_full_sample_depth() {
++    // PNG Third Edition §11.3.1.1 compares all 16 bits of each sample.
++    // The first overlay pixel matches the key and leaves the canvas alone.
++    // The second has the same high bytes but is opaque.
++    let input = keyed_apng(
++        [0xdcdc, 0x1414, 0x1e1e],
++        [0x1234, 0x5656, 0x9a9a],
++        [0x1212, 0x5656, 0x9a9a],
++    );
++    let directory = TestDirectory::new();
++    let source = directory.0.join("source.png");
++    let output_dir = directory.0.join("output");
++    fs::write(&source, input).unwrap();
++    let run = Command::new(env!("CARGO_BIN_EXE_rimage"))
++        .args([
++            "webp",
++            "--lossless",
++            "--threads",
++            "1",
++            "--no-progress",
++            "--directory",
++        ])
++        .arg(&output_dir)
++        .arg(&source)
++        .env("RUST_LOG", "error")
++        .output()
++        .expect("run rimage webp");
++    assert!(
++        run.status.success(),
++        "rimage webp failed with {}\n{}",
++        run.status,
++        String::from_utf8_lossy(&run.stderr),
++    );
++
++    let base = [220, 20, 30, 255];
++    let opaque_neighbor = [0x12, 0x56, 0x9a, 255];
++    let file = fs::read(output_dir.join("source.webp")).expect("read the converted animation");
++    assert_eq!(
++        webp_canvases(&file),
++        [vec![base; 4], vec![base, base, opaque_neighbor, base]],
++    );
++}
+diff --git a/tests/animation_cli.rs b/tests/animation_cli.rs
+new file mode 100644
+index 0000000..767594c
+--- /dev/null
++++ b/tests/animation_cli.rs
+@@ -0,0 +1,1879 @@
++//! Exercise published animations through the built CLI.
++//! Container fields follow PNG (Third Edition), §11.3.6, and RFC 9649, §2.7.
++
++#![cfg(all(
++    feature = "build-binary",
++    feature = "webp",
++    feature = "oxipng",
++    feature = "resize",
++    feature = "quantization",
++))]
++
++use std::{
++    fs,
++    path::PathBuf,
++    process::{Command, Output},
++    sync::atomic::{AtomicU64, Ordering},
++};
++
++use zune_core::{
++    bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions, result::DecodingResult,
++};
++use zune_image::codecs::png::PngDecoder;
++
++type Size = (u32, u32);
++type Rgba = [u8; 4];
++type Rgba16 = [u16; 4];
++type Delay = (u32, u32);
++type Chunk<'a> = (&'a [u8], &'a [u8]);
++
++const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
++const CLEAR: Rgba = [0, 0, 0, 0];
++const RED: Rgba = [220, 20, 30, 255];
++const GREEN: Rgba = [30, 200, 40, 255];
++const BLUE: Rgba = [20, 40, 230, 255];
++const YELLOW: Rgba = [210, 200, 30, 255];
++const LOSSLESS: &[&str] = &["--lossless"];
++const STANDARD_DELAYS: &[(u16, u16)] = &[(30, 1000), (110, 1000), (70, 1000)];
++const WEBP_MAX_DELAY: u32 = (1 << 24) - 1;
++
++#[derive(Clone, Copy)]
++enum Codec {
++    Png,
++    Oxipng,
++    Webp,
++}
++
++impl Codec {
++    fn command(self) -> &'static str {
++        match self {
++            Self::Png => "png",
++            Self::Oxipng => "oxipng",
++            Self::Webp => "webp",
++        }
++    }
++
++    fn extension(self) -> &'static str {
++        match self {
++            Self::Png | Self::Oxipng => "png",
++            Self::Webp => "webp",
++        }
++    }
++}
++
++struct TestDirectory(PathBuf);
++
++impl TestDirectory {
++    fn new() -> Self {
++        static NEXT: AtomicU64 = AtomicU64::new(0);
++        loop {
++            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
++            let path = std::env::temp_dir()
++                .join(format!("rimage-animation-{}-{serial}", std::process::id()));
++            match fs::create_dir(&path) {
++                Ok(()) => return Self(path),
++                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
++                Err(err) => panic!("create test directory: {err}"),
++            }
++        }
++    }
++
++    fn source(&self, stem: &str, data: &[u8]) -> PathBuf {
++        let extension = if data.starts_with(PNG_SIGNATURE) {
++            "png"
++        } else {
++            "webp"
++        };
++        let path = self.0.join(format!("{stem}.{extension}"));
++        fs::write(&path, data).unwrap();
++        path
++    }
++
++    fn destination(&self, stem: &str, codec: Codec) -> PathBuf {
++        self.0
++            .join("output")
++            .join(format!("{stem}.{}", codec.extension()))
++    }
++
++    fn published(&self, stem: &str, codec: Codec) -> Vec<u8> {
++        let bytes =
++            fs::read(self.destination(stem, codec)).expect("conversion must publish its output");
++        let matches_codec = match codec {
++            Codec::Png | Codec::Oxipng => bytes.starts_with(PNG_SIGNATURE),
++            Codec::Webp => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
++        };
++        assert!(
++            matches_codec,
++            "{} must publish {} data",
++            codec.command(),
++            codec.extension()
++        );
++        bytes
++    }
++
++    fn run(&self, codec: Codec, args: &[&str], sources: &[PathBuf]) -> Output {
++        Command::new(env!("CARGO_BIN_EXE_rimage"))
++            .env("RUST_LOG", "error")
++            .arg(codec.command())
++            .args(["--threads", "1", "--no-progress", "--directory"])
++            .arg(self.0.join("output"))
++            .args(args)
++            .args(sources)
++            .output()
++            .expect("run rimage")
++    }
++}
++
++impl Drop for TestDirectory {
++    fn drop(&mut self) {
++        let _ = fs::remove_dir_all(&self.0);
++    }
++}
++
++fn convert(source: &[u8], codec: Codec, args: &[&str]) -> Vec<u8> {
++    let dir = TestDirectory::new();
++    let result = dir.run(codec, args, &[dir.source("asset", source)]);
++    assert!(
++        result.status.success(),
++        "rimage {} failed with {}\n{}{}",
++        codec.command(),
++        result.status,
++        String::from_utf8_lossy(&result.stderr),
++        String::from_utf8_lossy(&result.stdout),
++    );
++    dir.published("asset", codec)
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Dispose {
++    Keep,
++    Clear,
++    Previous,
++}
++
++#[derive(Clone, Copy)]
++struct Rect {
++    x: u32,
++    y: u32,
++    width: u32,
++    height: u32,
++}
++
++impl Rect {
++    fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
++        Self {
++            x,
++            y,
++            width,
++            height,
++        }
++    }
++
++    fn full((width, height): Size) -> Self {
++        Self::new(0, 0, width, height)
++    }
++
++    fn area(self) -> usize {
++        area((self.width, self.height))
++    }
++
++    fn fits(self, (width, height): Size) -> bool {
++        self.width > 0
++            && self.height > 0
++            && self.x <= width
++            && self.y <= height
++            && self.width <= width - self.x
++            && self.height <= height - self.y
++    }
++}
++
++struct Frame<P> {
++    rect: Rect,
++    pixels: Vec<P>,
++    over: bool,
++    dispose: Dispose,
++}
++
++impl<P: Clone> Frame<P> {
++    fn new(rect: Rect, pixels: Vec<P>) -> Self {
++        assert_eq!(
++            pixels.len(),
++            rect.area(),
++            "fixture raster matches its rectangle"
++        );
++        Self {
++            rect,
++            pixels,
++            over: false,
++            dispose: Dispose::Keep,
++        }
++    }
++
++    fn solid(rect: Rect, pixel: P) -> Self {
++        Self::new(rect, vec![pixel; rect.area()])
++    }
++
++    fn full(size: Size, pixel: P) -> Self {
++        Self::solid(Rect::full(size), pixel)
++    }
++
++    fn over(mut self) -> Self {
++        self.over = true;
++        self
++    }
++
++    fn dispose(mut self, dispose: Dispose) -> Self {
++        self.dispose = dispose;
++        self
++    }
++}
++
++fn area((width, height): Size) -> usize {
++    width as usize * height as usize
++}
++
++fn solid_frames(size: Size, colors: &[Rgba]) -> Vec<Frame<Rgba>> {
++    colors
++        .iter()
++        .map(|&color| Frame::full(size, color))
++        .collect()
++}
++
++fn paint<P: Copy>(canvas: &mut [P], width: u32, rect: Rect, pixel: P) {
++    for y in rect.y..rect.y + rect.height {
++        let start = (y * width + rect.x) as usize;
++        canvas[start..start + rect.width as usize].fill(pixel);
++    }
++}
++
++fn read_be32(bytes: &[u8]) -> u32 {
++    u32::from_be_bytes(bytes[..4].try_into().unwrap())
++}
++
++fn read_be16(bytes: &[u8]) -> u16 {
++    u16::from_be_bytes(bytes[..2].try_into().unwrap())
++}
++
++fn read_le24(bytes: &[u8]) -> u32 {
++    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0])
++}
++
++fn png_crc(kind: &[u8], data: &[u8]) -> u32 {
++    let mut crc = u32::MAX;
++    for byte in kind.iter().chain(data) {
++        crc ^= u32::from(*byte);
++        for _ in 0..8 {
++            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
++        }
++    }
++    !crc
++}
++
++fn png_chunk(png: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
++    png.extend_from_slice(&(data.len() as u32).to_be_bytes());
++    png.extend_from_slice(kind);
++    png.extend_from_slice(data);
++    png.extend_from_slice(&png_crc(kind, data).to_be_bytes());
++}
++
++fn png_chunks(bytes: &[u8]) -> impl Iterator<Item = Chunk<'_>> {
++    let mut rest = bytes.strip_prefix(PNG_SIGNATURE).expect("PNG signature");
++    std::iter::from_fn(move || {
++        if rest.is_empty() {
++            return None;
++        }
++        let len = read_be32(rest) as usize;
++        let (chunk, remaining) = rest.split_at(12 + len);
++        rest = remaining;
++        let (kind, data) = (&chunk[4..8], &chunk[8..8 + len]);
++        assert_eq!(
++            read_be32(&chunk[8 + len..]),
++            png_crc(kind, data),
++            "PNG chunk CRC"
++        );
++        Some((kind, data))
++    })
++}
++
++// Filter-zero scanlines in stored DEFLATE blocks, with a zlib header and Adler-32.
++fn png_data<const N: usize>(width: u32, pixels: &[[u8; N]]) -> Vec<u8> {
++    let mut scanlines = Vec::new();
++    for row in pixels.chunks_exact(width as usize) {
++        scanlines.push(0);
++        scanlines.extend_from_slice(row.as_flattened());
++    }
++    let mut data = vec![0x78, 0x01];
++    let blocks = scanlines.chunks(u16::MAX as usize);
++    let count = blocks.len();
++    for (index, block) in blocks.enumerate() {
++        let len = block.len() as u16;
++        data.push(u8::from(index + 1 == count));
++        data.extend_from_slice(&len.to_le_bytes());
++        data.extend_from_slice(&(!len).to_le_bytes());
++        data.extend_from_slice(block);
++    }
++    let (mut a, mut b) = (1u32, 0u32);
++    for byte in scanlines {
++        a = (a + u32::from(byte)) % 65521;
++        b = (b + a) % 65521;
++    }
++    data.extend_from_slice(&((b << 16) | a).to_be_bytes());
++    data
++}
++
++struct PngSpec<'a> {
++    depth: u8,
++    color_type: u8,
++    extra: &'a [Chunk<'a>],
++    poster: Option<&'a [Rgba]>,
++    split_data: bool,
++}
++
++impl Default for PngSpec<'_> {
++    fn default() -> Self {
++        Self {
++            depth: 8,
++            color_type: 6,
++            extra: &[],
++            poster: None,
++            split_data: false,
++        }
++    }
++}
++
++fn apng(size: Size, plays: u32, frames: &[Frame<Rgba>], delays: &[(u16, u16)]) -> Vec<u8> {
++    apng_with(size, plays, frames, delays, PngSpec::default())
++}
++
++fn apng_with<const N: usize>(
++    (width, height): Size,
++    plays: u32,
++    frames: &[Frame<[u8; N]>],
++    delays: &[(u16, u16)],
++    spec: PngSpec<'_>,
++) -> Vec<u8> {
++    assert_eq!(frames.len(), delays.len(), "one fixture delay per frame");
++    let mut png = PNG_SIGNATURE.to_vec();
++    let mut header = [0; 13];
++    header[..4].copy_from_slice(&width.to_be_bytes());
++    header[4..8].copy_from_slice(&height.to_be_bytes());
++    header[8] = spec.depth;
++    header[9] = spec.color_type;
++    png_chunk(&mut png, b"IHDR", &header);
++    png_chunk(
++        &mut png,
++        b"acTL",
++        &[(frames.len() as u32).to_be_bytes(), plays.to_be_bytes()].concat(),
++    );
++    for &(kind, data) in spec.extra {
++        png_chunk(&mut png, kind, data);
++    }
++    if let Some(poster) = spec.poster {
++        png_chunk(&mut png, b"IDAT", &png_data(width, poster));
++    }
++    let mut sequence = 0u32;
++    for (index, (frame, &(num, den))) in frames.iter().zip(delays).enumerate() {
++        let rect = frame.rect;
++        let mut control = [
++            sequence.to_be_bytes(),
++            rect.width.to_be_bytes(),
++            rect.height.to_be_bytes(),
++            rect.x.to_be_bytes(),
++            rect.y.to_be_bytes(),
++        ]
++        .concat();
++        control.extend_from_slice(&num.to_be_bytes());
++        control.extend_from_slice(&den.to_be_bytes());
++        control.push(match frame.dispose {
++            Dispose::Keep => 0,
++            Dispose::Clear => 1,
++            Dispose::Previous => 2,
++        });
++        control.push(u8::from(frame.over));
++        png_chunk(&mut png, b"fcTL", &control);
++        sequence += 1;
++
++        let stream = png_data(rect.width, &frame.pixels);
++        let chunk_size = if spec.split_data { 7 } else { stream.len() };
++        for part in stream.chunks(chunk_size) {
++            if index == 0 && spec.poster.is_none() {
++                png_chunk(&mut png, b"IDAT", part);
++            } else {
++                png_chunk(
++                    &mut png,
++                    b"fdAT",
++                    &[sequence.to_be_bytes().as_slice(), part].concat(),
++                );
++                sequence += 1;
++            }
++        }
++    }
++    png_chunk(&mut png, b"IEND", &[]);
++    png
++}
++
++fn riff_chunk(riff: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
++    riff.extend_from_slice(kind);
++    riff.extend_from_slice(&(data.len() as u32).to_le_bytes());
++    riff.extend_from_slice(data);
++    if data.len() % 2 == 1 {
++        riff.push(0);
++    }
++}
++
++fn riff_chunks(mut rest: &[u8]) -> impl Iterator<Item = Chunk<'_>> {
++    std::iter::from_fn(move || {
++        if rest.is_empty() {
++            return None;
++        }
++        let len = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
++        let (chunk, remaining) = rest.split_at(8 + len + len % 2);
++        rest = remaining;
++        Some((&chunk[..4], &chunk[8..8 + len]))
++    })
++}
++
++fn webp_chunks(bytes: &[u8]) -> impl Iterator<Item = Chunk<'_>> {
++    assert_eq!(&bytes[..4], b"RIFF", "WebP file signature");
++    assert_eq!(&bytes[8..12], b"WEBP", "RIFF form");
++    let end = 8 + u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
++    riff_chunks(&bytes[12..end])
++}
++
++fn animated_webp(
++    (width, height): Size,
++    plays: u16,
++    frames: &[Frame<Rgba>],
++    delays: &[u32],
++) -> Vec<u8> {
++    assert_eq!(frames.len(), delays.len(), "one fixture delay per frame");
++    let mut riff = b"RIFF\x00\x00\x00\x00WEBP".to_vec();
++    let mut flags = 0x02;
++    if frames
++        .iter()
++        .any(|frame| frame.pixels.iter().any(|px| px[3] != 255))
++    {
++        flags |= 0x10;
++    }
++    let mut extended = vec![flags, 0, 0, 0];
++    for dimension in [width, height] {
++        extended.extend_from_slice(&(dimension - 1).to_le_bytes()[..3]);
++    }
++    riff_chunk(&mut riff, b"VP8X", &extended);
++    let mut control = vec![0u8; 4];
++    control.extend_from_slice(&plays.to_le_bytes());
++    riff_chunk(&mut riff, b"ANIM", &control);
++
++    for (frame, delay) in frames.iter().zip(delays) {
++        let Rect {
++            x,
++            y,
++            width,
++            height,
++        } = frame.rect;
++        assert_eq!((x % 2, y % 2), (0, 0), "WebP fixture offsets are even");
++        assert!(
++            frame.dispose != Dispose::Previous,
++            "WebP has no PREVIOUS disposal"
++        );
++        assert!(*delay <= WEBP_MAX_DELAY, "fixture delay fits in WebP");
++        let mut payload = Vec::new();
++        for field in [x / 2, y / 2, width - 1, height - 1, *delay] {
++            payload.extend_from_slice(&field.to_le_bytes()[..3]);
++        }
++        payload.push(2 * u8::from(!frame.over) + u8::from(frame.dispose == Dispose::Clear));
++        let still =
++            webp::Encoder::from_rgba(frame.pixels.as_flattened(), width, height).encode_lossless();
++        let lossless = webp_chunks(&still)
++            .find_map(|(kind, data)| (kind == b"VP8L").then_some(data))
++            .expect("fixture encoder writes a lossless WebP bitstream");
++        riff_chunk(&mut payload, b"VP8L", lossless);
++        riff_chunk(&mut riff, b"ANMF", &payload);
++    }
++    let len = (riff.len() - 8) as u32;
++    riff[4..8].copy_from_slice(&len.to_le_bytes());
++    riff
++}
++
++struct ApngFrame<'a> {
++    rect: Rect,
++    delay: Delay,
++    dispose: u8,
++    blend: u8,
++    data: Vec<&'a [u8]>,
++}
++
++struct Apng<'a> {
++    header: &'a [u8],
++    shared: Vec<Chunk<'a>>,
++    plays: u32,
++    frames: Vec<ApngFrame<'a>>,
++}
++
++impl<'a> Apng<'a> {
++    fn read(bytes: &'a [u8]) -> Self {
++        let mut chunks = png_chunks(bytes);
++        let (kind, header) = chunks.next().expect("PNG image header");
++        assert_eq!(kind, b"IHDR");
++        let mut animation = None;
++        let mut shared = Vec::new();
++        let mut frames: Vec<ApngFrame<'a>> = Vec::new();
++        let mut next_sequence = 0;
++        let mut seen_idat = false;
++        for (kind, data) in chunks {
++            if matches!(kind, b"fcTL" | b"fdAT") {
++                assert_eq!(read_be32(data), next_sequence, "APNG chunk sequence");
++                next_sequence += 1;
++            }
++            match kind {
++                b"acTL" => {
++                    assert!(!seen_idat, "APNG control precedes default image data");
++                    animation = Some((read_be32(data), read_be32(&data[4..])));
++                }
++                b"PLTE" | b"tRNS" => shared.push((kind, data)),
++                b"fcTL" => {
++                    let num = u32::from(read_be16(&data[20..]));
++                    let den = u32::from(read_be16(&data[22..]));
++                    frames.push(ApngFrame {
++                        rect: Rect::new(
++                            read_be32(&data[12..]),
++                            read_be32(&data[16..]),
++                            read_be32(&data[4..]),
++                            read_be32(&data[8..]),
++                        ),
++                        delay: (num, if den == 0 { 100 } else { den }),
++                        dispose: data[24],
++                        blend: data[25],
++                        data: Vec::new(),
++                    });
++                }
++                b"IDAT" => {
++                    seen_idat = true;
++                    if let Some(frame) = frames.first_mut() {
++                        frame.data.push(data);
++                    }
++                }
++                b"fdAT" => frames
++                    .last_mut()
++                    .expect("frame control before data")
++                    .data
++                    .push(&data[4..]),
++                b"IEND" => break,
++                _ => {}
++            }
++        }
++        let (count, plays) = animation.expect("output is missing APNG animation control (acTL)");
++        assert_eq!(frames.len(), count as usize, "APNG frame count");
++        assert!(
++            frames.iter().all(|frame| !frame.data.is_empty()),
++            "all APNG frames have image data"
++        );
++        Self {
++            header,
++            shared,
++            plays,
++            frames,
++        }
++    }
++
++    fn render(&self, size: Size) -> Vec<Vec<Rgba16>> {
++        let dimensions = (read_be32(self.header), read_be32(&self.header[4..]));
++        assert_eq!(dimensions, size, "APNG canvas dimensions");
++        let mut canvas = vec![[0; 4]; area(size)];
++        let mut rendered = Vec::new();
++        for frame in &self.frames {
++            assert!(frame.rect.fits(size), "APNG frame fits its canvas");
++            let Rect {
++                x,
++                y,
++                width,
++                height,
++            } = frame.rect;
++            assert!(
++                frame.blend <= 1 && frame.dispose <= 2,
++                "valid APNG frame operations"
++            );
++
++            // Decode each image's PNG data with the existing still-image decoder, then render
++            // the animation here so the oracle accepts full frames and partial updates.
++            let mut header = self.header.to_vec();
++            header[..4].copy_from_slice(&width.to_be_bytes());
++            header[4..8].copy_from_slice(&height.to_be_bytes());
++            let mut png = PNG_SIGNATURE.to_vec();
++            png_chunk(&mut png, b"IHDR", &header);
++            for &(kind, data) in &self.shared {
++                png_chunk(&mut png, kind, data);
++            }
++            for data in &frame.data {
++                png_chunk(&mut png, b"IDAT", data);
++            }
++            png_chunk(&mut png, b"IEND", &[]);
++            let pixels = decode_png_pixels(&png, (width, height));
++
++            let previous = (frame.dispose == 2).then(|| canvas.clone());
++            for (index, src) in pixels.into_iter().enumerate() {
++                let col = x as usize + index % width as usize;
++                let row = y as usize + index / width as usize;
++                let dst = &mut canvas[row * size.0 as usize + col];
++                *dst = if frame.blend == 0 {
++                    src
++                } else {
++                    source_over(src, *dst, self.header[8])
++                };
++            }
++            rendered.push(canvas.clone());
++            if let Some(previous) = previous {
++                canvas = previous;
++            } else if frame.dispose == 1 {
++                paint(&mut canvas, size.0, frame.rect, [0; 4]);
++            }
++        }
++        rendered
++    }
++}
++
++fn decode_png_pixels(png: &[u8], size: Size) -> Vec<Rgba16> {
++    let options = DecoderOptions::default()
++        .set_max_width(size.0 as usize)
++        .set_max_height(size.1 as usize);
++    let mut decoder = PngDecoder::new_with_options(ZCursor::new(png), options);
++    let samples = match decoder.decode().expect("decode output PNG pixels") {
++        DecodingResult::U8(samples) => samples
++            .into_iter()
++            .map(|value| u16::from(value) * 257)
++            .collect(),
++        DecodingResult::U16(samples) => samples,
++        _ => panic!("PNG decoder returned an unsupported sample type"),
++    };
++    let colorspace = decoder.colorspace().expect("output PNG color type");
++    let rgba: Vec<_> = samples
++        .chunks_exact(colorspace.num_components())
++        .map(|pixel| match colorspace {
++            ColorSpace::Luma => [pixel[0], pixel[0], pixel[0], u16::MAX],
++            ColorSpace::LumaA => [pixel[0], pixel[0], pixel[0], pixel[1]],
++            ColorSpace::RGB => [pixel[0], pixel[1], pixel[2], u16::MAX],
++            ColorSpace::RGBA => pixel.try_into().unwrap(),
++            _ => panic!("unexpected PNG color type {colorspace:?}"),
++        })
++        .collect();
++    assert_eq!(rgba.len(), area(size), "decoded PNG raster size");
++    rgba
++}
++
++fn source_over(src: Rgba16, dst: Rgba16, depth: u8) -> Rgba16 {
++    let alpha = f64::from(src[3]) / f64::from(u16::MAX);
++    let remaining = f64::from(dst[3]) / f64::from(u16::MAX) * (1.0 - alpha);
++    let combined = alpha + remaining;
++    if combined == 0.0 {
++        return [0; 4];
++    }
++    let step = if depth == 16 { 1.0 } else { 257.0 };
++    let sample = |value: f64| ((value / step).round() * step) as u16;
++    [
++        sample((f64::from(src[0]) * alpha + f64::from(dst[0]) * remaining) / combined),
++        sample((f64::from(src[1]) * alpha + f64::from(dst[1]) * remaining) / combined),
++        sample((f64::from(src[2]) * alpha + f64::from(dst[2]) * remaining) / combined),
++        sample(combined * f64::from(u16::MAX)),
++    ]
++}
++
++fn webp_animation(bytes: &[u8]) -> (Size, impl Iterator<Item = Chunk<'_>>) {
++    let mut chunks = webp_chunks(bytes);
++    let (kind, header) = chunks.next().expect("WebP extended header");
++    assert!(
++        kind == b"VP8X" && header[0] & 0x02 != 0,
++        "WebP animation flag"
++    );
++    let size = (read_le24(&header[4..]) + 1, read_le24(&header[7..]) + 1);
++    (size, chunks)
++}
++
++fn webp_delays(bytes: &[u8]) -> Vec<u32> {
++    webp_animation(bytes)
++        .1
++        .filter(|(kind, _)| *kind == b"ANMF")
++        .map(|(_, data)| read_le24(&data[12..]))
++        .collect()
++}
++
++fn webp_plays(bytes: &[u8]) -> u16 {
++    let control = webp_animation(bytes)
++        .1
++        .find_map(|(kind, data)| (kind == b"ANIM").then_some(data))
++        .expect("output is missing WebP animation control (ANIM)");
++    u16::from_le_bytes(control[4..6].try_into().unwrap())
++}
++
++fn render_webp(bytes: &[u8], expected: Size) -> Vec<Vec<Rgba16>> {
++    let (size, chunks) = webp_animation(bytes);
++    assert_eq!(size, expected, "WebP canvas dimensions");
++    let mut count = 0;
++    for (_, frame) in chunks.filter(|(kind, _)| *kind == b"ANMF") {
++        let rect = Rect::new(
++            2 * read_le24(frame),
++            2 * read_le24(&frame[3..]),
++            read_le24(&frame[6..]) + 1,
++            read_le24(&frame[9..]) + 1,
++        );
++        assert!(rect.fits(size), "WebP frame fits its canvas");
++        // Check each frame payload before invoking playback. The playback wrapper
++        // cannot advance past invalid compressed image data.
++        let mut image_data = Vec::new();
++        for (kind, data) in riff_chunks(&frame[16..]) {
++            if matches!(kind, b"ALPH" | b"VP8 " | b"VP8L") {
++                riff_chunk(&mut image_data, kind.try_into().unwrap(), data);
++            }
++        }
++        let features = webp::BitstreamFeatures::new(&image_data).expect("WebP frame image header");
++        assert_eq!(
++            (features.width(), features.height()),
++            (rect.width, rect.height),
++            "WebP frame dimensions match its image data",
++        );
++        webp::Decoder::new(&image_data)
++            .decode()
++            .expect("decode WebP frame image data");
++        count += 1;
++    }
++    assert!(count > 1, "expected multiple WebP frames, found {count}");
++    let anim = webp::AnimDecoder::new(bytes)
++        .decode()
++        .expect("play output WebP animation");
++    assert_eq!(anim.len(), count, "each stored WebP frame must decode");
++    (&anim)
++        .into_iter()
++        .map(|frame| {
++            frame
++                .get_image()
++                .chunks_exact(4)
++                .map(|pixel| expand(pixel.try_into().unwrap()))
++                .collect()
++        })
++        .collect()
++}
++
++fn expand(pixel: Rgba) -> Rgba16 {
++    pixel.map(|sample| u16::from(sample) * 257)
++}
++
++fn assert_pixels(bytes: &[u8], size: Size, expected: &[Vec<Rgba>], tolerance: u8) {
++    let rendered = if bytes.starts_with(PNG_SIGNATURE) {
++        Apng::read(bytes).render(size)
++    } else {
++        render_webp(bytes, size)
++    };
++    let expected: Vec<Vec<_>> = expected
++        .iter()
++        .map(|pixels| pixels.iter().copied().map(expand).collect())
++        .collect();
++    assert_rendered(rendered, size, &expected, u16::from(tolerance) * 257);
++}
++
++fn assert_rendered(actual: Vec<Vec<Rgba16>>, size: Size, expected: &[Vec<Rgba16>], tolerance: u16) {
++    assert_eq!(actual.len(), expected.len(), "number of displayed frames");
++    for (index, (frame, reference)) in actual.iter().zip(expected).enumerate() {
++        assert_eq!(
++            frame.len(),
++            reference.len(),
++            "pixel count for frame {index}"
++        );
++        for (position, (pixel, target)) in frame.iter().zip(reference).enumerate() {
++            // RGB under zero alpha is invisible unless the user selects --exact.
++            if pixel[3] == 0 && target[3] == 0 {
++                continue;
++            }
++            assert!(
++                pixel
++                    .iter()
++                    .zip(target)
++                    .all(|(&actual, &expected)| actual.abs_diff(expected) <= tolerance),
++                "displayed frame {index}, pixel ({}, {}) was {pixel:?}, expected {target:?}",
++                position % size.0 as usize,
++                position / size.0 as usize,
++            );
++        }
++    }
++}
++
++fn assert_png_delays(bytes: &[u8], expected: &[Delay]) {
++    let png = Apng::read(bytes);
++    assert_eq!(
++        png.frames.len(),
++        expected.len(),
++        "number of independently timed APNG frames"
++    );
++    for (index, (frame, &(num, den))) in png.frames.iter().zip(expected).enumerate() {
++        let (actual_num, actual_den) = frame.delay;
++        assert_eq!(
++            u64::from(actual_num) * u64::from(den),
++            u64::from(num) * u64::from(actual_den),
++            "stored delay of frame {index} is {actual_num}/{actual_den}s, expected {num}/{den}s",
++        );
++    }
++}
++
++mod pixels {
++    use super::*;
++    use std::collections::HashSet;
++
++    #[test]
++    fn webp_restores_previous_apng_canvas_before_resizing() {
++        let size = (4, 4);
++        let source = apng(
++            size,
++            2,
++            &[
++                Frame::full(size, RED),
++                Frame::solid(Rect::new(0, 0, 2, 2), BLUE).dispose(Dispose::Previous),
++                Frame::solid(Rect::new(2, 2, 2, 2), GREEN),
++            ],
++            STANDARD_DELAYS,
++        );
++        let output = convert(
++            &source,
++            Codec::Webp,
++            &["--lossless", "--resize", "2x2", "--filter", "nearest"],
++        );
++        assert_pixels(
++            &output,
++            (2, 2),
++            &[
++                vec![RED, RED, RED, RED],
++                vec![BLUE, RED, RED, RED],
++                vec![RED, RED, RED, GREEN],
++            ],
++            0,
++        );
++    }
++
++    #[test]
++    fn png_restores_the_canvas_immediately_before_a_later_overlay() {
++        let size = (4, 2);
++        let source = apng(
++            size,
++            3,
++            &[
++                Frame::full(size, RED),
++                Frame::solid(Rect::new(1, 0, 2, 2), GREEN),
++                Frame::solid(Rect::new(0, 0, 2, 2), BLUE).dispose(Dispose::Previous),
++                Frame::solid(Rect::new(3, 0, 1, 2), YELLOW),
++            ],
++            &[(24, 1000), (81, 1000), (63, 1000), (42, 1000)],
++        );
++        let output = convert(&source, Codec::Png, &[]);
++        assert_pixels(
++            &output,
++            size,
++            &[
++                [RED, RED, RED, RED].repeat(2),
++                [RED, GREEN, GREEN, RED].repeat(2),
++                [BLUE, BLUE, GREEN, RED].repeat(2),
++                [RED, GREEN, GREEN, YELLOW].repeat(2),
++            ],
++            0,
++        );
++    }
++
++    #[test]
++    fn png_apng_background_disposal_clears_only_the_disposed_rectangle() {
++        let size = (4, 2);
++        let source = apng(
++            size,
++            2,
++            &[
++                Frame::full(size, RED),
++                Frame::solid(Rect::new(1, 0, 2, 1), BLUE).dispose(Dispose::Clear),
++                Frame::solid(Rect::new(3, 1, 1, 1), GREEN),
++            ],
++            STANDARD_DELAYS,
++        );
++        let output = convert(&source, Codec::Png, &[]);
++        assert_pixels(
++            &output,
++            size,
++            &[
++                vec![RED; 8],
++                vec![RED, BLUE, BLUE, RED, RED, RED, RED, RED],
++                vec![RED, CLEAR, CLEAR, RED, RED, RED, RED, GREEN],
++            ],
++            0,
++        );
++    }
++
++    #[test]
++    fn oxipng_apng_source_blend_replaces_existing_alpha() {
++        let size = (4, 2);
++        let faint_green = [30, 200, 40, 91];
++        let source = apng(
++            size,
++            1,
++            &[
++                Frame::full(size, RED),
++                Frame::new(Rect::new(1, 0, 3, 1), vec![BLUE, CLEAR, faint_green]),
++            ],
++            &[(73, 1000), (118, 1000)],
++        );
++        let output = convert(&source, Codec::Oxipng, &["--effort", "0"]);
++        assert_pixels(
++            &output,
++            size,
++            &[
++                vec![RED; 8],
++                vec![RED, BLUE, CLEAR, faint_green, RED, RED, RED, RED],
++            ],
++            0,
++        );
++    }
++
++    #[test]
++    fn png_apng_over_blend_preserves_color_and_combines_alpha() {
++        let opaque = [76, 96, 116, 255];
++        let translucent = [64, 128, 192, 85];
++        let source = apng(
++            (2, 1),
++            1,
++            &[
++                Frame::new(Rect::full((2, 1)), vec![opaque, translucent]),
++                Frame::new(
++                    Rect::full((2, 1)),
++                    vec![[84, 104, 124, 128], [64, 128, 192, 153]],
++                )
++                .over(),
++            ],
++            &[(34, 1000), (53, 1000)],
++        );
++        let output = convert(&source, Codec::Png, &[]);
++        // Nearby opaque colors have the same midpoint within one sample in sRGB
++        // or linear light. The other pixel has identical RGB and alpha 153 + 85 * 102 / 255.
++        assert_pixels(
++            &output,
++            (2, 1),
++            &[
++                vec![opaque, translucent],
++                vec![[80, 100, 120, 255], [64, 128, 192, 187]],
++            ],
++            1,
++        );
++    }
++
++    #[test]
++    fn oxipng_excludes_a_separate_apng_default_image_from_playback() {
++        let size = (4, 2);
++        let poster = [YELLOW; 8];
++        let source = apng_with(
++            size,
++            2,
++            &[
++                Frame::solid(Rect::new(1, 0, 2, 1), RED),
++                Frame::solid(Rect::new(3, 1, 1, 1), BLUE),
++            ],
++            &[(41, 1000), (97, 1000)],
++            PngSpec {
++                poster: Some(&poster),
++                ..PngSpec::default()
++            },
++        );
++        let expected = [
++            vec![CLEAR, RED, RED, CLEAR, CLEAR, CLEAR, CLEAR, CLEAR],
++            vec![CLEAR, RED, RED, CLEAR, CLEAR, CLEAR, CLEAR, BLUE],
++        ];
++        assert_pixels(&source, size, &expected, 0);
++        let output = convert(&source, Codec::Oxipng, &[]);
++        assert_pixels(&output, size, &expected, 0);
++    }
++
++    #[test]
++    fn webp_first_apng_previous_disposal_leaves_an_empty_canvas() {
++        let size = (4, 2);
++        let source = apng(
++            size,
++            2,
++            &[
++                Frame::full(size, RED).dispose(Dispose::Previous),
++                Frame::solid(Rect::new(2, 0, 2, 2), GREEN),
++            ],
++            &[(37, 1000), (80, 1000)],
++        );
++        let output = convert(&source, Codec::Webp, LOSSLESS);
++        assert_pixels(
++            &output,
++            size,
++            &[vec![RED; 8], [CLEAR, CLEAR, GREEN, GREEN].repeat(2)],
++            0,
++        );
++    }
++
++    #[test]
++    fn png_renders_indexed_apng_frames_with_palette_transparency() {
++        let size = (4, 2);
++        let palette = [220, 20, 30, 20, 40, 230, 30, 200, 40];
++        let alpha = [255, 0, 151];
++        let source = apng_with(
++            size,
++            1,
++            &[
++                Frame::new(Rect::full(size), [[0], [1], [2], [0]].repeat(2)),
++                Frame::new(Rect::new(1, 0, 2, 2), [[2], [0]].repeat(2)),
++            ],
++            &[(38, 1000), (64, 1000)],
++            PngSpec {
++                color_type: 3,
++                extra: &[(b"PLTE", &palette), (b"tRNS", &alpha)],
++                ..PngSpec::default()
++            },
++        );
++        let output = convert(&source, Codec::Png, &[]);
++        let green = [30, 200, 40, 151];
++        assert_pixels(
++            &output,
++            size,
++            &[
++                [RED, CLEAR, green, RED].repeat(2),
++                [RED, green, RED, RED].repeat(2),
++            ],
++            0,
++        );
++    }
++
++    #[test]
++    fn png_reads_a_frame_whose_image_stream_spans_multiple_chunks() {
++        let size = (4, 3);
++        let source = apng_with(
++            size,
++            1,
++            &[
++                Frame::full(size, RED),
++                Frame::new(Rect::new(1, 0, 2, 2), vec![BLUE, GREEN, YELLOW, BLUE]),
++            ],
++            &[(23, 1000), (77, 1000)],
++            PngSpec {
++                split_data: true,
++                ..PngSpec::default()
++            },
++        );
++        let output = convert(&source, Codec::Png, &[]);
++        assert_pixels(
++            &output,
++            size,
++            &[
++                vec![RED; 12],
++                vec![
++                    RED, BLUE, GREEN, RED, RED, YELLOW, BLUE, RED, RED, RED, RED, RED,
++                ],
++            ],
++            0,
++        );
++    }
++
++    #[test]
++    fn oxipng_keeps_sub_byte_precision_from_sixteen_bit_apng_samples() {
++        let size = (2, 2);
++        let a: Rgba16 = [0x1234, 0x5589, 0x9abc, 0xffff];
++        let b: Rgba16 = [0x1235, 0x5589, 0x9abc, 0xffff];
++        let c: Rgba16 = [0x1111, 0x2222, 0x3333, 0x8123];
++        let encode = |pixel: Rgba16| -> [u8; 8] {
++            pixel
++                .into_iter()
++                .flat_map(u16::to_be_bytes)
++                .collect::<Vec<_>>()
++                .try_into()
++                .unwrap()
++        };
++        let source = apng_with(
++            size,
++            1,
++            &[
++                Frame::full(size, encode(a)),
++                Frame::new(Rect::new(1, 0, 1, 2), vec![encode(b), encode(c)]),
++            ],
++            &[(33, 1000), (109, 1000)],
++            PngSpec {
++                depth: 16,
++                ..PngSpec::default()
++            },
++        );
++        let output = convert(&source, Codec::Oxipng, &["--effort", "1"]);
++        assert_rendered(
++            Apng::read(&output).render(size),
++            size,
++            &[vec![a; 4], vec![a, b, a, c]],
++            0,
++        );
++    }
++
++    #[test]
++    fn webp_preserves_luminance_and_alpha_from_grayscale_apng() {
++        let size = (3, 2);
++        let source = apng_with(
++            size,
++            3,
++            &[
++                Frame::full(size, [77, 255]),
++                Frame::new(Rect::new(1, 0, 2, 1), vec![[213, 97], [133, 0]]),
++            ],
++            &[(48, 1000), (61, 1000)],
++            PngSpec {
++                color_type: 4,
++                ..PngSpec::default()
++            },
++        );
++        let gray = [77, 77, 77, 255];
++        let output = convert(&source, Codec::Webp, LOSSLESS);
++        assert_pixels(
++            &output,
++            size,
++            &[
++                vec![gray; 6],
++                vec![gray, [213, 213, 213, 97], CLEAR, gray, gray, gray],
++            ],
++            0,
++        );
++    }
++
++    #[test]
++    fn png_blends_webp_overlay_into_its_previous_canvas() {
++        let size = (4, 2);
++        let background = [76, 96, 116, 255];
++        let source = animated_webp(
++            size,
++            2,
++            &[
++                Frame::full(size, background),
++                Frame::solid(Rect::new(2, 0, 2, 2), [84, 104, 124, 128]).over(),
++            ],
++            &[59, 141],
++        );
++        let output = convert(&source, Codec::Png, &[]);
++        let mixed = [80, 100, 120, 255];
++        assert_pixels(
++            &output,
++            size,
++            &[
++                vec![background; 8],
++                [background, background, mixed, mixed].repeat(2),
++            ],
++            1,
++        );
++    }
++
++    #[test]
++    fn oxipng_clears_webp_disposal_rectangle_before_a_disjoint_update() {
++        let size = (4, 4);
++        let disposed = Rect::new(2, 0, 2, 2);
++        let next = Rect::new(0, 2, 2, 2);
++        let source = animated_webp(
++            size,
++            2,
++            &[
++                Frame::full(size, RED),
++                Frame::solid(disposed, BLUE).dispose(Dispose::Clear),
++                Frame::solid(next, GREEN),
++            ],
++            &[23, 77, 131],
++        );
++        let first = vec![RED; 16];
++        let mut second = first.clone();
++        paint(&mut second, 4, disposed, BLUE);
++        let mut third = first.clone();
++        paint(&mut third, 4, disposed, CLEAR);
++        paint(&mut third, 4, next, GREEN);
++        let output = convert(&source, Codec::Oxipng, &[]);
++        assert_pixels(&output, size, &[first, second, third], 0);
++    }
++
++    #[test]
++    fn png_webp_blend_overlaps_both_disposed_and_retained_pixels() {
++        let size = (6, 2);
++        let background = [76, 96, 116, 255];
++        let overlay = [84, 104, 124, 128];
++        let mixed = [80, 100, 120, 255];
++        let source = animated_webp(
++            size,
++            2,
++            &[
++                Frame::full(size, background),
++                Frame::solid(Rect::new(0, 0, 3, 2), BLUE).dispose(Dispose::Clear),
++                Frame::solid(Rect::new(2, 0, 2, 2), overlay).over(),
++            ],
++            &[35, 74, 123],
++        );
++        let output = convert(&source, Codec::Png, &[]);
++        assert_pixels(
++            &output,
++            size,
++            &[
++                vec![background; 12],
++                [BLUE, BLUE, BLUE, background, background, background].repeat(2),
++                [CLEAR, CLEAR, overlay, mixed, background, background].repeat(2),
++            ],
++            1,
++        );
++    }
++
++    #[test]
++    fn webp_no_blend_frames_replace_opaque_pixels_with_transparency() {
++        let size = (4, 2);
++        let translucent_blue = [20, 40, 230, 167];
++        let source = animated_webp(
++            size,
++            5,
++            &[
++                Frame::full(size, GREEN),
++                Frame::new(Rect::new(2, 0, 2, 2), [CLEAR, translucent_blue].repeat(2)),
++            ],
++            &[82, 105],
++        );
++        let output = convert(&source, Codec::Webp, LOSSLESS);
++        assert_pixels(
++            &output,
++            size,
++            &[
++                vec![GREEN; 8],
++                [GREEN, GREEN, CLEAR, translucent_blue].repeat(2),
++            ],
++            0,
++        );
++    }
++
++    #[test]
++    fn png_keeps_transparent_space_around_an_offset_first_webp_frame() {
++        let size = (4, 4);
++        let lower_right = Rect::new(2, 2, 2, 2);
++        let upper_left = Rect::new(0, 0, 2, 2);
++        let source = animated_webp(
++            size,
++            1,
++            &[
++                Frame::solid(lower_right, BLUE),
++                Frame::solid(upper_left, GREEN),
++            ],
++            &[29, 86],
++        );
++        let mut first = vec![CLEAR; 16];
++        paint(&mut first, 4, lower_right, BLUE);
++        let mut second = first.clone();
++        paint(&mut second, 4, upper_left, GREEN);
++        let output = convert(&source, Codec::Png, &[]);
++        assert_pixels(&output, size, &[first, second], 0);
++    }
++
++    #[test]
++    fn webp_filters_across_an_apng_update_boundary_after_composition() {
++        let size = (4, 4);
++        let base = [20, 40, 60, 255];
++        let overlay = [100, 120, 140, 255];
++        let source = apng(
++            size,
++            2,
++            &[
++                Frame::full(size, base),
++                Frame::solid(Rect::new(1, 0, 1, 2), overlay),
++                Frame::solid(Rect::new(2, 2, 2, 2), YELLOW),
++            ],
++            STANDARD_DELAYS,
++        );
++        let output = convert(
++            &source,
++            Codec::Webp,
++            &["--lossless", "--resize", "2x2", "--filter", "box"],
++        );
++        // The upper-left destination pixel averages two base and two overlay samples.
++        let mixed = [60, 80, 100, 255];
++        assert_pixels(
++            &output,
++            (2, 2),
++            &[
++                vec![base; 4],
++                vec![mixed, base, base, base],
++                vec![mixed, base, base, YELLOW],
++            ],
++            1,
++        );
++    }
++
++    #[test]
++    fn png_chains_resize_steps_on_every_canvas_in_command_line_order() {
++        let size = (4, 2);
++        let source = animated_webp(
++            size,
++            3,
++            &[
++                Frame::new(Rect::full(size), [BLUE, RED, YELLOW, GREEN].repeat(2)),
++                Frame::new(Rect::full(size), [RED, BLUE, GREEN, YELLOW].repeat(2)),
++            ],
++            &[37, 83],
++        );
++        let output = convert(
++            &source,
++            Codec::Png,
++            &["--resize", "2x2", "--resize", "@2", "--filter", "nearest"],
++        );
++        // Nearest samples columns 1 and 3 when halving, then doubles each sampled pixel.
++        assert_pixels(
++            &output,
++            (4, 4),
++            &[
++                [RED, RED, GREEN, GREEN].repeat(4),
++                [BLUE, BLUE, YELLOW, YELLOW].repeat(4),
++            ],
++            0,
++        );
++    }
++
++    #[test]
++    fn oxipng_skipped_resize_does_not_change_the_next_steps_input_size() {
++        let size = (6, 4);
++        let source = apng(
++            size,
++            2,
++            &solid_frames(size, &[RED, GREEN, BLUE]),
++            STANDARD_DELAYS,
++        );
++        let output = convert(
++            &source,
++            Codec::Oxipng,
++            &[
++                "--resize",
++                "12l",
++                "--resize",
++                "50%",
++                "--reduce-only",
++                "--filter",
++                "nearest",
++            ],
++        );
++        assert_pixels(
++            &output,
++            (3, 2),
++            &[vec![RED; 6], vec![GREEN; 6], vec![BLUE; 6]],
++            0,
++        );
++    }
++
++    #[test]
++    fn png_applies_orientation_to_each_canvas_when_stripping_metadata() {
++        let size = (3, 2);
++        // Little-endian TIFF with Orientation (0x0112) = 2, horizontal mirroring.
++        let exif = b"II\x2a\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00";
++        let source = apng_with(
++            size,
++            2,
++            &[
++                Frame::new(Rect::full(size), [RED, BLUE, GREEN].repeat(2)),
++                Frame::solid(Rect::new(0, 1, 1, 1), YELLOW),
++            ],
++            &[(39, 1000), (81, 1000)],
++            PngSpec {
++                extra: &[(b"eXIf", exif)],
++                ..PngSpec::default()
++            },
++        );
++        let output = convert(&source, Codec::Png, &["--strip"]);
++        assert_pixels(
++            &output,
++            size,
++            &[
++                [GREEN, BLUE, RED].repeat(2),
++                vec![GREEN, BLUE, RED, GREEN, BLUE, YELLOW],
++            ],
++            0,
++        );
++    }
++
++    fn textured_frames(size: Size) -> Vec<Frame<Rgba>> {
++        [0, 47, 101]
++            .into_iter()
++            .map(|phase| {
++                let pixels = (0..size.1)
++                    .flat_map(|y| {
++                        (0..size.0).map(move |x| {
++                            [
++                                (x * 13 + y * 3 + phase) as u8,
++                                (x * 5 + y * 17 + phase * 3) as u8,
++                                (x * y + x * 7 + y * 11 + phase * 5) as u8,
++                                255,
++                            ]
++                        })
++                    })
++                    .collect();
++                Frame::new(Rect::full(size), pixels)
++            })
++            .collect()
++    }
++
++    #[test]
++    fn oxipng_quantizes_each_frame_after_resize() {
++        let size = (64, 64);
++        let source = apng(size, 2, &textured_frames(size), STANDARD_DELAYS);
++        let common = ["--resize", "32x32", "--filter", "box", "--effort", "0"];
++        let unquantized = convert(&source, Codec::Oxipng, &common);
++        let quantized = convert(
++            &source,
++            Codec::Oxipng,
++            &[
++                "--resize",
++                "32x32",
++                "--filter",
++                "box",
++                "--effort",
++                "0",
++                "--quantization",
++                "50",
++                "--dithering",
++                "1",
++            ],
++        );
++        let unquantized = Apng::read(&unquantized).render((32, 32));
++        let quantized = Apng::read(&quantized).render((32, 32));
++        assert_eq!(quantized.len(), 3);
++        assert_eq!(unquantized.len(), quantized.len());
++        for (index, (normal, reduced)) in unquantized.iter().zip(&quantized).enumerate() {
++            let original_colors = normal.iter().collect::<HashSet<_>>().len();
++            let reduced_colors = reduced.iter().collect::<HashSet<_>>().len();
++            // The existing quantization operation builds an imagequant palette of up to 256 colors.
++            assert!(
++                original_colors > 256,
++                "fixture frame {index} needs quantization after resizing"
++            );
++            assert!(
++                reduced_colors <= 256,
++                "resized frame {index} used {reduced_colors} colors"
++            );
++        }
++    }
++
++    #[test]
++    fn webp_lossless_preserves_textured_frames_in_source_order() {
++        let size = (27, 19);
++        let frames = textured_frames(size);
++        let source = apng(size, 2, &frames, STANDARD_DELAYS);
++        let output = convert(&source, Codec::Webp, LOSSLESS);
++        let expected: Vec<_> = frames.into_iter().map(|frame| frame.pixels).collect();
++        assert_pixels(&output, size, &expected, 0);
++    }
++
++    #[test]
++    fn webp_quality_setting_changes_fidelity_on_all_frames() {
++        let size = (64, 48);
++        let frames = textured_frames(size);
++        let source = apng(size, 2, &frames, STANDARD_DELAYS);
++        let low = render_webp(&convert(&source, Codec::Webp, &["--quality", "1"]), size);
++        let high = render_webp(&convert(&source, Codec::Webp, &["--quality", "100"]), size);
++        assert_eq!((low.len(), high.len()), (frames.len(), frames.len()));
++        // Compare the decoded error at opposite settings without fixing a file size
++        // or requiring a particular encoder's lossy samples.
++        let rgb_error = |actual: &[Rgba16], expected: &[Rgba]| -> u64 {
++            actual
++                .iter()
++                .zip(expected)
++                .flat_map(|(actual, expected)| {
++                    let expected = expand(*expected);
++                    (0..3).map(move |channel| {
++                        u64::from(actual[channel].abs_diff(expected[channel])).pow(2)
++                    })
++                })
++                .sum()
++        };
++        for (index, frame) in frames.iter().enumerate() {
++            let low_error = rgb_error(&low[index], &frame.pixels);
++            let high_error = rgb_error(&high[index], &frame.pixels);
++            assert!(
++                high_error < low_error,
++                "frame {index} had squared RGB errors {low_error} at quality 1 and {high_error} at quality 100"
++            );
++        }
++    }
++
++    #[test]
++    fn webp_exact_preserves_rgb_under_zero_alpha_in_lossless_frames() {
++        let size = (2, 2);
++        let frames = [
++            Frame::new(Rect::full(size), vec![RED, [19, 37, 64, 0], GREEN, BLUE]),
++            Frame::new(Rect::full(size), vec![RED, [116, 98, 50, 0], YELLOW, BLUE]),
++        ];
++        let source = apng(size, 2, &frames, &[(48, 1000), (99, 1000)]);
++        let output = convert(&source, Codec::Webp, &["--lossless", "--exact"]);
++        let rendered = render_webp(&output, size);
++        let expected: Vec<Vec<_>> = frames
++            .iter()
++            .map(|frame| frame.pixels.iter().copied().map(expand).collect())
++            .collect();
++        assert_eq!(
++            rendered, expected,
++            "exact mode preserves transparent RGB samples"
++        );
++    }
++
++    #[test]
++    fn oxipng_interlace_setting_produces_playable_adam7_frames() {
++        let size = (16, 12);
++        let frames = textured_frames(size);
++        let source = apng(size, 2, &frames, STANDARD_DELAYS);
++        let output = convert(&source, Codec::Oxipng, &["--interlace", "--effort", "1"]);
++        let animation = Apng::read(&output);
++        assert_eq!(animation.header[12], 1, "--interlace selects Adam7");
++        let expected: Vec<Vec<_>> = frames
++            .into_iter()
++            .map(|frame| frame.pixels.into_iter().map(expand).collect())
++            .collect();
++        assert_rendered(animation.render(size), size, &expected, 0);
++    }
++
++    #[test]
++    fn webp_can_resize_sparse_frames_onto_a_wide_animation_canvas() {
++        let size = (8, 2);
++        let patch = Rect::new(6, 0, 2, 2);
++        let mut first = vec![CLEAR; area(size)];
++        paint(&mut first, size.0, patch, RED);
++        let source = apng(
++            size,
++            2,
++            &[
++                Frame::new(Rect::full(size), first),
++                Frame::solid(patch, GREEN),
++            ],
++            &[(35, 1000), (82, 1000)],
++        );
++        let output_size = (16_392, 2);
++        let scaled_patch = Rect::new(12_294, 0, 4_098, 2);
++        let expected = [RED, GREEN].map(|color| {
++            let mut canvas = vec![CLEAR; area(output_size)];
++            paint(&mut canvas, output_size.0, scaled_patch, color);
++            canvas
++        });
++
++        // A 24-bit VP8X canvas width can exceed the 14-bit VP8L image width.
++        // These cropped reference frames demonstrate the canvas can be encoded.
++        let reference = animated_webp(
++            output_size,
++            2,
++            &[
++                Frame::solid(scaled_patch, RED),
++                Frame::solid(scaled_patch, GREEN),
++            ],
++            &[35, 82],
++        );
++        assert_pixels(&reference, output_size, &expected, 0);
++
++        let output = convert(
++            &source,
++            Codec::Webp,
++            &["--lossless", "--resize", "16392x2", "--filter", "nearest"],
++        );
++        assert_pixels(&output, output_size, &expected, 0);
++    }
++}
++
++mod playback {
++    use super::*;
++
++    fn apng_with_delays(plays: u32, delays: &[(u16, u16)]) -> Vec<u8> {
++        let colors = [RED, GREEN, BLUE, YELLOW];
++        let frames: Vec<_> = colors
++            .iter()
++            .cycle()
++            .take(delays.len())
++            .map(|&color| Frame::full((4, 2), color))
++            .collect();
++        apng((4, 2), plays, &frames, delays)
++    }
++
++    fn webp_with_delays(plays: u16, delays: &[u32]) -> Vec<u8> {
++        let colors = [RED, GREEN, BLUE, YELLOW];
++        let frames: Vec<_> = colors
++            .iter()
++            .cycle()
++            .take(delays.len())
++            .map(|&color| Frame::full((4, 2), color))
++            .collect();
++        animated_webp((4, 2), plays, &frames, delays)
++    }
++
++    #[test]
++    fn webp_rounds_exact_half_millisecond_ties_up() {
++        let source = apng_with_delays(2, &[(1, 16), (1, 2000), (17, 16)]);
++        let output = convert(&source, Codec::Webp, LOSSLESS);
++        assert_eq!(webp_delays(&output), [63, 1, 1063]);
++    }
++
++    #[test]
++    fn webp_rounds_each_delay_independently_on_both_sides_of_half() {
++        // 62.25 ms three times, then 62.75 ms and 0.25 ms.
++        let source = apng_with_delays(
++            2,
++            &[
++                (249, 4000),
++                (249, 4000),
++                (249, 4000),
++                (251, 4000),
++                (1, 4000),
++            ],
++        );
++        let output = convert(&source, Codec::Webp, LOSSLESS);
++        assert_eq!(webp_delays(&output), [62, 62, 62, 63, 0]);
++    }
++
++    #[test]
++    fn webp_converts_apng_default_denominator_from_hundredths() {
++        let source = apng_with_delays(0, &[(7, 0), (0, 0), (12, 0)]);
++        let output = convert(&source, Codec::Webp, LOSSLESS);
++        assert_eq!(webp_delays(&output), [70, 0, 120]);
++    }
++
++    #[test]
++    fn webp_recompression_preserves_stored_zero_and_short_delays() {
++        let source = webp_with_delays(4, &[0, 8, 39, 0]);
++        let output = convert(&source, Codec::Webp, LOSSLESS);
++        assert_eq!(webp_delays(&output), [0, 8, 39, 0]);
++    }
++
++    #[test]
++    fn webp_recompression_preserves_the_maximum_stored_delay() {
++        let source = webp_with_delays(2, &[42, 57, WEBP_MAX_DELAY]);
++        let output = convert(&source, Codec::Webp, LOSSLESS);
++        assert_eq!(webp_delays(&output), [42, 57, WEBP_MAX_DELAY]);
++    }
++
++    #[test]
++    fn png_preserves_exact_apng_fractions_after_resizing() {
++        let source = apng_with_delays(2, &[(17, 997), (65535, 65521), (5, 21)]);
++        let output = convert(&source, Codec::Png, &["--resize", "6x3"]);
++        assert_png_delays(&output, &[(17, 997), (65535, 65521), (5, 21)]);
++    }
++
++    #[test]
++    fn oxipng_preserves_apng_submillisecond_and_zero_durations() {
++        let source = apng_with_delays(3, &[(1, 65535), (0, 65535), (2, 10001)]);
++        let output = convert(&source, Codec::Oxipng, &[]);
++        assert_png_delays(&output, &[(1, 65535), (0, 1), (2, 10001)]);
++    }
++
++    #[test]
++    fn oxipng_preserves_the_duration_encoded_by_apng_denominator_zero() {
++        let source = apng_with_delays(2, &[(11, 0), (5, 16), (17, 0)]);
++        let output = convert(&source, Codec::Oxipng, &[]);
++        assert_png_delays(&output, &[(11, 100), (5, 16), (17, 100)]);
++    }
++
++    #[test]
++    fn png_accepts_webp_delays_that_fit_only_as_reduced_apng_fractions() {
++        let source = webp_with_delays(7, &[70_000, 65_536, 123_456]);
++        let output = convert(&source, Codec::Png, &[]);
++        assert_png_delays(&output, &[(70, 1), (8192, 125), (15432, 125)]);
++    }
++
++    #[test]
++    fn oxipng_can_store_the_largest_reduced_apng_delay_numerator() {
++        // 8,191,875/1000 s reduces to 65,535/8 s.
++        let source = webp_with_delays(6, &[41, 1, 8_191_875]);
++        let output = convert(&source, Codec::Oxipng, &[]);
++        assert_png_delays(&output, &[(41, 1000), (1, 1000), (65535, 8)]);
++    }
++
++    #[test]
++    fn webp_keeps_individual_delays_for_identical_consecutive_source_frames() {
++        let size = (4, 2);
++        let frames = solid_frames(size, &[RED, RED, RED, BLUE]);
++        let source = animated_webp(size, 2, &frames, &[11, 47, 113, 73]);
++        let output = convert(&source, Codec::Webp, LOSSLESS);
++        assert_eq!(webp_delays(&output), [11, 47, 113, 73]);
++    }
++
++    #[test]
++    fn oxipng_keeps_individual_delays_for_frames_that_resize_to_the_same_pixels() {
++        let size = (4, 2);
++        let source = apng(
++            size,
++            2,
++            &[
++                Frame::new(Rect::full(size), [RED, GREEN, RED, BLUE].repeat(2)),
++                Frame::new(Rect::full(size), [YELLOW, GREEN, YELLOW, BLUE].repeat(2)),
++            ],
++            &[(31, 1000), (67, 1000)],
++        );
++        let output = convert(
++            &source,
++            Codec::Oxipng,
++            &["--resize", "2x1", "--filter", "nearest"],
++        );
++        assert_png_delays(&output, &[(31, 1000), (67, 1000)]);
++        assert_pixels(&output, (2, 1), &[vec![GREEN, BLUE], vec![GREEN, BLUE]], 0);
++    }
++
++    #[test]
++    fn webp_preserves_one_total_play_from_apng() {
++        let source = apng_with_delays(1, STANDARD_DELAYS);
++        let output = convert(&source, Codec::Webp, LOSSLESS);
++        assert_eq!(webp_plays(&output), 1);
++    }
++
++    #[test]
++    fn webp_preserves_infinite_playback_from_apng() {
++        let source = apng_with_delays(0, STANDARD_DELAYS);
++        let output = convert(&source, Codec::Webp, LOSSLESS);
++        assert_eq!(webp_plays(&output), 0);
++    }
++
++    #[test]
++    fn webp_accepts_the_largest_finite_play_count() {
++        let plays = u16::MAX;
++        let source = apng_with_delays(u32::from(plays), STANDARD_DELAYS);
++        let output = convert(&source, Codec::Webp, LOSSLESS);
++        assert_eq!(webp_plays(&output), plays);
++    }
++
++    #[test]
++    fn png_preserves_a_finite_webp_play_count_as_total_plays() {
++        let source = webp_with_delays(2, &[30, 110, 70]);
++        let output = convert(&source, Codec::Png, &[]);
++        assert_eq!(Apng::read(&output).plays, 2);
++    }
++
++    #[test]
++    fn oxipng_preserves_infinite_playback_from_webp() {
++        let source = webp_with_delays(0, &[39, 107, 152]);
++        let output = convert(&source, Codec::Oxipng, &[]);
++        assert_eq!(Apng::read(&output).plays, 0);
++    }
++
++    #[test]
++    fn png_preserves_the_largest_valid_apng_play_count() {
++        // The PNG four-byte unsigned integer is limited to 2^31 - 1.
++        let plays = i32::MAX as u32;
++        let source = apng_with_delays(plays, STANDARD_DELAYS);
++        let output = convert(&source, Codec::Png, &[]);
++        assert_eq!(Apng::read(&output).plays, plays);
++    }
++
++    #[test]
++    fn oxipng_preserves_an_apng_play_count_above_the_webp_limit() {
++        let plays = u32::from(u16::MAX) + 1;
++        let source = apng_with_delays(plays, STANDARD_DELAYS);
++        let output = convert(&source, Codec::Oxipng, &[]);
++        assert_eq!(Apng::read(&output).plays, plays);
++    }
++}
++
++mod publication {
++    use super::*;
++
++    fn assert_rejected(input: &[u8], codec: Codec, args: &[&str], existing: Option<&[u8]>) {
++        let dir = TestDirectory::new();
++        let source = dir.source("asset", input);
++        let destination = dir.destination("asset", codec);
++        if let Some(prior) = existing {
++            fs::create_dir_all(destination.parent().unwrap()).unwrap();
++            fs::write(&destination, prior).unwrap();
++        }
++        let result = dir.run(codec, args, &[source]);
++        assert!(
++            !result.status.success(),
++            "rimage {} reported success for an unrepresentable animation",
++            codec.command(),
++        );
++        if let Some(prior) = existing {
++            assert_eq!(
++                fs::read(destination).unwrap(),
++                prior,
++                "failed conversion replaced the previous output"
++            );
++        } else {
++            assert!(
++                !destination.exists(),
++                "failed conversion published an output"
++            );
++        }
++    }
++
++    #[test]
++    fn webp_rejects_delay_overflow_in_the_last_frame_without_publishing() {
++        let size = (4, 2);
++        let source = apng(
++            size,
++            2,
++            &solid_frames(size, &[RED, GREEN, BLUE]),
++            &[(30, 1000), (110, 1000), (16_778, 1)],
++        );
++        // 16,778,000 ms is above the 24-bit frame duration limit.
++        assert_rejected(&source, Codec::Webp, LOSSLESS, None);
++    }
++
++    #[test]
++    fn webp_rejects_play_count_overflow_and_preserves_the_destination() {
++        let size = (4, 2);
++        let frames = solid_frames(size, &[RED, GREEN, BLUE]);
++        let source = apng(size, u32::from(u16::MAX) + 1, &frames, STANDARD_DELAYS);
++        let previous = animated_webp(size, 1, &frames, &[30, 110, 70]);
++        assert_rejected(&source, Codec::Webp, LOSSLESS, Some(&previous));
++    }
++
++    #[test]
++    fn png_rejects_a_webp_delay_with_no_exact_apng_fraction() {
++        let size = (4, 2);
++        let frames = solid_frames(size, &[RED, GREEN, BLUE]);
++        // 65,537 and 1000 are coprime, so the numerator needs more than 16 bits.
++        let source = animated_webp(size, 2, &frames, &[30, 65_537, 70]);
++        assert_rejected(&source, Codec::Png, &[], None);
++    }
++
++    #[test]
++    fn oxipng_preserves_the_destination_when_the_last_duration_cannot_fit() {
++        let size = (4, 2);
++        let frames = solid_frames(size, &[RED, GREEN, BLUE]);
++        let source = animated_webp(size, 2, &frames, &[30, 110, WEBP_MAX_DELAY]);
++        // 16,777,215/1000 reduces to 3,355,443/200, still too large for APNG.
++        let previous = apng(size, 1, &frames, STANDARD_DELAYS);
++        assert_rejected(&source, Codec::Oxipng, &["--effort", "0"], Some(&previous));
++    }
++
++    #[test]
++    fn webp_batch_publishes_only_the_animation_with_representable_canvas_frames() {
++        let wide = (8_200, 2);
++        let mut edge_colors = vec![CLEAR; area(wide)];
++        for (x, color) in [
++            (0, RED),
++            (1, BLUE),
++            (wide.0 - 2, GREEN),
++            (wide.0 - 1, YELLOW),
++        ] {
++            paint(&mut edge_colors, wide.0, Rect::new(x, 0, 1, 2), color);
++        }
++        let impossible = apng(
++            wide,
++            2,
++            &[
++                Frame::new(Rect::full(wide), edge_colors),
++                Frame::solid(Rect::new(4, 0, 2, 2), YELLOW),
++            ],
++            &[(30, 1000), (70, 1000)],
++        );
++        // After doubling, the first frame has two distinct colors at each end of
++        // a 16,400 px canvas. Even with a background color, its single frame
++        // needs a rectangle wider than the 16,384 px VP8L bitstream limit.
++        let small = (4, 2);
++        let possible = apng(
++            small,
++            2,
++            &solid_frames(small, &[GREEN, BLUE]),
++            &[(31, 1000), (89, 1000)],
++        );
++        let dir = TestDirectory::new();
++        let bad = dir.source("too-wide", &impossible);
++        let good = dir.source("fits", &possible);
++        let result = dir.run(
++            Codec::Webp,
++            &["--lossless", "--resize", "@2", "--filter", "nearest"],
++            &[bad, good],
++        );
++        assert!(
++            !result.status.success(),
++            "batch must report the failed animation"
++        );
++        assert!(
++            !dir.destination("too-wide", Codec::Webp).exists(),
++            "unrepresentable animation was published"
++        );
++        let published = dir.published("fits", Codec::Webp);
++        assert_pixels(&published, (8, 4), &[vec![GREEN; 32], vec![BLUE; 32]], 0);
++    }
++}
+diff --git a/tests/animation_wide_webp.rs b/tests/animation_wide_webp.rs
+new file mode 100644
+index 0000000..6e13836
+--- /dev/null
++++ b/tests/animation_wide_webp.rs
+@@ -0,0 +1,241 @@
++//! Check lossless playback where a frame transition spans a wide canvas.
++
++#![cfg(all(feature = "build-binary", feature = "webp", feature = "resize"))]
++
++use std::{fs, path::PathBuf, process::Command};
++
++use zune_core::colorspace::ColorSpace;
++use zune_image::{codecs::webp::ZuneWebpImageEncoder, image::Image, traits::EncoderTrait};
++
++type Rgba = [u8; 4];
++type Chunk<'a> = (&'a [u8; 4], &'a [u8]);
++
++const CLEAR: Rgba = [0, 0, 0, 0];
++const RED: Rgba = [220, 20, 30, 255];
++const GREEN: Rgba = [30, 200, 40, 255];
++const BLUE: Rgba = [20, 40, 230, 255];
++const YELLOW: Rgba = [210, 200, 30, 255];
++
++struct TestDirectory(PathBuf);
++
++impl TestDirectory {
++    fn new() -> Self {
++        for index in 0.. {
++            let path = std::env::temp_dir()
++                .join(format!("rimage-wide-webp-{}-{index}", std::process::id()));
++            match fs::create_dir(&path) {
++                Ok(()) => return Self(path),
++                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
++                Err(err) => panic!("create test directory: {err}"),
++            }
++        }
++        unreachable!()
++    }
++}
++
++impl Drop for TestDirectory {
++    fn drop(&mut self) {
++        let _ = fs::remove_dir_all(&self.0);
++    }
++}
++
++fn riff_chunk(bytes: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
++    bytes.extend_from_slice(kind);
++    bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
++    bytes.extend_from_slice(data);
++    if data.len() % 2 != 0 {
++        bytes.push(0);
++    }
++}
++
++fn riff_chunks(mut bytes: &[u8]) -> impl Iterator<Item = Chunk<'_>> {
++    std::iter::from_fn(move || {
++        if bytes.is_empty() {
++            return None;
++        }
++        let len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
++        let (chunk, rest) = bytes.split_at(8 + len + len % 2);
++        bytes = rest;
++        Some((chunk[..4].try_into().unwrap(), &chunk[8..8 + len]))
++    })
++}
++
++fn webp_chunks(file: &[u8]) -> impl Iterator<Item = Chunk<'_>> {
++    assert_eq!((&file[..4], &file[8..12]), (&b"RIFF"[..], &b"WEBP"[..]));
++    let size = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
++    riff_chunks(&file[12..8 + size])
++}
++
++struct Frame<'a> {
++    x: usize,
++    row: &'a [Rgba],
++    dispose: bool,
++}
++
++fn lossless_animation(width: usize, frames: [Frame<'_>; 3]) -> Vec<u8> {
++    let mut file = b"RIFF\0\0\0\0WEBP".to_vec();
++    let mut header = [0; 10];
++    header[0] = 0x12; // Alpha and animation.
++    header[4..7].copy_from_slice(&((width - 1) as u32).to_le_bytes()[..3]);
++    riff_chunk(&mut file, b"VP8X", &header);
++    riff_chunk(&mut file, b"ANIM", &[0, 0, 0, 0, 2, 0]);
++
++    for (frame, delay) in frames.into_iter().zip([35, 82, 119]) {
++        assert_eq!(frame.x % 2, 0, "fixture frame offset must be even");
++        let mut data = Vec::new();
++        for field in [frame.x / 2, 0, frame.row.len() - 1, 0, delay] {
++            data.extend_from_slice(&(field as u32).to_le_bytes()[..3]);
++        }
++        data.push(2 | u8::from(frame.dispose));
++
++        let image = Image::from_u8(
++            frame.row.as_flattened(),
++            frame.row.len(),
++            1,
++            ColorSpace::RGBA,
++        );
++        let mut still = Vec::new();
++        ZuneWebpImageEncoder::new()
++            .encode(&image, &mut still)
++            .expect("encode a lossless fixture rectangle");
++        let bitstream = webp_chunks(&still)
++            .find_map(|(kind, payload)| (kind == b"VP8L").then_some(payload))
++            .expect("fixture uses VP8L");
++        riff_chunk(&mut data, b"VP8L", bitstream);
++        riff_chunk(&mut file, b"ANMF", &data);
++    }
++    let size = (file.len() - 8) as u32;
++    file[4..8].copy_from_slice(&size.to_le_bytes());
++    file
++}
++
++fn assert_playback(file: &[u8], expected: &[Vec<Rgba>]) {
++    let mut count = 0;
++    for (_, frame) in webp_chunks(file).filter(|(kind, _)| *kind == b"ANMF") {
++        // Validate each bitstream before playback. The decoder wrapper cannot
++        // advance past a frame whose compressed data fails to decode.
++        let mut image_data = Vec::new();
++        for (kind, data) in riff_chunks(&frame[16..]) {
++            if matches!(kind, b"ALPH" | b"VP8 " | b"VP8L") {
++                riff_chunk(&mut image_data, kind, data);
++            }
++        }
++        let image = webp::Decoder::new(&image_data)
++            .decode()
++            .expect("decode the frame rectangle");
++        let dimension = |offset| {
++            let field = &frame[offset..offset + 3];
++            u32::from_le_bytes([field[0], field[1], field[2], 0]) + 1
++        };
++        assert_eq!(
++            (image.width(), image.height()),
++            (dimension(6), dimension(9))
++        );
++        count += 1;
++    }
++    assert_eq!(count, expected.len(), "stored frame count");
++
++    let animation = webp::AnimDecoder::new(file)
++        .decode()
++        .expect("play the WebP animation");
++    assert_eq!(animation.len(), expected.len(), "displayed frame count");
++    for (index, (frame, row)) in (&animation).into_iter().zip(expected).enumerate() {
++        assert_eq!((frame.width(), frame.height()), (row.len() as u32, 1));
++        for (x, (actual, pixel)) in frame.get_image().chunks_exact(4).zip(row).enumerate() {
++            assert!(
++                actual == pixel || (actual[3] == 0 && pixel[3] == 0),
++                "frame {index}, x={x}: decoded {actual:?}, expected {pixel:?}"
++            );
++        }
++    }
++}
++
++#[test]
++fn webp_resizes_wide_animation_with_a_clear_and_a_distant_update() {
++    let source_width = 8_194;
++    let middle = 4_096;
++    let near_end = 8_191;
++    let far_end = source_width - 1;
++
++    let mut first = vec![CLEAR; source_width];
++    first[0] = RED;
++    first[middle] = GREEN;
++    let mut second = first.clone();
++    second[near_end] = BLUE;
++    let mut third = second.clone();
++    third[0] = CLEAR;
++    third[far_end] = YELLOW;
++    let source_rows = [first, second, third];
++    let source = lossless_animation(
++        source_width,
++        source_rows.each_ref().map(|row| Frame {
++            x: 0,
++            row,
++            dispose: false,
++        }),
++    );
++
++    let width = 2 * source_width;
++    let expected = source_rows.map(|row| {
++        row.into_iter()
++            .flat_map(|pixel| [pixel; 2])
++            .collect::<Vec<_>>()
++    });
++
++    // The last frame clears the left edge and draws at the right edge, beyond
++    // the span of one VP8L image. A legal reference can dispose of the middle
++    // frame's 16,384-pixel rectangle, then draw the retained pixels again.
++    let reference = lossless_animation(
++        width,
++        [
++            Frame {
++                x: 0,
++                row: &expected[0][..2 * (middle + 1)],
++                dispose: false,
++            },
++            Frame {
++                x: 0,
++                row: &expected[1][..2 * (near_end + 1)],
++                dispose: true,
++            },
++            Frame {
++                x: 2 * middle,
++                row: &expected[2][2 * middle..],
++                dispose: false,
++            },
++        ],
++    );
++    assert_playback(&reference, &expected);
++
++    let directory = TestDirectory::new();
++    let input = directory.0.join("source.webp");
++    let output = directory.0.join("output");
++    fs::write(&input, source).unwrap();
++    let result = Command::new(env!("CARGO_BIN_EXE_rimage"))
++        .args([
++            "webp",
++            "--lossless",
++            "--resize",
++            &format!("{width}x1"),
++            "--filter",
++            "nearest",
++            "--threads",
++            "1",
++            "--no-progress",
++            "--directory",
++        ])
++        .arg(&output)
++        .arg(&input)
++        .env("RUST_LOG", "error")
++        .output()
++        .expect("run rimage webp");
++    assert!(
++        result.status.success(),
++        "rimage webp failed with {}\n{}{}",
++        result.status,
++        String::from_utf8_lossy(&result.stderr),
++        String::from_utf8_lossy(&result.stdout),
++    );
++    let published = fs::read(output.join("source.webp")).expect("read the resized animation");
++    assert_playback(&published, &expected);
++}

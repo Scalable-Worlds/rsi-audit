@@ -1,0 +1,1548 @@
+diff --git a/src/draw_target.rs b/src/draw_target.rs
+index 6e7fe18..5733fdb 100644
+--- a/src/draw_target.rs
++++ b/src/draw_target.rs
+@@ -1,7 +1,6 @@
+ use std::io;
+ use std::ops::{Add, AddAssign, Sub};
+-use std::slice::SliceIndex;
+-use std::sync::{Arc, RwLock, RwLockWriteGuard};
++use std::sync::Arc;
+ use std::thread::panicking;
+ use std::time::Duration;
+ #[cfg(not(target_arch = "wasm32"))]
+@@ -60,7 +59,7 @@ impl ProgressDrawTarget {
+         Self::term(Term::buffered_stderr(), refresh_rate)
+     }
+ 
+-    pub(crate) fn new_remote(state: Arc<RwLock<MultiState>>, idx: usize) -> Self {
++    pub(crate) fn new_remote(state: Arc<MultiState>, idx: usize) -> Self {
+         Self {
+             kind: TargetKind::Multi { state, idx },
+         }
+@@ -137,7 +136,7 @@ impl ProgressDrawTarget {
+         match self.kind {
+             TargetKind::Hidden => true,
+             TargetKind::Term { ref term, .. } => !term.is_term(),
+-            TargetKind::Multi { ref state, .. } => state.read().unwrap().draw_target.is_hidden(),
++            TargetKind::Multi { ref state, .. } => state.is_hidden(),
+             _ => false,
+         }
+     }
+@@ -147,7 +146,7 @@ impl ProgressDrawTarget {
+     pub(crate) fn is_stderr(&self) -> bool {
+         match &self.kind {
+             TargetKind::Term { term, .. } => matches!(term.target(), TermTarget::Stderr),
+-            TargetKind::Multi { state, .. } => state.read().unwrap().draw_target.is_stderr(),
++            TargetKind::Multi { state, .. } => state.is_stderr(),
+             _ => false,
+         }
+     }
+@@ -156,7 +155,7 @@ impl ProgressDrawTarget {
+     pub(crate) fn width(&self) -> Option<u16> {
+         match self.kind {
+             TargetKind::Term { ref term, .. } => Some(term.size().1),
+-            TargetKind::Multi { ref state, .. } => state.read().unwrap().draw_target.width(),
++            TargetKind::Multi { ref state, .. } => state.width(),
+             TargetKind::TermLike { ref inner, .. } => Some(inner.width()),
+             TargetKind::Hidden => None,
+         }
+@@ -166,92 +165,88 @@ impl ProgressDrawTarget {
+     /// be marked a zombie.
+     pub(crate) fn mark_zombie(&self) {
+         if let TargetKind::Multi { idx, state } = &self.kind {
+-            state.write().unwrap().mark_zombie(*idx);
++            state.mark_zombie(*idx);
+         }
+     }
+ 
+-    /// Set whether or not to just move cursor instead of clearing lines
+-    pub(crate) fn set_move_cursor(&mut self, move_cursor: bool) {
++    pub(crate) fn allow(&mut self, force_draw: bool, now: Instant) -> bool {
+         match &mut self.kind {
+-            TargetKind::Term { draw_state, .. } => draw_state.move_cursor = move_cursor,
+-            TargetKind::TermLike { draw_state, .. } => draw_state.move_cursor = move_cursor,
+-            _ => {}
++            TargetKind::Term { rate_limiter, .. } => force_draw || rate_limiter.allow(now),
++            TargetKind::TermLike { rate_limiter, .. } => {
++                force_draw || rate_limiter.as_mut().is_none_or(|r| r.allow(now))
++            }
++            _ => false,
+         }
+     }
+ 
+     /// Apply the given draw state (draws it).
+     pub(crate) fn drawable(&mut self, force_draw: bool, now: Instant) -> Option<Drawable<'_>> {
++        if !self.allow(force_draw, now) {
++            return None;
++        }
++
+         match &mut self.kind {
+             TargetKind::Term {
+                 term,
+                 last_line_count,
+-                rate_limiter,
+                 draw_state,
+-            } => {
+-                match force_draw || rate_limiter.allow(now) {
+-                    true => Some(Drawable::Term {
+-                        term,
+-                        last_line_count,
+-                        draw_state,
+-                    }),
+-                    false => None, // rate limited
+-                }
+-            }
+-            TargetKind::Multi { idx, state, .. } => {
+-                let state = state.write().unwrap();
+-                Some(Drawable::Multi {
+-                    idx: *idx,
+-                    state,
+-                    force_draw,
+-                    now,
+-                })
+-            }
++                ..
++            } => Some(Drawable::Term {
++                term,
++                last_line_count,
++                draw_state,
++            }),
+             TargetKind::TermLike {
+                 inner,
+                 last_line_count,
+-                rate_limiter,
+                 draw_state,
+-            } => match force_draw || rate_limiter.as_mut().is_none_or(|r| r.allow(now)) {
+-                true => Some(Drawable::TermLike {
+-                    term_like: &**inner,
+-                    last_line_count,
+-                    draw_state,
+-                }),
+-                false => None, // rate limited
+-            },
+-            // Hidden, finished, or no need to refresh yet
++                ..
++            } => Some(Drawable::TermLike {
++                term_like: &**inner,
++                last_line_count,
++                draw_state,
++            }),
+             _ => None,
+         }
+     }
+ 
+     /// Properly disconnects from the draw target
+     pub(crate) fn disconnect(&self, now: Instant) {
+-        match self.kind {
+-            TargetKind::Term { .. } => {}
+-            TargetKind::Multi { idx, ref state, .. } => {
+-                let state = state.write().unwrap();
+-                let _ = Drawable::Multi {
+-                    state,
+-                    idx,
+-                    force_draw: true,
+-                    now,
+-                }
+-                .clear();
+-            }
+-            TargetKind::Hidden => {}
+-            TargetKind::TermLike { .. } => {}
+-        };
++        if let Some((state, index)) = self.remote() {
++            state.disconnect_bar(index, now);
++        }
+     }
+ 
+-    pub(crate) fn remote(&self) -> Option<(&Arc<RwLock<MultiState>>, usize)> {
++    pub(crate) fn remote(&self) -> Option<(&Arc<MultiState>, usize)> {
+         match &self.kind {
+             TargetKind::Multi { state, idx } => Some((state, *idx)),
+             _ => None,
+         }
+     }
+ 
+-    pub(crate) fn adjust_last_line_count(&mut self, adjust: LineAdjust) {
+-        self.kind.adjust_last_line_count(adjust);
++    /// Adjusts the number of rows cleared on the next draw and returns the actual change.
++    pub(crate) fn adjust_last_line_count(&mut self, adjust: LineAdjust) -> VisualLines {
++        let last_line_count = match &mut self.kind {
++            TargetKind::Term {
++                last_line_count, ..
++            }
++            | TargetKind::TermLike {
++                last_line_count, ..
++            } => last_line_count,
++            _ => return VisualLines::default(),
++        };
++
++        let previous = *last_line_count;
++        match adjust {
++            LineAdjust::Clear(count) => {
++                *last_line_count = previous.saturating_add(count);
++                *last_line_count - previous
++            }
++            LineAdjust::Keep(count) => {
++                *last_line_count = previous.saturating_sub(count);
++                previous - *last_line_count
++            }
++        }
+     }
+ }
+ 
+@@ -264,7 +259,7 @@ enum TargetKind {
+         draw_state: DrawState,
+     },
+     Multi {
+-        state: Arc<RwLock<MultiState>>,
++        state: Arc<MultiState>,
+         idx: usize,
+     },
+     Hidden,
+@@ -276,38 +271,12 @@ enum TargetKind {
+     },
+ }
+ 
+-impl TargetKind {
+-    /// Adjust `last_line_count` such that the next draw operation keeps/clears additional lines
+-    fn adjust_last_line_count(&mut self, adjust: LineAdjust) {
+-        let last_line_count = match self {
+-            Self::Term {
+-                last_line_count, ..
+-            } => last_line_count,
+-            Self::TermLike {
+-                last_line_count, ..
+-            } => last_line_count,
+-            _ => return,
+-        };
+-
+-        match adjust {
+-            LineAdjust::Clear(count) => *last_line_count = last_line_count.saturating_add(count),
+-            LineAdjust::Keep(count) => *last_line_count = last_line_count.saturating_sub(count),
+-        }
+-    }
+-}
+-
+ pub(crate) enum Drawable<'a> {
+     Term {
+         term: &'a Term,
+         last_line_count: &'a mut VisualLines,
+         draw_state: &'a mut DrawState,
+     },
+-    Multi {
+-        state: RwLockWriteGuard<'a, MultiState>,
+-        idx: usize,
+-        force_draw: bool,
+-        now: Instant,
+-    },
+     TermLike {
+         term_like: &'a dyn TermLike,
+         last_line_count: &'a mut VisualLines,
+@@ -316,29 +285,9 @@ pub(crate) enum Drawable<'a> {
+ }
+ 
+ impl Drawable<'_> {
+-    /// Adjust `last_line_count` such that the next draw operation keeps/clears additional lines
+-    pub(crate) fn adjust_last_line_count(&mut self, adjust: LineAdjust) {
+-        let last_line_count: &mut VisualLines = match self {
+-            Drawable::Term {
+-                last_line_count, ..
+-            } => last_line_count,
+-            Drawable::TermLike {
+-                last_line_count, ..
+-            } => last_line_count,
+-            _ => return,
+-        };
+-
+-        match adjust {
+-            LineAdjust::Clear(count) => *last_line_count = last_line_count.saturating_add(count),
+-            LineAdjust::Keep(count) => *last_line_count = last_line_count.saturating_sub(count),
+-        }
+-    }
+-
+-    pub(crate) fn state(&mut self) -> DrawStateWrapper<'_> {
+-        let mut state = match self {
+-            Drawable::Term { draw_state, .. } => DrawStateWrapper::for_term(draw_state),
+-            Drawable::Multi { state, idx, .. } => state.draw_state(*idx),
+-            Drawable::TermLike { draw_state, .. } => DrawStateWrapper::for_term(draw_state),
++    pub(crate) fn state(&mut self) -> &mut DrawState {
++        let state = match self {
++            Drawable::Term { draw_state, .. } | Drawable::TermLike { draw_state, .. } => draw_state,
+         };
+ 
+         state.reset();
+@@ -346,8 +295,7 @@ impl Drawable<'_> {
+     }
+ 
+     pub(crate) fn clear(mut self) -> io::Result<()> {
+-        let state = self.state();
+-        drop(state);
++        self.state().alignment = MultiProgressAlignment::Top;
+         self.draw()
+     }
+ 
+@@ -358,12 +306,6 @@ impl Drawable<'_> {
+                 last_line_count,
+                 draw_state,
+             } => draw_state.draw_to_term(term, last_line_count),
+-            Drawable::Multi {
+-                mut state,
+-                force_draw,
+-                now,
+-                ..
+-            } => state.draw(force_draw, None, now),
+             Drawable::TermLike {
+                 term_like,
+                 last_line_count,
+@@ -372,11 +314,10 @@ impl Drawable<'_> {
+         }
+     }
+ 
+-    pub(crate) fn width(&self) -> Option<u16> {
++    pub(crate) fn width(&self) -> u16 {
+         match self {
+-            Self::Term { term, .. } => Some(term.size().1),
+-            Self::Multi { state, .. } => state.draw_target.width(),
+-            Self::TermLike { term_like, .. } => Some(term_like.width()),
++            Self::Term { term, .. } => term.size().1,
++            Self::TermLike { term_like, .. } => term_like.width(),
+         }
+     }
+ }
+@@ -388,57 +329,13 @@ pub(crate) enum LineAdjust {
+     Keep(VisualLines),
+ }
+ 
+-pub(crate) struct DrawStateWrapper<'a> {
+-    state: &'a mut DrawState,
+-    orphan_lines: Option<&'a mut Vec<LineType>>,
+-}
+-
+-impl<'a> DrawStateWrapper<'a> {
+-    pub(crate) fn for_term(state: &'a mut DrawState) -> Self {
+-        Self {
+-            state,
+-            orphan_lines: None,
+-        }
+-    }
+-
+-    pub(crate) fn for_multi(state: &'a mut DrawState, orphan_lines: &'a mut Vec<LineType>) -> Self {
+-        Self {
+-            state,
+-            orphan_lines: Some(orphan_lines),
+-        }
+-    }
+-}
+-
+-impl std::ops::Deref for DrawStateWrapper<'_> {
+-    type Target = DrawState;
+-
+-    fn deref(&self) -> &Self::Target {
+-        self.state
+-    }
+-}
+-
+-impl std::ops::DerefMut for DrawStateWrapper<'_> {
+-    fn deref_mut(&mut self) -> &mut Self::Target {
+-        self.state
+-    }
+-}
+-
+-impl Drop for DrawStateWrapper<'_> {
+-    fn drop(&mut self) {
+-        if let Some(text_lines) = &mut self.orphan_lines {
+-            // Filter out the lines that do not contain progress information
+-            // Store the filtered out lines in orphaned
+-            let mut lines = Vec::new();
+-
+-            for line in self.state.lines.drain(..) {
+-                match &line {
+-                    LineType::Text(_) | LineType::Empty => text_lines.push(line),
+-                    _ => lines.push(line),
+-                }
+-            }
+-
+-            self.state.lines = lines;
+-        }
++pub(crate) fn text_lines(msg: &str) -> Vec<LineType> {
++    if msg.is_empty() {
++        vec![LineType::Empty]
++    } else {
++        msg.lines()
++            .map(|line| LineType::Text(line.into()))
++            .collect()
+     }
+ }
+ 
+@@ -539,7 +436,7 @@ impl DrawState {
+         let term_width = term.width() as usize;
+ 
+         // Here we calculate the terminal vertical real estate that the state requires
+-        let full_height = self.visual_line_count(.., term_width);
++        let full_height = visual_line_count(&self.lines, term_width);
+ 
+         let shift = match self.alignment {
+             // If we align to the bottom and the new height is less than before, clear the lines
+@@ -589,14 +486,6 @@ impl DrawState {
+     fn reset(&mut self) {
+         self.lines.clear();
+     }
+-
+-    pub(crate) fn visual_line_count(
+-        &self,
+-        range: impl SliceIndex<[LineType], Output = [LineType]>,
+-        width: usize,
+-    ) -> VisualLines {
+-        visual_line_count(&self.lines[range], width)
+-    }
+ }
+ 
+ #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+diff --git a/src/multi.rs b/src/multi.rs
+index 09f611e..d145ddd 100644
+--- a/src/multi.rs
++++ b/src/multi.rs
+@@ -1,20 +1,24 @@
+-use std::fmt::{Debug, Formatter};
++use std::collections::HashMap;
+ use std::io;
+-use std::sync::{Arc, RwLock};
++use std::mem;
++use std::sync::{Arc, Mutex, Weak};
+ use std::thread::panicking;
+ #[cfg(not(target_arch = "wasm32"))]
+ use std::time::Instant;
+ 
+ use crate::draw_target::{
+-    visual_line_count, DrawState, DrawStateWrapper, LineAdjust, LineType, ProgressDrawTarget,
+-    VisualLines,
++    text_lines, visual_line_count, LineAdjust, LineType, ProgressDrawTarget, VisualLines,
+ };
+ use crate::progress_bar::ProgressBar;
++use crate::state::BarState;
+ #[cfg(all(target_arch = "wasm32", feature = "wasmbind"))]
+ use web_time::Instant;
+ 
+ /// Manages multiple progress bars, potentially from different threads.
+ ///
++/// Use [`MultiProgress::insert_group`] to compose multiple groups into one display.
++/// Each group is displayed in place among its siblings, using the root's draw target.
++///
+ /// # `ProgressBar` lifecycle in a `MultiProgress`
+ /// This section was written to help you avoid unexpected behavior when using `MultiProgress`. The two most common
+ /// issues that users face are:
+@@ -136,7 +140,7 @@ use web_time::Instant;
+ ///
+ #[derive(Debug, Clone)]
+ pub struct MultiProgress {
+-    pub(crate) state: Arc<RwLock<MultiState>>,
++    pub(crate) state: Arc<MultiState>,
+ }
+ 
+ impl Default for MultiProgress {
+@@ -161,34 +165,41 @@ impl MultiProgress {
+     /// Creates a new multi progress object with the given draw target.
+     pub fn with_draw_target(draw_target: ProgressDrawTarget) -> Self {
+         Self {
+-            state: Arc::new(RwLock::new(MultiState::new(draw_target))),
++            state: MultiState::new(draw_target),
+         }
+     }
+ 
+     /// Sets a different draw target for the multiprogress bar.
+     ///
++    /// For an attached group, sets the target to use when the group is detached.
++    ///
+     /// Use [`MultiProgress::with_draw_target`] to set the draw target during creation.
+     pub fn set_draw_target(&self, target: ProgressDrawTarget) {
+-        let mut state = self.state.write().unwrap();
+-        state.draw_target.disconnect(Instant::now());
+-        state.draw_target = target;
++        self.state.with_tree(|tree| {
++            tree.group_mut(self.state.id).draw_target = target;
++            if tree.root == self.state.id {
++                tree.zombie_lines_count = VisualLines::default();
++            }
++        });
+     }
+ 
+     /// Set whether we should try to move the cursor when possible instead of clearing lines.
+     ///
++    /// This setting applies when this group is the root of its display.
++    ///
+     /// This can reduce flickering, but do not enable it if you intend to change the number of
+     /// progress bars.
+     pub fn set_move_cursor(&self, move_cursor: bool) {
+-        self.state
+-            .write()
+-            .unwrap()
+-            .draw_target
+-            .set_move_cursor(move_cursor);
++        self.state.with_tree(|tree| {
++            tree.group_mut(self.state.id).move_cursor = move_cursor;
++        });
+     }
+ 
+-    /// Set alignment flag
++    /// Sets the alignment to use when this group is the root of its display.
+     pub fn set_alignment(&self, alignment: MultiProgressAlignment) {
+-        self.state.write().unwrap().alignment = alignment;
++        self.state.with_tree(|tree| {
++            tree.group_mut(self.state.id).alignment = alignment;
++        });
+     }
+ 
+     /// Adds a progress bar.
+@@ -212,8 +223,7 @@ impl MultiProgress {
+     /// target changed to a remote draw target that is intercepted by the
+     /// multi progress object overriding custom [`ProgressDrawTarget`] settings.
+     ///
+-    /// If `index >= MultiProgressState::objects.len()`, the progress bar
+-    /// is added to the end of the list.
++    /// The index counts immediate bars and groups. Indices beyond the end append the bar.
+     ///
+     /// Inserting a progress bar that is already a member of the [`MultiProgress`]
+     /// will have no effect.
+@@ -228,8 +238,8 @@ impl MultiProgress {
+     /// intercepted by the multi progress object overriding custom
+     /// [`ProgressDrawTarget`] settings.
+     ///
+-    /// If `index >= MultiProgressState::objects.len()`, the progress bar
+-    /// is added to the start of the list.
++    /// The index counts immediate bars and groups from the end. Indices beyond the start prepend
++    /// the bar.
+     ///
+     /// Inserting a progress bar that is already a member of the [`MultiProgress`]
+     /// will have no effect.
+@@ -261,6 +271,113 @@ impl MultiProgress {
+         self.internalize(InsertLocation::After(after.index().unwrap()), pb)
+     }
+ 
++    /// Inserts or moves a group at `index` among this group's immediate bars and groups.
++    ///
++    /// If the group is already a child, its old position is removed before applying `index`.
++    /// Indices beyond the end append the group. Its bars use the root's draw target while attached.
++    /// The affected displays are repainted from the current bar state before this method returns.
++    ///
++    /// # Errors
++    ///
++    /// Attaching a group to itself or one of its descendants returns [`io::ErrorKind::InvalidInput`]
++    /// and leaves the tree unchanged. An I/O error repainting a display is also returned.
++    pub fn insert_group(&self, index: usize, group: &MultiProgress) -> io::Result<()> {
++        let parent = self.state.id;
++        let child = group.state.id;
++        let now = Instant::now();
++        let source_draw = loop {
++            let destination = self.state.tree();
++            let source = group.state.tree();
++            if Arc::ptr_eq(&destination, &source) {
++                let mut tree = destination.lock().unwrap();
++                if !tree.groups.contains_key(&parent) || !tree.groups.contains_key(&child) {
++                    continue;
++                }
++
++                let mut ancestor = Some(parent);
++                while let Some(id) = ancestor {
++                    if id == child {
++                        return Err(io::Error::new(
++                            io::ErrorKind::InvalidInput,
++                            "inserting this progress group would create a cycle",
++                        ));
++                    }
++                    ancestor = tree.groups[&id].parent.map(|(parent, _)| parent);
++                }
++
++                tree.unlink(child);
++                tree.link(parent, index, child);
++                break Ok(());
++            }
++
++            // Lock the trees in address order. If the second is busy, release the first before
++            // waiting, so a suspended display can still use independent displays in its closure.
++            let destination_first = Arc::as_ptr(&destination) < Arc::as_ptr(&source);
++            let (first, second) = if destination_first {
++                (&destination, &source)
++            } else {
++                (&source, &destination)
++            };
++            let first = first.lock().unwrap();
++            let Ok(second_guard) = second.try_lock() else {
++                drop(first);
++                drop(second.lock().unwrap());
++                continue;
++            };
++            let (mut dst, mut src) = if destination_first {
++                (first, second_guard)
++            } else {
++                (second_guard, first)
++            };
++            // A group can move after we look up its tree and before we lock it.
++            if !dst.groups.contains_key(&parent) || !src.groups.contains_key(&child) {
++                continue;
++            }
++
++            let width_changed = src.draw_target().width() != dst.draw_target().width();
++            let source_draw = src.remove_from_display(child, now);
++            src.transfer(child, &mut dst, &destination, width_changed);
++            dst.link(parent, index, child);
++            break source_draw;
++        };
++
++        let destination_draw = group.state.repaint();
++        source_draw.and(destination_draw)
++    }
++
++    /// Detaches an immediate child and returns it to its standalone draw target.
++    ///
++    /// Both displays are repainted before this method returns. If `group` is not an immediate
++    /// child, this method does nothing. Returns an I/O error if a repaint fails.
++    pub fn remove_group(&self, group: &MultiProgress) -> io::Result<()> {
++        let child = group.state.id;
++        let source_draw = self.state.with_tree(|src| {
++            let child_state = src.groups.get(&child)?;
++            if child_state.parent.map(|(parent, _)| parent) != Some(self.state.id) {
++                return None;
++            }
++
++            let width_changed = src.draw_target().width() != child_state.draw_target.width();
++            let source_draw = src.remove_from_display(child, Instant::now());
++            let destination = Arc::new(Mutex::new(MultiTree::new(child)));
++            src.transfer(
++                child,
++                &mut destination.lock().unwrap(),
++                &destination,
++                width_changed,
++            );
++            Some(source_draw)
++        });
++
++        match source_draw {
++            Some(source_draw) => {
++                let destination_draw = group.state.repaint();
++                source_draw.and(destination_draw)
++            }
++            None => Ok(()),
++        }
++    }
++
+     /// Removes a progress bar.
+     ///
+     /// The progress bar is removed only if it was previously inserted or added
+@@ -279,28 +396,45 @@ impl MultiProgress {
+         };
+ 
+         state.draw_target = ProgressDrawTarget::hidden();
+-        self.state.write().unwrap().remove_idx(idx);
++        self.state
++            .with_tree(|tree| tree.group_mut(self.state.id).remove_idx(idx));
+     }
+ 
+     fn internalize(&self, location: InsertLocation, pb: ProgressBar) -> ProgressBar {
+-        let mut state = self.state.write().unwrap();
+-        let idx = state.insert(location);
+-        drop(state);
+-
+-        pb.set_draw_target(ProgressDrawTarget::new_remote(self.state.clone(), idx));
++        let mut bar = pb.state();
++        if !bar
++            .draw_target
++            .remote()
++            .is_some_and(|(owner, _)| Arc::ptr_eq(owner, &self.state))
++        {
++            let idx = self.state.with_tree(|tree| {
++                tree.group_mut(self.state.id).insert(
++                    location,
++                    Member::Bar(BarMember {
++                        state: pb.weak_state(),
++                        lines: Vec::new(),
++                        is_zombie: false,
++                    }),
++                )
++            });
++            bar.draw_target.disconnect(Instant::now());
++            bar.draw_target = ProgressDrawTarget::new_remote(self.state.clone(), idx);
++        }
++        drop(bar);
+         pb
+     }
+ 
+-    /// Print a log line above all progress bars in the [`MultiProgress`]
++    /// Print a log line above all progress bars in the root [`MultiProgress`].
+     ///
+     /// If the draw target is hidden (e.g. when standard output is not a terminal), `println()`
+     /// will not do anything.
+     pub fn println<I: AsRef<str>>(&self, msg: I) -> io::Result<()> {
+-        let mut state = self.state.write().unwrap();
+-        state.println(msg, Instant::now())
++        let lines = text_lines(msg.as_ref());
++        self.state
++            .with_tree(|tree| tree.draw(DrawMode::Force, &lines, Instant::now()))
+     }
+ 
+-    /// Hide all progress bars temporarily, execute `f`, then redraw the [`MultiProgress`]
++    /// Hide all progress bars temporarily, execute `f`, then redraw the root [`MultiProgress`].
+     ///
+     /// Executes 'f' even if the draw target is hidden.
+     ///
+@@ -310,291 +444,431 @@ impl MultiProgress {
+     /// anything on the progress bar will be blocked until `f` finishes.
+     /// Therefore, it is recommended to avoid long-running operations in `f`.
+     pub fn suspend<F: FnOnce() -> R, R>(&self, f: F) -> R {
+-        let mut state = self.state.write().unwrap();
+-        state.suspend(f, Instant::now())
++        self.state.suspend(f, Instant::now())
+     }
+ 
++    /// Clears all progress bars in the root display.
+     pub fn clear(&self) -> io::Result<()> {
+-        self.state.write().unwrap().clear(Instant::now())
++        self.state.with_tree(|tree| tree.clear(Instant::now()))
+     }
+ 
+     pub fn is_hidden(&self) -> bool {
+-        self.state.read().unwrap().draw_target.is_hidden()
++        self.state.is_hidden()
+     }
+ }
+ 
++type GroupId = usize;
++type SharedTree = Arc<Mutex<MultiTree>>;
++
++/// A stable handle shared by the group and its bars. Tree membership can change without
++/// replacing their draw targets.
+ #[derive(Debug)]
+ pub(crate) struct MultiState {
+-    /// The collection of states corresponding to progress bars
+-    members: Vec<MultiStateMember>,
+-    /// Set of removed bars, should have corresponding members in the `members` vector with a
+-    /// `draw_state` of `None`.
+-    free_set: Vec<usize>,
+-    /// Indices to the `draw_states` to maintain correct visual order
+-    ordering: Vec<usize>,
+-    /// Target for draw operation for MultiProgress
+-    pub(crate) draw_target: ProgressDrawTarget,
+-    /// Controls how the multi progress is aligned if some of its progress bars get removed, default is `Top`
+-    alignment: MultiProgressAlignment,
+-    /// Lines to be drawn above everything else in the MultiProgress. These specifically come from
+-    /// calling `ProgressBar::println` on a pb that is connected to a `MultiProgress`.
+-    orphan_lines: Vec<LineType>,
+-    /// The count of currently visible zombie lines.
+-    zombie_lines_count: VisualLines,
++    id: GroupId,
++    tree: Mutex<SharedTree>,
+ }
+ 
+ impl MultiState {
+-    fn new(draw_target: ProgressDrawTarget) -> Self {
+-        Self {
+-            members: vec![],
+-            free_set: vec![],
+-            ordering: vec![],
+-            draw_target,
+-            alignment: MultiProgressAlignment::default(),
+-            orphan_lines: Vec::new(),
+-            zombie_lines_count: VisualLines::default(),
+-        }
++    fn new(draw_target: ProgressDrawTarget) -> Arc<Self> {
++        Arc::new_cyclic(|handle| {
++            // The tree keeps a weak handle for each group, so this address cannot be
++            // reused while the group is in a tree.
++            let id = handle.as_ptr() as GroupId;
++            let mut tree = MultiTree::new(id);
++            tree.groups
++                .insert(id, GroupState::new(handle.clone(), draw_target));
++            Self {
++                id,
++                tree: Mutex::new(Arc::new(Mutex::new(tree))),
++            }
++        })
+     }
+ 
+-    pub(crate) fn mark_zombie(&mut self, index: usize) {
+-        let width = self.draw_target.width().map(usize::from);
+-
+-        let member = &mut self.members[index];
++    fn tree(&self) -> SharedTree {
++        self.tree.lock().unwrap().clone()
++    }
+ 
+-        // If the zombie is the first visual bar then we can reap it right now instead of
+-        // deferring it to the next draw.
+-        if index != self.ordering.first().copied().unwrap() {
+-            member.is_zombie = true;
+-            return;
++    fn with_tree<R>(&self, f: impl FnOnce(&mut MultiTree) -> R) -> R {
++        loop {
++            let tree = self.tree();
++            let mut tree = tree.lock().unwrap();
++            if tree.groups.contains_key(&self.id) {
++                return f(&mut tree);
++            }
+         }
++    }
+ 
+-        let line_count = member
+-            .draw_state
+-            .as_ref()
+-            .zip(width)
+-            .map(|(d, width)| d.visual_line_count(.., width))
+-            .unwrap_or_default();
+-
+-        // Track the total number of zombie lines on the screen
+-        self.zombie_lines_count = self.zombie_lines_count.saturating_add(line_count);
++    pub(crate) fn is_hidden(&self) -> bool {
++        self.with_tree(|tree| tree.draw_target().is_hidden())
++    }
+ 
+-        // Make `DrawTarget` forget about the zombie lines so that they aren't cleared on next draw.
+-        self.draw_target
+-            .adjust_last_line_count(LineAdjust::Keep(line_count));
++    pub(crate) fn is_stderr(&self) -> bool {
++        self.with_tree(|tree| tree.draw_target().is_stderr())
++    }
+ 
+-        self.remove_idx(index);
++    pub(crate) fn width(&self) -> Option<u16> {
++        self.with_tree(|tree| tree.draw_target().width())
+     }
+ 
+-    pub(crate) fn draw(
+-        &mut self,
+-        mut force_draw: bool,
+-        extra_lines: Option<Vec<LineType>>,
++    pub(crate) fn draw_bar(
++        &self,
++        index: usize,
++        bar: &BarState,
++        force: bool,
++        log_lines: &[LineType],
+         now: Instant,
+     ) -> io::Result<()> {
+-        if panicking() {
+-            return Ok(());
+-        }
++        self.with_tree(|tree| {
++            tree.format_bar(self.id, index, bar);
++            let mode = if force {
++                DrawMode::Force
++            } else {
++                DrawMode::Update
++            };
++            tree.draw(mode, log_lines, now)
++        })
++    }
+ 
+-        let width = match self.draw_target.width() {
+-            Some(width) => width as usize,
+-            None => return Ok(()),
+-        };
++    pub(crate) fn mark_zombie(&self, index: usize) {
++        self.with_tree(|tree| tree.mark_zombie(self.id, index));
++    }
+ 
+-        // Assumption: if extra_lines is not None, then it has at least one line
+-        debug_assert_eq!(
+-            extra_lines.is_some(),
+-            extra_lines.as_ref().map(Vec::len).unwrap_or_default() > 0
+-        );
++    pub(crate) fn disconnect_bar(&self, index: usize, now: Instant) {
++        self.with_tree(|tree| {
++            tree.group_mut(self.id).remove_idx(index);
++            let _ = tree.draw(DrawMode::Force, &[], now);
++        });
++    }
+ 
+-        let mut reap_indices = vec![];
++    pub(crate) fn suspend<F: FnOnce() -> R, R>(&self, f: F, now: Instant) -> R {
++        self.with_tree(|tree| {
++            tree.clear(now).unwrap();
++            let ret = f();
++            tree.draw(DrawMode::Force, &[], Instant::now()).unwrap();
++            ret
++        })
++    }
+ 
+-        // Reap all consecutive 'zombie' progress bars from head of the list.
+-        let mut adjust = VisualLines::default();
+-        for &index in &self.ordering {
+-            let member = &self.members[index];
+-            if !member.is_zombie {
+-                break;
++    fn repaint(&self) -> io::Result<()> {
++        // Workers acquire a bar's mutex before entering the tree. Take only weak references
++        // here and release the tree lock before reading live bar state for the new width.
++        let bars = self.with_tree(|tree| {
++            tree.bars(self.id)
++                .map(|(group, index, bar)| (group, index, bar.state.clone()))
++                .collect::<Vec<_>>()
++        });
++        for (group, index, bar) in bars {
++            let Some(bar) = bar.upgrade() else {
++                continue;
++            };
++            let bar = bar.lock().unwrap();
++            let Some((owner, bar_index)) = bar.draw_target.remote() else {
++                continue;
++            };
++            if (owner.id, bar_index) == (group, index) {
++                owner.with_tree(|tree| {
++                    if tree.groups.contains_key(&self.id) {
++                        tree.format_bar(group, index, &bar);
++                    }
++                });
+             }
++        }
+ 
+-            let line_count = member
+-                .draw_state
+-                .as_ref()
+-                .map(|d| d.visual_line_count(.., width))
+-                .unwrap_or_default();
+-            // Track the total number of zombie lines on the screen.
+-            self.zombie_lines_count += line_count;
++        self.with_tree(|tree| tree.draw(DrawMode::Repaint, &[], Instant::now()))
++    }
++}
+ 
+-            // Track the number of zombie lines that will be drawn by this call to draw.
+-            adjust += line_count;
++#[derive(Debug)]
++struct MultiTree {
++    root: GroupId,
++    groups: HashMap<GroupId, GroupState>,
++    /// Finished rows kept above the root's live progress bars.
++    zombie_lines_count: VisualLines,
++}
+ 
+-            reap_indices.push(index);
++impl MultiTree {
++    fn new(root: GroupId) -> Self {
++        Self {
++            root,
++            groups: HashMap::new(),
++            zombie_lines_count: VisualLines::default(),
+         }
++    }
+ 
+-        // If this draw is due to a `println`, then we need to erase all the zombie lines.
+-        // This is because `println` is supposed to appear above all other elements in the
+-        // `MultiProgress`.
+-        if extra_lines.is_some() {
+-            self.draw_target
+-                .adjust_last_line_count(LineAdjust::Clear(self.zombie_lines_count));
+-            self.zombie_lines_count = VisualLines::default();
+-        }
++    fn group_mut(&mut self, id: GroupId) -> &mut GroupState {
++        self.groups.get_mut(&id).unwrap()
++    }
+ 
+-        let orphan_visual_line_count = visual_line_count(&self.orphan_lines, width);
+-        force_draw |= orphan_visual_line_count > VisualLines::default();
+-        let mut drawable = match self.draw_target.drawable(force_draw, now) {
+-            Some(drawable) => drawable,
+-            None => return Ok(()),
+-        };
++    fn draw_target(&self) -> &ProgressDrawTarget {
++        &self.groups[&self.root].draw_target
++    }
+ 
+-        let mut draw_state = drawable.state();
+-        draw_state.alignment = self.alignment;
++    fn link(&mut self, parent: GroupId, index: usize, child: GroupId) {
++        let slot = self
++            .group_mut(parent)
++            .insert(InsertLocation::Index(index), Member::Group(child));
++        self.group_mut(child).parent = Some((parent, slot));
++    }
+ 
+-        if let Some(extra_lines) = &extra_lines {
+-            draw_state.lines.extend_from_slice(extra_lines.as_slice());
++    fn unlink(&mut self, child: GroupId) {
++        if let Some((parent, slot)) = self.group_mut(child).parent.take() {
++            self.group_mut(parent).remove_idx(slot);
+         }
++    }
+ 
+-        // Add lines from `ProgressBar::println` call.
+-        draw_state.lines.append(&mut self.orphan_lines);
++    fn remove_from_display(&mut self, child: GroupId, now: Instant) -> io::Result<()> {
++        if child == self.root {
++            self.clear(now)
++        } else {
++            self.unlink(child);
++            self.draw(DrawMode::Repaint, &[], now)
++        }
++    }
+ 
+-        for index in &self.ordering {
+-            let member = &self.members[*index];
+-            if let Some(state) = &member.draw_state {
+-                draw_state.lines.extend_from_slice(&state.lines[..]);
++    fn transfer(
++        &mut self,
++        child: GroupId,
++        dst: &mut Self,
++        destination: &SharedTree,
++        width_changed: bool,
++    ) {
++        let mut pending = vec![child];
++        while let Some(id) = pending.pop() {
++            let mut group = self.groups.remove(&id).unwrap();
++            for (index, member) in group.members.iter_mut().enumerate() {
++                match member {
++                    Some(Member::Group(child)) => pending.push(*child),
++                    Some(Member::Bar(bar)) if width_changed => {
++                        if bar.is_zombie {
++                            *member = None;
++                            group.free_set.push(index);
++                        } else {
++                            bar.lines.clear();
++                        }
++                    }
++                    _ => {}
++                }
++            }
++            if width_changed {
++                group
++                    .ordering
++                    .retain(|&index| group.members[index].is_some());
+             }
++            if let Some(handle) = group.handle.upgrade() {
++                *handle.tree.lock().unwrap() = destination.clone();
++            }
++            dst.groups.insert(id, group);
+         }
++    }
+ 
+-        drop(draw_state);
+-        let drawable = drawable.draw();
++    /// Visits bars in display order, expanding each group at its position among its siblings.
++    fn bars(&self, group: GroupId) -> impl Iterator<Item = (GroupId, usize, &BarMember)> {
++        let frame = |id| {
++            let group = &self.groups[&id];
++            (id, &group.members, group.ordering.iter())
++        };
++        let mut groups = vec![frame(group)];
++        std::iter::from_fn(move || loop {
++            let (group, members, ordering) = groups.last_mut()?;
++            let Some(&index) = ordering.next() else {
++                groups.pop();
++                continue;
++            };
++            match members[index].as_ref().unwrap() {
++                Member::Bar(bar) => return Some((*group, index, bar)),
++                Member::Group(child) => groups.push(frame(*child)),
++            }
++        })
++    }
+ 
+-        for index in reap_indices {
+-            self.remove_idx(index);
++    fn format_bar(&mut self, group: GroupId, index: usize, bar: &BarState) {
++        let width = self.draw_target().width();
++        let member = self.group_mut(group).bar_mut(index);
++        member.lines.clear();
++        if let Some(width) = width {
++            BarState::format(&bar.style, &bar.state, &mut member.lines, width);
+         }
++    }
+ 
+-        // The zombie lines were drawn for the last time, so make `DrawTarget` forget about them
+-        // so they aren't cleared on next draw.
+-        if extra_lines.is_none() {
+-            self.draw_target
+-                .adjust_last_line_count(LineAdjust::Keep(adjust));
++    fn mark_zombie(&mut self, group: GroupId, index: usize) {
++        let is_first = self
++            .bars(self.root)
++            .next()
++            .is_some_and(|(g, i, _)| (g, i) == (group, index));
++        let width = self.draw_target().width();
++        let bar = self.group_mut(group).bar_mut(index);
++        if !is_first {
++            bar.is_zombie = true;
++            return;
+         }
+ 
+-        drawable
++        let line_count = width
++            .map(|width| visual_line_count(&bar.lines, width.into()))
++            .unwrap_or_default();
++        self.keep_zombie_lines(line_count);
++        self.group_mut(group).remove_idx(index);
+     }
+ 
+-    pub(crate) fn println<I: AsRef<str>>(&mut self, msg: I, now: Instant) -> io::Result<()> {
+-        let msg = msg.as_ref();
+-
+-        // If msg is "", make sure a line is still printed
+-        let lines: Vec<LineType> = match msg.is_empty() {
+-            false => msg.lines().map(|l| LineType::Text(Into::into(l))).collect(),
+-            true => vec![LineType::Empty],
+-        };
+-
+-        self.draw(true, Some(lines), now)
++    fn keep_zombie_lines(&mut self, count: VisualLines) {
++        let kept = self
++            .group_mut(self.root)
++            .draw_target
++            .adjust_last_line_count(LineAdjust::Keep(count));
++        self.zombie_lines_count = self.zombie_lines_count.saturating_add(kept);
+     }
+ 
+-    pub(crate) fn draw_state(&mut self, idx: usize) -> DrawStateWrapper<'_> {
+-        let member = self.members.get_mut(idx).unwrap();
+-        // alignment is handled by the `MultiProgress`'s underlying draw target, so there is no
+-        // point in propagating it here.
+-        let state = member.draw_state.get_or_insert(DrawState::default());
++    fn draw(&mut self, mode: DrawMode, log_lines: &[LineType], now: Instant) -> io::Result<()> {
++        if panicking() {
++            return Ok(());
++        }
+ 
+-        DrawStateWrapper::for_multi(state, &mut self.orphan_lines)
+-    }
++        let replace_lines = mode == DrawMode::Repaint || !log_lines.is_empty();
++        let force_draw = mode != DrawMode::Update || replace_lines;
++        let root = self.group_mut(self.root);
++        if !root.draw_target.allow(force_draw, now) {
++            return Ok(());
++        }
++        let width = root.draw_target.width().unwrap() as usize;
++
++        let mut lines = log_lines.to_vec();
++        let mut reap = Vec::new();
++        let mut leading = true;
++        let mut keep = VisualLines::default();
++
++        for (group, index, bar) in self.bars(self.root) {
++            if leading && bar.is_zombie {
++                reap.push((group, index));
++                if replace_lines {
++                    continue;
++                }
++                keep += visual_line_count(&bar.lines, width);
++            } else {
++                leading = false;
++            }
+ 
+-    pub(crate) fn suspend<F: FnOnce() -> R, R>(&mut self, f: F, now: Instant) -> R {
+-        self.clear(now).unwrap();
+-        let ret = f();
+-        self.draw(true, None, Instant::now()).unwrap();
+-        ret
+-    }
++            lines.extend_from_slice(&bar.lines);
++        }
+ 
+-    fn insert(&mut self, location: InsertLocation) -> usize {
+-        let idx = if let Some(idx) = self.free_set.pop() {
+-            self.members[idx] = MultiStateMember::default();
+-            idx
++        let clear = if replace_lines {
++            mem::take(&mut self.zombie_lines_count)
+         } else {
+-            self.members.push(MultiStateMember::default());
+-            self.members.len() - 1
++            VisualLines::default()
+         };
+-
+-        match location {
+-            InsertLocation::End => self.ordering.push(idx),
+-            InsertLocation::Index(pos) => {
+-                let pos = Ord::min(pos, self.ordering.len());
+-                self.ordering.insert(pos, idx);
+-            }
+-            InsertLocation::IndexFromBack(pos) => {
+-                let pos = self.ordering.len().saturating_sub(pos);
+-                self.ordering.insert(pos, idx);
+-            }
+-            InsertLocation::After(after_idx) => {
+-                let pos = self.ordering.iter().position(|i| *i == after_idx).unwrap();
+-                self.ordering.insert(pos + 1, idx);
+-            }
+-            InsertLocation::Before(before_idx) => {
+-                let pos = self.ordering.iter().position(|i| *i == before_idx).unwrap();
+-                self.ordering.insert(pos, idx);
+-            }
++        let root = self.group_mut(self.root);
++        root.draw_target
++            .adjust_last_line_count(LineAdjust::Clear(clear));
++        let mut drawable = root.draw_target.drawable(true, now).unwrap();
++        let draw_state = drawable.state();
++        draw_state.alignment = root.alignment;
++        draw_state.move_cursor = root.move_cursor && !replace_lines;
++        draw_state.lines = lines;
++        drawable.draw()?;
++
++        for (group, index) in reap {
++            self.group_mut(group).remove_idx(index);
+         }
+-
+-        assert_eq!(
+-            self.len(),
+-            self.ordering.len(),
+-            "Draw state is inconsistent"
+-        );
+-
+-        idx
++        self.keep_zombie_lines(keep);
++        Ok(())
+     }
+ 
+     fn clear(&mut self, now: Instant) -> io::Result<()> {
+-        match self.draw_target.drawable(true, now) {
+-            Some(mut drawable) => {
+-                // Make the clear operation also wipe out zombie lines
+-                drawable.adjust_last_line_count(LineAdjust::Clear(self.zombie_lines_count));
+-                self.zombie_lines_count = VisualLines::default();
+-                drawable.clear()
+-            }
++        let zombies = mem::take(&mut self.zombie_lines_count);
++        let target = &mut self.group_mut(self.root).draw_target;
++        target.adjust_last_line_count(LineAdjust::Clear(zombies));
++        match target.drawable(true, now) {
++            Some(drawable) => drawable.clear(),
+             None => Ok(()),
+         }
+     }
++}
+ 
+-    fn remove_idx(&mut self, idx: usize) {
+-        if self.free_set.contains(&idx) {
+-            return;
++#[derive(Debug)]
++struct GroupState {
++    /// Weak because live group handles and bars already keep the tree alive.
++    handle: Weak<MultiState>,
++    /// The parent and its slot for this group.
++    parent: Option<(GroupId, usize)>,
++    /// Saved while attached, active while this group is the root.
++    draw_target: ProgressDrawTarget,
++    alignment: MultiProgressAlignment,
++    move_cursor: bool,
++    /// Stable slots for bars and groups, reused when a member is removed.
++    members: Vec<Option<Member>>,
++    free_set: Vec<usize>,
++    /// Slots in visual order.
++    ordering: Vec<usize>,
++}
++
++impl GroupState {
++    fn new(handle: Weak<MultiState>, draw_target: ProgressDrawTarget) -> Self {
++        Self {
++            handle,
++            parent: None,
++            draw_target,
++            alignment: MultiProgressAlignment::default(),
++            move_cursor: false,
++            members: Vec::new(),
++            free_set: Vec::new(),
++            ordering: Vec::new(),
+         }
++    }
+ 
+-        self.members[idx] = MultiStateMember::default();
+-        self.free_set.push(idx);
+-        self.ordering.retain(|&x| x != idx);
++    fn bar_mut(&mut self, index: usize) -> &mut BarMember {
++        match self.members[index].as_mut().unwrap() {
++            Member::Bar(bar) => bar,
++            Member::Group(_) => unreachable!("progress bar points to a group slot"),
++        }
++    }
+ 
+-        assert_eq!(
+-            self.len(),
+-            self.ordering.len(),
+-            "Draw state is inconsistent"
+-        );
++    fn insert(&mut self, location: InsertLocation, member: Member) -> usize {
++        let pos = match location {
++            InsertLocation::End => self.ordering.len(),
++            InsertLocation::Index(pos) => pos.min(self.ordering.len()),
++            InsertLocation::IndexFromBack(pos) => self.ordering.len().saturating_sub(pos),
++            InsertLocation::After(index) => {
++                self.ordering.iter().position(|&i| i == index).unwrap() + 1
++            }
++            InsertLocation::Before(index) => {
++                self.ordering.iter().position(|&i| i == index).unwrap()
++            }
++        };
++        let index = if let Some(index) = self.free_set.pop() {
++            self.members[index] = Some(member);
++            index
++        } else {
++            self.members.push(Some(member));
++            self.members.len() - 1
++        };
++        self.ordering.insert(pos, index);
++        index
+     }
+ 
+-    fn len(&self) -> usize {
+-        self.members.len() - self.free_set.len()
++    fn remove_idx(&mut self, index: usize) {
++        if self.members[index].take().is_some() {
++            self.free_set.push(index);
++            self.ordering.retain(|&i| i != index);
++        }
+     }
+ }
+ 
+-#[derive(Default)]
+-struct MultiStateMember {
+-    /// Draw state will be `None` for members that haven't been drawn before, or for entries that
+-    /// correspond to something in the free set.
+-    draw_state: Option<DrawState>,
+-    /// Whether the corresponding progress bar (more precisely, `BarState`) has been dropped.
++#[derive(Debug)]
++enum Member {
++    Bar(BarMember),
++    Group(GroupId),
++}
++
++#[derive(Debug)]
++struct BarMember {
++    state: Weak<Mutex<BarState>>,
++    lines: Vec<LineType>,
+     is_zombie: bool,
+ }
+ 
+-impl Debug for MultiStateMember {
+-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+-        f.debug_struct("MultiStateElement")
+-            .field("draw_state", &self.draw_state)
+-            .field("is_zombie", &self.is_zombie)
+-            .finish_non_exhaustive()
+-    }
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum DrawMode {
++    Update,
++    Force,
++    Repaint,
+ }
+ 
+ /// Vertical alignment of a multi progress.
+@@ -668,21 +942,23 @@ mod tests {
+         mp.remove(&p1);
+         let p4 = mp.insert(1, ProgressBar::new(1));
+ 
+-        let state = mp.state.read().unwrap();
++        let tree = mp.state.tree();
++        let tree = tree.lock().unwrap();
++        let state = &tree.groups[&mp.state.id];
+         // the removed place for p1 is reused
+         assert_eq!(state.members.len(), 4);
+-        assert_eq!(state.len(), 3);
++        assert_eq!(state.members.iter().flatten().count(), 3);
+ 
+         // free_set may contain 1 or 2
+         match state.free_set.last() {
+             Some(1) => {
+                 assert_eq!(state.ordering, vec![0, 2, 3]);
+-                assert!(state.members[1].draw_state.is_none());
++                assert!(state.members[1].is_none());
+                 assert_eq!(p4.index().unwrap(), 2);
+             }
+             Some(2) => {
+                 assert_eq!(state.ordering, vec![0, 1, 3]);
+-                assert!(state.members[2].draw_state.is_none());
++                assert!(state.members[2].is_none());
+                 assert_eq!(p4.index().unwrap(), 1);
+             }
+             _ => unreachable!(),
+@@ -703,7 +979,9 @@ mod tests {
+         let p3 = mp.insert_from_back(1, ProgressBar::new(1));
+         let p4 = mp.insert_from_back(10, ProgressBar::new(1));
+ 
+-        let state = mp.state.read().unwrap();
++        let tree = mp.state.tree();
++        let tree = tree.lock().unwrap();
++        let state = &tree.groups[&mp.state.id];
+         assert_eq!(state.ordering, vec![4, 0, 1, 3, 2]);
+         assert_eq!(p0.index().unwrap(), 0);
+         assert_eq!(p1.index().unwrap(), 1);
+@@ -721,7 +999,9 @@ mod tests {
+         let p3 = mp.insert_after(&p2, ProgressBar::new(1));
+         let p4 = mp.insert_after(&p0, ProgressBar::new(1));
+ 
+-        let state = mp.state.read().unwrap();
++        let tree = mp.state.tree();
++        let tree = tree.lock().unwrap();
++        let state = &tree.groups[&mp.state.id];
+         assert_eq!(state.ordering, vec![0, 4, 1, 2, 3]);
+         assert_eq!(p0.index().unwrap(), 0);
+         assert_eq!(p1.index().unwrap(), 1);
+@@ -739,7 +1019,9 @@ mod tests {
+         let p3 = mp.insert_before(&p0, ProgressBar::new(1));
+         let p4 = mp.insert_before(&p2, ProgressBar::new(1));
+ 
+-        let state = mp.state.read().unwrap();
++        let tree = mp.state.tree();
++        let tree = tree.lock().unwrap();
++        let state = &tree.groups[&mp.state.id];
+         assert_eq!(state.ordering, vec![3, 0, 1, 4, 2]);
+         assert_eq!(p0.index().unwrap(), 0);
+         assert_eq!(p1.index().unwrap(), 1);
+@@ -759,7 +1041,9 @@ mod tests {
+         let p5 = mp.insert_after(&p3, ProgressBar::new(1));
+         let p6 = mp.insert_before(&p1, ProgressBar::new(1));
+ 
+-        let state = mp.state.read().unwrap();
++        let tree = mp.state.tree();
++        let tree = tree.lock().unwrap();
++        let state = &tree.groups[&mp.state.id];
+         assert_eq!(state.ordering, vec![3, 5, 4, 0, 6, 1, 2]);
+         assert_eq!(p0.index().unwrap(), 0);
+         assert_eq!(p1.index().unwrap(), 1);
+@@ -780,12 +1064,14 @@ mod tests {
+         mp.remove(&p0);
+         mp.remove(&p0);
+ 
+-        let state = mp.state.read().unwrap();
++        let tree = mp.state.tree();
++        let tree = tree.lock().unwrap();
++        let state = &tree.groups[&mp.state.id];
+         // the removed place for p1 is reused
+         assert_eq!(state.members.len(), 2);
+         assert_eq!(state.free_set.len(), 1);
+-        assert_eq!(state.len(), 1);
+-        assert!(state.members[0].draw_state.is_none());
++        assert_eq!(state.members.iter().flatten().count(), 1);
++        assert!(state.members[0].is_none());
+         assert_eq!(state.free_set.last(), Some(&0));
+ 
+         assert_eq!(state.ordering, vec![1]);
+diff --git a/src/progress_bar.rs b/src/progress_bar.rs
+index 61a5990..7d0f2ce 100644
+--- a/src/progress_bar.rs
++++ b/src/progress_bar.rs
+@@ -447,7 +447,8 @@ impl ProgressBar {
+     ///
+     /// Useful for external code that writes to the standard output.
+     ///
+-    /// If the progress bar was added to a [`MultiProgress`], it will suspend the entire [`MultiProgress`].
++    /// If the progress bar belongs to a [`MultiProgress`], this suspends the entire root display,
++    /// including any other groups.
+     ///
+     /// **Note:** The internal lock is held while `f` is executed. Other threads trying to print
+     /// anything on the progress bar will be blocked until `f` finishes.
+@@ -652,6 +653,10 @@ impl ProgressBar {
+     pub(crate) fn state(&self) -> MutexGuard<'_, BarState> {
+         self.state.lock().unwrap()
+     }
++
++    pub(crate) fn weak_state(&self) -> Weak<Mutex<BarState>> {
++        Arc::downgrade(&self.state)
++    }
+ }
+ 
+ /// A weak reference to a [`ProgressBar`].
+diff --git a/src/state.rs b/src/state.rs
+index 92bac64..c2fe603 100644
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -9,7 +9,7 @@ use portable_atomic::{AtomicU64, AtomicU8, Ordering};
+ #[cfg(all(target_arch = "wasm32", feature = "wasmbind"))]
+ use web_time::Instant;
+ 
+-use crate::draw_target::{LineType, ProgressDrawTarget};
++use crate::draw_target::{text_lines, LineType, ProgressDrawTarget};
+ use crate::style::ProgressStyle;
+ 
+ pub(crate) struct BarState {
+@@ -150,35 +150,12 @@ impl BarState {
+     }
+ 
+     pub(crate) fn println(&mut self, now: Instant, msg: &str) {
+-        let width = self.draw_target.width();
+-        let mut drawable = match self.draw_target.drawable(true, now) {
+-            Some(drawable) => drawable,
+-            None => return,
+-        };
+-
+-        let mut draw_state = drawable.state();
+-        let lines: Vec<LineType> = msg.lines().map(|l| LineType::Text(Into::into(l))).collect();
+-        // Empty msg should trigger newline as we are in println
+-        if lines.is_empty() {
+-            draw_state.lines.push(LineType::Empty);
+-        } else {
+-            draw_state.lines.extend(lines);
+-        }
+-
+-        if let Some(width) = width {
+-            if !matches!(self.state.status, Status::DoneHidden(_)) {
+-                self.style
+-                    .format_state(&self.state, &mut draw_state.lines, width);
+-            }
+-        }
+-
+-        drop(draw_state);
+-        let _ = drawable.draw();
++        let _ = self.draw_with(true, now, &text_lines(msg));
+     }
+ 
+     pub(crate) fn suspend<F: FnOnce() -> R, R>(&mut self, now: Instant, f: F) -> R {
+         if let Some((state, _)) = self.draw_target.remote() {
+-            return state.write().unwrap().suspend(f, now);
++            return state.suspend(f, now);
+         }
+ 
+         if let Some(drawable) = self.draw_target.drawable(true, now) {
+@@ -190,10 +167,23 @@ impl BarState {
+         ret
+     }
+ 
+-    pub(crate) fn draw(&mut self, mut force_draw: bool, now: Instant) -> io::Result<()> {
++    pub(crate) fn draw(&mut self, force_draw: bool, now: Instant) -> io::Result<()> {
++        self.draw_with(force_draw, now, &[])
++    }
++
++    fn draw_with(
++        &mut self,
++        mut force_draw: bool,
++        now: Instant,
++        log_lines: &[LineType],
++    ) -> io::Result<()> {
+         // `|= self.is_finished()` should not be needed here, but we used to always draw for
+         // finished progress bars, so it's kept as to not cause compatibility issues in weird cases.
+         force_draw |= self.state.is_finished();
++        if let Some((state, index)) = self.draw_target.remote() {
++            return state.draw_bar(index, self, force_draw, log_lines, now);
++        }
++
+         let mut drawable = match self.draw_target.drawable(force_draw, now) {
+             Some(drawable) => drawable,
+             None => return Ok(()),
+@@ -202,17 +192,21 @@ impl BarState {
+         // Getting the width can be expensive; thus this should happen after checking drawable.
+         let width = drawable.width();
+ 
+-        let mut draw_state = drawable.state();
++        let draw_state = drawable.state();
++        draw_state.lines.extend_from_slice(log_lines);
++        Self::format(&self.style, &self.state, &mut draw_state.lines, width);
++        drawable.draw()
++    }
+ 
+-        if let Some(width) = width {
+-            if !matches!(self.state.status, Status::DoneHidden(_)) {
+-                self.style
+-                    .format_state(&self.state, &mut draw_state.lines, width);
+-            }
++    pub(crate) fn format(
++        style: &ProgressStyle,
++        state: &ProgressState,
++        lines: &mut Vec<LineType>,
++        width: u16,
++    ) {
++        if !matches!(state.status, Status::DoneHidden(_)) {
++            style.format_state(state, lines, width);
+         }
+-
+-        drop(draw_state);
+-        drawable.draw()
+     }
+ }
+ 

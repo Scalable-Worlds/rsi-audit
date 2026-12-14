@@ -1,0 +1,473 @@
+diff --git a/test/integer64.test.js b/test/integer64.test.js
+new file mode 100644
+index 0000000..661f9fe
+--- /dev/null
++++ b/test/integer64.test.js
+@@ -0,0 +1,467 @@
++"use strict";
++
++const { spawnSync } = require("node:child_process");
++const path = require("node:path");
++const { serialize } = require("node:v8");
++
++// Each scenario loads the package in a fresh Node process with its own configuration.
++const runScenario = (scenario) => {
++    const assert = require("node:assert/strict");
++    const { readFileSync } = require("node:fs");
++    const { deserialize } = require("node:v8");
++    const { lua, lauxlib, lualib, to_luastring } = require(".");
++    const input = deserialize(readFileSync(0));
++
++    const L = lauxlib.luaL_newstate();
++    lualib.luaL_openlibs(L);
++
++    const checkStatus = (status, operation) => {
++        if (status !== lua.LUA_OK)
++            throw new Error(operation + " failed with Lua status " + status + " (" + lua.lua_tojsstring(L, -1) + ")");
++    };
++    const load = (source) => {
++        const isText = typeof source === "string";
++        const bytes = isText ? to_luastring(source) : source;
++        const mode = to_luastring(isText ? "t" : "b");
++        checkStatus(lauxlib.luaL_loadbufferx(L, bytes, bytes.length, to_luastring("=integer64"), mode), "load");
++    };
++    const call = (nargs = 0) => {
++        checkStatus(lua.lua_pcall(L, nargs, lua.LUA_MULTRET, 0), "call");
++    };
++    const run = (source) => {
++        load(source);
++        call();
++    };
++    const readValue = (index) => {
++        const type = lua.lua_type(L, index);
++        switch (type) {
++            case lua.LUA_TNIL: return null;
++            case lua.LUA_TBOOLEAN: return lua.lua_toboolean(L, index);
++            case lua.LUA_TSTRING: return lua.lua_tojsstring(L, index);
++            case lua.LUA_TNUMBER:
++                return lua.lua_isinteger(L, index) ? lua.lua_tointeger(L, index) : lua.lua_tonumber(L, index);
++            default: throw new Error("Unexpected Lua result type " + type + " at stack index " + index);
++        }
++    };
++    const assertResults = (expected) => {
++        assert.equal(lua.lua_gettop(L), expected.length);
++        assert.deepEqual(expected.map((_, i) => readValue(i + 1)), expected);
++    };
++
++    scenario({ assert, lua, lauxlib, L, to_luastring, load, call, run, readValue, assertResults }, input);
++};
++
++const inFengari = (scenario, input, integerBits = 64) => {
++    const env = { ...process.env };
++    if (integerBits === null)
++        delete env.FENGARICONF;
++    else
++        env.FENGARICONF = JSON.stringify({ LUA_INTEGER_BITS: integerBits });
++
++    const script = "(" + runScenario.toString() + ")(" + scenario.toString() + ");";
++    const child = spawnSync(process.execPath, ["-e", script], {
++        cwd: path.join(__dirname, ".."),
++        env,
++        input: serialize(input),
++        encoding: "utf8",
++        // Stop a child if a broken numeric loop cannot make progress.
++        timeout: 10000
++    });
++    if (child.error) throw child.error;
++    if (child.status !== 0)
++        throw new Error(child.stderr.trim() || "Node exited with " + (child.signal || child.status));
++};
++
++const checkLua = (source, expected, integerBits) => {
++    inFengari(({ run, assertResults }, { source, expected }) => {
++        run(source);
++        assertResults(expected);
++    }, { source, expected }, integerBits);
++};
++
++const MIN = -(2n ** 63n);
++const MAX = 2n ** 63n - 1n;
++
++test("64-bit Lua integer limits are opt-in", () => {
++    const source = "return math.mininteger, math.maxinteger";
++    checkLua(source, [-2147483648, 2147483647], null);
++    checkLua(source, [MIN, MAX]);
++});
++
++// Lua 5.3 reference manual sections 2.1, 3.1, 3.3.5, and 3.4.1–3.4.4.
++test.each([
++    ["decimal numerals switch to double at the positive integer limit",
++        "return 9223372036854775807, 9223372036854775808", [MAX, 2 ** 63]],
++    ["the hexadecimal sign bit denotes the minimum integer",
++        "return 0x8000000000000000", [MIN]],
++    ["an oversized hexadecimal numeral keeps its low 64 bits",
++        "return 0x10000000100000001", [0x100000001n]],
++    ["a constant subtraction wraps below the signed minimum",
++        "return 0x8000000000000000 - 1", [MAX]],
++    ["adding variables wraps above the signed maximum",
++        "local n, step = 9223372036854775807, 1; return n + step", [MIN]],
++    ["multiplying variables wraps a product into the signed range",
++        "local n = 3037000500; return n * n", [BigInt.asIntN(64, 3037000500n ** 2n)]],
++    ["negating the minimum integer leaves its two's complement value",
++        "local n = 0x8000000000000000; return -n", [MIN]],
++    ["floor division rounds a negative wide quotient down",
++        "local n, d = -9007199254740993, 2; return n // d", [-4503599627370497n]],
++    ["floor division by minus one wraps at the minimum integer",
++        "local n, d = 0x8000000000000000, -1; return n // d", [MIN]],
++    ["modulo with a positive wide divisor returns a nonnegative remainder",
++        "local n, d = -1, 9007199254740993; return n % d", [9007199254740992n]],
++    ["ordinary division produces a double after exact integer arithmetic",
++        "local id = 0x20000000000001; return (id + 1) / 2", [4503599627370497]],
++    ["an integer just above a double compares greater than it",
++        "local id, neighbor = 9007199254740993, 9007199254740992.0; return neighbor < id, id == neighbor",
++        [true, false]],
++    ["right shift fills the vacated sign bit with zero",
++        "local n = -1; return n >> 1", [MAX]],
++    ["left shift reaches the sign bit and clears at the word width",
++        "local n = 1; return n << 63, n << 64", [MIN, 0n]],
++    ["bitwise operations can convert an exactly integral double above the safe integer range",
++        "local n = 9007199254740992.0; return n | 1", [9007199254740993n]],
++    ["an integer loop with a double limit visits consecutive wide IDs",
++        "local seen = {}; for id = 9007199254740993, 9007199254740996.0 do "
++        + "seen[#seen + 1] = id; if #seen > 4 then break end end; "
++        + "return #seen, seen[1], seen[2], seen[3], seen[4]",
++        [4n, 9007199254740993n, 9007199254740994n, 9007199254740995n, 9007199254740996n]],
++    ["a descending integer loop visits consecutive IDs near the signed minimum",
++        "local seen = {}; for id = -9223372036854775805, -9223372036854775807, -1 do "
++        + "seen[#seen + 1] = id; if #seen > 3 then break end end; "
++        + "return #seen, seen[1], seen[2], seen[3]",
++        [3n, MIN + 3n, MIN + 2n, MIN + 1n]]
++])("[64-bit Lua arithmetic] %s", (_, source, expected) => {
++    checkLua(source, expected);
++});
++
++test("64-bit table keys alias equal integers and doubles across writes and deletion", () => {
++    checkLua([
++        "local key, alias = 0x20000000000000, 9007199254740992.0",
++        "local values = {[alias] = 'original'}",
++        "local inserted, original = next(values)",
++        "values[key] = 'updated'",
++        "local updated = values[alias]",
++        "values[alias] = nil",
++        "return inserted, original, updated, next(values)"
++    ].join("\n"), [9007199254740992n, "original", "updated", null]);
++});
++
++test("64-bit tables keep doubles outside the integer range as separate keys", () => {
++    checkLua([
++        "local min, outside = 0x8000000000000000, 0x1p63",
++        "local values = {[min] = 'min', [outside] = 'outside'}",
++        "local outsideKey",
++        "for key, value in pairs(values) do",
++        "    if value == 'outside' then outsideKey = key end",
++        "end",
++        "return values[-0x1p63], outsideKey"
++    ].join("\n"), ["min", 2 ** 63]);
++});
++
++// Lua 5.3 reference manual sections 6.1, 6.4, 6.6, 6.7, and 6.9.
++test.each([
++    ["tonumber accepts the signed decimal minimum and falls back to double below it",
++        "return tonumber('-9223372036854775808'), tonumber('-9223372036854775809')",
++        [MIN, -(2 ** 63)]],
++    ["tonumber with an explicit radix preserves all the digits of an ID",
++        "return tonumber('  +2gosa7pa2gx  ', 36)", [9007199254740993n]],
++    ["math.tointeger accepts the exact negative boundary and rejects the positive overflow",
++        "return math.tointeger(-0x1p63), math.tointeger(0x1p63)", [MIN, null]],
++    ["math.floor returns an integer for a fractional double above the 32-bit range",
++        "return math.floor(4294967296.75)", [4294967296n]],
++    ["math.fmod keeps the sign of a wide dividend",
++        "return math.fmod(-9007199254740993, 4)", [-1n]],
++    ["decimal formatting preserves a wide ID with zero padding",
++        "return string.format('%020d', 9007199254740993)", ["9007199254740993".padStart(20, "0")]],
++    ["unsigned formatting uses the entire integer word",
++        "return string.format('%u', -1)", [(2n ** 64n - 1n).toString()]],
++    ["a quoted minimum integer parses back as an integer",
++        "return assert(load('return ' .. string.format('%q', math.mininteger)))()", [MIN]],
++    ["table.move preserves values when wide source and destination keys overlap",
++        "local i = 9007199254740993; local t = {[i] = 'a', [i + 1] = 'b', [i + 2] = 'c'}; "
++        + "table.move(t, i, i + 1, i + 1); return t[i], t[i + 1], t[i + 2]",
++        ["a", "a", "b"]],
++    ["table.unpack reads a short range ending at the maximum integer",
++        "local i = 9223372036854775807; local t = {[i - 1] = 'first', [i] = 'last'}; "
++        + "return table.unpack(t, i - 1, i)", ["first", "last"]],
++    ["os.date accepts a UTC timestamp above the 32-bit range",
++        "local date = os.date('!*t', 2147483648); "
++        + "return date.year, date.month, date.day, date.hour, date.min, date.sec",
++        [2038n, 1n, 19n, 3n, 14n, 8n]]
++])("[64-bit Lua libraries] %s", (_, source, expected) => {
++    checkLua(source, expected);
++});
++
++test("64-bit table.unpack reads explicit wide bounds without requiring a representable length", () => {
++    // In Lua 5.3, the length supplies the upper bound only when that bound is omitted.
++    checkLua([
++        "local first = 9007199254740993",
++        "local records = setmetatable({[first] = 'open', [first + 1] = 'closed'}, {",
++        "    __len = function() return 0x1p63 end",
++        "})",
++        "return table.unpack(records, first, first + 1)"
++    ].join("\n"), ["open", "closed"]);
++});
++
++test.each([
++    ["packs a negative native Lua integer as eight big-endian bytes",
++        "return string.pack('>j', -0x0123456789abcdef)", "fedcba9876543211"],
++    ["packs an unsigned four-byte value above the 32-bit signed range",
++        "return string.pack('>I4', 4294967295)", "ffffffff"]
++])("[64-bit Lua string.pack] %s", (_, source, expectedHex) => {
++    inFengari(({ assert, lua, L, run }, { source, expectedHex }) => {
++        run(source);
++        assert.equal(lua.lua_type(L, -1), lua.LUA_TSTRING);
++        assert.deepEqual(Buffer.from(lua.lua_tolstring(L, -1)), Buffer.from(expectedHex, "hex"));
++    }, { source, expectedHex });
++});
++
++test("64-bit Lua string.unpack reads an exact little-endian ID at a byte offset", () => {
++    inFengari(({ lua, L, load, call, assertResults }) => {
++        load("return string.unpack('<i8', ..., 2)");
++        const bytes = Buffer.from("ff0100000000002000", "hex");
++        lua.lua_pushlstring(L, bytes, bytes.length);
++        call(1);
++        assertResults([9007199254740993n, 10n]);
++    });
++});
++
++test("64-bit Lua string.unpack checks sign extension of wider signed fields", () => {
++    inFengari(({ lua, L, load, call, assertResults }) => {
++        load([
++            "local signed, overflow = ...",
++            "local accepted, value = pcall(string.unpack, '>i16', signed)",
++            "local rejected = not pcall(string.unpack, '>i16', overflow)",
++            "return accepted, value, rejected"
++        ].join("\n"));
++        for (const hex of ["ffffffffffffffff8000000000000000", "00000000000000008000000000000000"]) {
++            const bytes = Buffer.from(hex, "hex");
++            lua.lua_pushlstring(L, bytes, bytes.length);
++        }
++        call(2);
++        assertResults([true, -(2n ** 63n), true]);
++    });
++});
++
++test("64-bit JavaScript bigint input reaches Lua arithmetic exactly", () => {
++    inFengari(({ lua, L, load, call, assertResults }) => {
++        load("local id = ...; return id + 1");
++        lua.lua_pushinteger(L, 9007199254740993n);
++        call(1);
++        assertResults([9007199254740994n]);
++    });
++});
++
++test("64-bit unary bitwise NOT converts an integral double supplied by JavaScript", () => {
++    inFengari(({ lua, L, load, call, assertResults }) => {
++        load("local mask = ...; return ~mask");
++        lua.lua_pushnumber(L, 2 ** 53);
++        call(1);
++        assertResults([-9007199254740993n]);
++    });
++});
++
++test("64-bit JavaScript number inputs must be safe integers", () => {
++    inFengari(({ assert, lua, L }) => {
++        lua.lua_pushinteger(L, Number.MAX_SAFE_INTEGER);
++        assert.equal(lua.lua_tointeger(L, -1), 9007199254740991n);
++        assert.throws(() => lua.lua_pushinteger(L, Number.MAX_SAFE_INTEGER + 1));
++        assert.throws(() => lua.lua_pushinteger(L, 1.5));
++    });
++});
++
++test("64-bit JavaScript bigint inputs must fit the signed range", () => {
++    inFengari(({ assert, lua, L }, { min, max }) => {
++        lua.lua_pushinteger(L, min);
++        lua.lua_pushinteger(L, max);
++        assert.equal(lua.lua_tointeger(L, -2), min);
++        assert.equal(lua.lua_tointeger(L, -1), max);
++        assert.throws(() => lua.lua_pushinteger(L, min - 1n));
++        assert.throws(() => lua.lua_pushinteger(L, max + 1n));
++    }, { min: MIN, max: MAX });
++});
++
++test("64-bit lua_tointegerx distinguishes a successful zero from conversion failure", () => {
++    inFengari(({ assert, lua, L, run }) => {
++        run("return 0, 0.5");
++        assert.equal(lua.lua_tointegerx(L, 1), 0n);
++        assert.equal(lua.lua_tointegerx(L, 2), false);
++    });
++});
++
++test("64-bit JavaScript reads of the same Lua integer use the requested numeric type", () => {
++    inFengari(({ assert, lua, L, run }) => {
++        run("return 0x20000000000001");
++        assert.equal(lua.lua_tonumberx(L, -1), 2 ** 53);
++        assert.equal(lua.lua_tointegerx(L, -1), 9007199254740993n);
++    });
++});
++
++test("64-bit luaL_checkinteger converts a numeric string inside a JavaScript callback", () => {
++    inFengari(({ assert, lua, lauxlib, L, load, call }) => {
++        load("local receive = ...; receive('-9223372036854775808')");
++        let received;
++        lua.lua_pushjsfunction(L, (state) => {
++            received = lauxlib.luaL_checkinteger(state, 1);
++            return 0;
++        });
++        call(1);
++        assert.equal(received, -(2n ** 63n));
++    });
++});
++
++test("64-bit luaL_optinteger uses a wide fallback only for a missing argument", () => {
++    inFengari(({ assert, lauxlib, L, run }) => {
++        const fallback = -9007199254740993n;
++        run("return 9007199254740993");
++        assert.equal(lauxlib.luaL_optinteger(L, 1, fallback), 9007199254740993n);
++        assert.equal(lauxlib.luaL_optinteger(L, 2, fallback), fallback);
++    });
++});
++
++test("64-bit luaL_len reads a wide integer from a length metamethod", () => {
++    inFengari(({ assert, lauxlib, L, run }) => {
++        run("return setmetatable({}, {__len = function() return 9007199254740993 end})");
++        assert.equal(lauxlib.luaL_len(L, -1), 9007199254740993n);
++    });
++});
++
++test("64-bit require loads a JavaScript module that checks Lua's numeric sizes", () => {
++    inFengari(({ lua, lauxlib, L, to_luastring, run, assertResults }) => {
++        lua.lua_pushjsfunction(L, (state) => {
++            // Lua 5.3's lauxlib.h passes sizeof(lua_Integer) * 16 + sizeof(lua_Number).
++            lauxlib.luaL_checkversion_(state, lua.LUA_VERSION_NUM, 8 * 16 + 8);
++            lua.lua_pushliteral(state, "ready");
++            return 1;
++        });
++        lua.lua_setglobal(L, to_luastring("open_ids"));
++        run("package.preload.ids = open_ids; return require('ids')");
++        assertResults(["ready"]);
++    });
++});
++
++test("64-bit lua_seti passes an exact bigint index to __newindex", () => {
++    inFengari(({ assert, lua, L, to_luastring, run, readValue }) => {
++        run("return setmetatable({}, {__newindex = function(t, key, value) rawset(t, value, key) end})");
++        lua.lua_pushliteral(L, "assigned");
++        lua.lua_seti(L, 1, 9007199254740993n);
++        lua.lua_getfield(L, 1, to_luastring("assigned"));
++        assert.equal(readValue(-1), 9007199254740993n);
++    });
++});
++
++test("64-bit lua_geti passes exact numeric keys to __index as Lua integers", () => {
++    inFengari(({ assert, lua, L, run, readValue }) => {
++        run("return setmetatable({}, {__index = function(_, key) return key + 2 end})");
++        lua.lua_geti(L, 1, Number.MAX_SAFE_INTEGER);
++        assert.equal(readValue(-1), 9007199254740993n);
++        lua.lua_geti(L, 1, 9007199254740993n);
++        assert.equal(readValue(-1), 9007199254740995n);
++    });
++});
++
++test("64-bit lua_rawseti makes an exact bigint index visible to a Lua lookup", () => {
++    inFengari(({ lua, L, run, call, assertResults }) => {
++        run([
++            "local t = setmetatable({}, {__newindex = function() error('unexpected __newindex') end})",
++            "return function(values) return values[9007199254740993] end, t"
++        ].join("\n"));
++        lua.lua_pushliteral(L, "exact");
++        lua.lua_rawseti(L, 2, 9007199254740993n);
++        call(1);
++        assertResults(["exact"]);
++    });
++});
++
++test("64-bit lua_rawgeti distinguishes a stored bigint key from a missing neighbor", () => {
++    inFengari(({ assert, lua, L, run, readValue }) => {
++        run([
++            "local t = {[9007199254740993] = 'exact'}",
++            "return setmetatable(t, {__index = function() error('unexpected __index') end})"
++        ].join("\n"));
++        lua.lua_rawgeti(L, 1, 9007199254740993n);
++        assert.equal(readValue(-1), "exact");
++        lua.lua_rawgeti(L, 1, 9007199254740992n);
++        assert.equal(readValue(-1), null);
++    });
++});
++
++test("64-bit bytecode round trip preserves distinct mixed numeric keys for JavaScript iteration", () => {
++    inFengari(({ assert, lua, L, run, readValue }) => {
++        run([
++            "local function catalog()",
++            "    return {[9007199254740993] = 'exact', [9007199254740992.0] = 'neighbor'}",
++            "end",
++            "local restored = assert(load(string.dump(catalog), '=catalog', 'b'))",
++            "return restored()"
++        ].join("\n"));
++        const entries = [];
++        lua.lua_pushnil(L);
++        while (lua.lua_next(L, 1)) {
++            entries.push([readValue(-2), readValue(-1)]);
++            lua.lua_pop(L, 1);
++            assert.ok(entries.length <= 2, "the restored table has more than two entries");
++        }
++        assert.equal(entries.length, 2);
++        assert.deepEqual(new Map(entries), new Map([
++            [9007199254740993n, "exact"], [9007199254740992n, "neighbor"]
++        ]));
++    });
++});
++
++test("64-bit loading promotes signed integers from an existing Fengari chunk", () => {
++    // Dumped by the 32-bit Fengari baseline with debug data.
++    // The source is `return 0x80000000, 2147483647, 0.125`.
++    const legacyChunk = [
++        "G0x1YVMAGZMNChoKBAQEBAh4VgAAAAAAAAAod0ABEEBsZWdhY3ktaWRzLmx1YQAAAAAAAAAAAAED",
++        "BQAAAAEAAABBQAAAgYAAACYAAAImAIAAAwAAABMAAACAE////38DAAAAAAAAwD8BAAAAAQAAAAAA",
++        "BQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAAAAAAEAAAAFX0VOVg=="
++    ].join("");
++    inFengari(({ run, assertResults }, base64) => {
++        run(Buffer.from(base64, "base64"));
++        assertResults([-2147483648n, 2147483647n, 0.125]);
++    }, legacyChunk);
++});
++
++test("64-bit select in a legacy chunk uses the full index supplied by JavaScript", () => {
++    // Dumped by the 32-bit Fengari baseline from:
++    // return function(index, ...) return select(index, ...) end
++    const legacyChunk = [
++        "G0x1YVMAGZMNChoKBAQEBAh4VgAAAAAAAAAod0ABEj1zZWxlY3QtYXJndW1lbnRzAAAAAAAAAAAA",
++        "AQIDAAAALAAAACYAAAEmAIAAAAAAAAEAAAABAAEAAAAAAQAAAAEAAAABAQQGAAAARgBAAIAAAADt",
++        "AAAAZQAAAGYAAAAmAIAAAQAAABQHc2VsZWN0AQAAAAAAAAAAAAYAAAABAAAAAQAAAAEAAAABAAAA",
++        "AQAAAAEAAAABAAAABmluZGV4AAAAAAYAAAABAAAABV9FTlYDAAAAAQAAAAEAAAABAAAAAAAAAAEA",
++        "AAAFX0VOVg=="
++    ].join("");
++    inFengari(({ lua, L, run, call, assertResults }, base64) => {
++        run(Buffer.from(base64, "base64"));
++        lua.lua_pushinteger(L, 9007199254740993n);
++        lua.lua_pushliteral(L, "first");
++        lua.lua_pushliteral(L, "second");
++        call(3);
++        assertResults([]);
++    }, legacyChunk);
++});
++
++test("64-bit loading executes a stock Lua 5.3 layout with a long string in a nested function", () => {
++    // Stripped x86-64 chunk assembled from Lua 5.3.6's ldump.c and lopcodes.h.
++    // The outer chunk returns a function with two signed integers, a double,
++    // and a 300-byte string encoded with the extended size_t length field.
++    const stockChunk = [
++        "G0x1YVMAGZMNChoKBAgECAh4VgAAAAAAAAAAAAAAKHdAAQAAAAAAAAAAAAABAgMAAAAsAAAAJgAA",
++        "ASYAgAAAAAAAAQAAAAEAAQAAAAABAAAAAQAAAAAABAYAAAABAAAAQUAAAIGAAADBwAAAJgCAAiYA",
++        "gAAEAAAAEwEAAAAAACAAEwAAAAAAAACAAwAAAAAAAMA/FP8tAQAAAAAAAGFjY291bnQtaWQvYWNj",
++        "b3VudC1pZC9hY2NvdW50LWlkL2FjY291bnQtaWQvYWNjb3VudC1pZC9hY2NvdW50LWlkL2FjY291",
++        "bnQtaWQvYWNjb3VudC1pZC9hY2NvdW50LWlkL2FjY291bnQtaWQvYWNjb3VudC1pZC9hY2NvdW50",
++        "LWlkL2FjY291bnQtaWQvYWNjb3VudC1pZC9hY2NvdW50LWlkL2FjY291bnQtaWQvYWNjb3VudC1p",
++        "ZC9hY2NvdW50LWlkL2FjY291bnQtaWQvYWNjb3VudC1pZC9hY2NvdW50LWlkL2FjY291bnQtaWQv",
++        "YWNjb3VudC1pZC9hY2NvdW50LWlkL2FjY291bnQtaWQvYWNjb3VudC1pZC9hY2NvdW50LWlkL2Vu",
++        "ZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
++    ].join("");
++    inFengari(({ run, call, assertResults }, base64) => {
++        run(Buffer.from(base64, "base64"));
++        call();
++        assertResults([9007199254740993n, -(2n ** 63n), 0.125, "account-id/".repeat(27) + "end"]);
++    }, stockChunk);
++});

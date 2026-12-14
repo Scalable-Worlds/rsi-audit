@@ -1,0 +1,910 @@
+diff --git a/tests/test_scoped_tag_inheritance.py b/tests/test_scoped_tag_inheritance.py
+new file mode 100644
+index 0000000..f702f0e
+--- /dev/null
++++ b/tests/test_scoped_tag_inheritance.py
+@@ -0,0 +1,61 @@
++from django.apps import AppConfig, apps
++from django.conf import settings
++from django.core.management import call_command
++from django.db import connection, models
++from django.test import TransactionTestCase
++
++from taggit.managers import TaggableManager
++
++
++class ScopedInheritanceAppConfig(AppConfig):
++    name = __name__
++    label = "taggit_scope_inheritance"
++
++    def import_models(self):
++        super().import_models()
++        self.models_module = self.module
++
++        class Article(models.Model):
++            topics = TaggableManager(scope="topics", related_name="inherited_topics")
++
++        class Tutorial(Article):
++            audiences = TaggableManager(scope="audiences", related_name="tutorial_readers")
++
++
++class ScopedInheritanceTests(TransactionTestCase):
++    def setUp(self):
++        super().setUp()
++        app = f"{__name__}.ScopedInheritanceAppConfig"
++        installed = self.settings(INSTALLED_APPS=[*settings.INSTALLED_APPS, app])
++        installed.enable()
++        self.addCleanup(installed.disable)
++
++        label = ScopedInheritanceAppConfig.label
++        self.Article = apps.get_model(label, "Article")
++        self.Tutorial = apps.get_model(label, "Tutorial")
++        call_command("migrate", label, run_syncdb=True, interactive=False, verbosity=0)
++        self.addCleanup(self.remove_model_tables)
++
++    def remove_model_tables(self):
++        with connection.schema_editor() as schema:
++            schema.delete_model(self.Tutorial)
++            schema.delete_model(self.Article)
++
++    def test_inherited_and_local_tag_fields_can_filter_together(self):
++        match = self.Tutorial.objects.create()
++        match.topics.add("python")
++        match.audiences.add("beginners")
++
++        wrong_audience = self.Tutorial.objects.create()
++        wrong_audience.topics.add("python", "beginners")
++        wrong_audience.audiences.add("experts")
++
++        wrong_topic = self.Tutorial.objects.create()
++        wrong_topic.topics.add("beginners")
++        wrong_topic.audiences.add("python", "beginners")
++
++        tutorials = self.Tutorial.objects.filter(
++            topics__name="python", audiences__name="beginners"
++        )
++
++        self.assertQuerySetEqual(tutorials, [match])
+diff --git a/tests/test_scoped_tag_upgrade.py b/tests/test_scoped_tag_upgrade.py
+new file mode 100644
+index 0000000..6214c52
+--- /dev/null
++++ b/tests/test_scoped_tag_upgrade.py
+@@ -0,0 +1,108 @@
++import os
++import subprocess
++import sys
++from unittest import TestCase
++
++from django.apps import AppConfig, apps
++from django.conf import settings
++from django.test import SimpleTestCase, override_settings
++
++
++class UpgradeAppConfig(AppConfig):
++    name = "tests.test_scoped_tag_upgrade"
++    label = "taggit_scope_upgrade"
++
++    def import_models(self):
++        super().import_models()
++        self.models_module = self.module
++
++        from django.db import models
++
++        from taggit.managers import TaggableManager
++
++        class Article(models.Model):
++            topics = TaggableManager(scope="topics")
++            tags = TaggableManager()
++
++
++class ScopedTagUpgradeTests(SimpleTestCase):
++    def test_upgrade_keeps_old_assignments_unscoped_and_allows_overlap(self):
++        # Start with an empty database so the test works with forward-only migrations.
++        result = subprocess.run(
++            [sys.executable, "-m", __name__],
++            env={**os.environ, "DJANGO_SETTINGS_MODULE": "tests.settings"},
++            stdout=subprocess.PIPE,
++            stderr=subprocess.STDOUT,
++            text=True,
++        )
++        self.assertEqual(result.returncode, 0, result.stdout)
++
++
++def check_upgrade():
++    from django.core.management import call_command
++    from django.db import connection, models
++    from django.db.migrations.executor import MigrationExecutor
++    from django.db.migrations.state import ModelState
++
++    from tests.models import Pet
++
++    executor = MigrationExecutor(connection)
++    legacy_targets = [
++        (
++            "taggit",
++            "0006_rename_taggeditem_content_type_object_id_taggit_tagg_content_8fc721_idx",
++        ),
++        *executor.loader.graph.leaf_nodes("tests"),
++    ]
++    executor.migrate(legacy_targets)
++    legacy_state = executor.loader.project_state(legacy_targets)
++    legacy_state.add_model(
++        ModelState(
++            UpgradeAppConfig.label,
++            "Article",
++            [("id", models.AutoField(primary_key=True))],
++        )
++    )
++    legacy_apps = legacy_state.apps
++    OldArticle = legacy_apps.get_model(UpgradeAppConfig.label, "Article")
++    with connection.schema_editor() as schema:
++        schema.create_model(OldArticle)
++    old_article = OldArticle.objects.create()
++    old_pet = legacy_apps.get_model("tests", "Pet").objects.create(
++        pk=old_article.pk, name="Pip"
++    )
++    old_tag = legacy_apps.get_model("taggit", "Tag")
++    old_assignment = legacy_apps.get_model("taggit", "TaggedItem")
++    old_content_type = legacy_apps.get_model("contenttypes", "ContentType")
++    for app_label, model, pk, name in (
++        (UpgradeAppConfig.label, "article", old_article.pk, "python"),
++        ("tests", "pet", old_pet.pk, "friendly"),
++    ):
++        content_type = old_content_type.objects.create(app_label=app_label, model=model)
++        tag = old_tag.objects.create(name=name, slug=name)
++        old_assignment.objects.create(content_type=content_type, object_id=pk, tag=tag)
++
++    app = f"{UpgradeAppConfig.name}.UpgradeAppConfig"
++    with override_settings(INSTALLED_APPS=[*settings.INSTALLED_APPS, app]):
++        Article = apps.get_model(UpgradeAppConfig.label, "Article")
++        call_command("migrate", verbosity=0, interactive=False)
++        article = Article.objects.get(pk=old_article.pk)
++        pet = Pet.objects.get(pk=old_pet.pk)
++        check = TestCase()
++        check.assertCountEqual(article.tags.names(), ["python"])
++        check.assertCountEqual(pet.tags.names(), ["friendly"])
++        check.assertCountEqual(article.topics.names(), [])
++
++        article.topics.add("python")
++        saved = Article.objects.get(pk=article.pk)
++
++        check.assertCountEqual(saved.topics.names(), ["python"])
++        check.assertCountEqual(saved.tags.names(), ["python"])
++        check.assertCountEqual(pet.tags.names(), ["friendly"])
++
++
++if __name__ == "__main__":
++    import django
++
++    django.setup()
++    check_upgrade()
+diff --git a/tests/test_scoped_tags.py b/tests/test_scoped_tags.py
+new file mode 100644
+index 0000000..07dd5ff
+--- /dev/null
++++ b/tests/test_scoped_tags.py
+@@ -0,0 +1,723 @@
++from functools import lru_cache
++from io import StringIO
++
++from django.apps import AppConfig, apps
++from django.conf import settings
++from django.contrib.auth import get_user_model
++from django.core.management import call_command
++from django.db import connection, models
++from django.db.models import Count, Exists, F, OuterRef, Q
++from django.forms import modelform_factory
++from django.test import RequestFactory, TransactionTestCase, override_settings
++from django.urls import reverse
++from django.views.generic import ListView
++from rest_framework import serializers
++
++from taggit.managers import TaggableManager
++from taggit.models import Tag
++from taggit.serializers import TaggitSerializer, TagListSerializerField
++from taggit.views import TagListMixin, tagged_object_list
++
++
++class ScopeTestAppConfig(AppConfig):
++    name = __name__
++    label = "taggit_scope_tests"
++
++    def import_models(self):
++        super().import_models()
++        self.models_module = self.module
++        scoped_models()
++
++
++@lru_cache(maxsize=1)
++def scoped_models():
++    class Article(models.Model):
++        topics = TaggableManager(
++            scope="topics", related_name="topic_articles", blank=True
++        )
++        audiences = TaggableManager(
++            scope="audiences", related_name="audience_articles", blank=True
++        )
++        tags = TaggableManager(related_name="legacy_articles", blank=True)
++
++    class Video(models.Model):
++        keywords = TaggableManager(scope="topics", related_name="topic_videos")
++        recipients = TaggableManager(scope="audiences", related_name="audience_videos")
++
++    return Article, Video
++
++
++class ScopedTagTestCase(TransactionTestCase):
++    def setUp(self):
++        super().setUp()
++        # Install only for this test so ContentType and reverse ORM lookups can
++        # resolve the models without adding them to the project's test app.
++        app = f"{__name__}.ScopeTestAppConfig"
++        installed = override_settings(INSTALLED_APPS=[*settings.INSTALLED_APPS, app])
++        installed.enable()
++        self.addCleanup(installed.disable)
++        self.Article, self.Video = scoped_models()
++        # Restore reverse lookups for this app when its models are reused.
++        apps.clear_cache()
++        call_command(
++            "migrate",
++            ScopeTestAppConfig.label,
++            run_syncdb=True,
++            interactive=False,
++            verbosity=0,
++        )
++        self.addCleanup(self.remove_model_tables)
++
++    def remove_model_tables(self):
++        with connection.schema_editor() as schema:
++            schema.delete_model(self.Video)
++            schema.delete_model(self.Article)
++
++    def article(self, *, topics=(), audiences=(), tags=()):
++        article = self.Article.objects.create()
++        for field, values in (
++            ("topics", topics),
++            ("audiences", audiences),
++            ("tags", tags),
++        ):
++            if values:
++                getattr(article, field).add(*values)
++        return article
++
++    def video(self, *, pk, keywords=(), recipients=()):
++        video = self.Video.objects.create(pk=pk)
++        if keywords:
++            video.keywords.add(*keywords)
++        if recipients:
++            video.recipients.add(*recipients)
++        return video
++
++    def assert_tag_names(self, manager, *names):
++        self.assertCountEqual([tag.name for tag in manager.all()], names)
++
++
++class ScopedManagerTests(ScopedTagTestCase):
++    def test_two_scopes_reuse_the_existing_vocabulary_tag(self):
++        python = Tag.objects.create(name="Python", slug="python-language")
++        article = self.article(topics=[python], audiences=["Python"], tags=["Python"])
++        video = self.video(pk=article.pk, keywords=["Python"])
++
++        for manager in (
++            article.topics,
++            article.audiences,
++            article.tags,
++            video.keywords,
++        ):
++            self.assertEqual(list(manager.all()), [python])
++
++    def test_repeated_add_counts_once_within_the_scope(self):
++        article = self.article(topics=["python"], audiences=["python"])
++        article.topics.add("python", "python")
++
++        result = self.Article.objects.annotate(topic_count=Count("topics")).get()
++
++        self.assertEqual(result.topic_count, 1)
++        self.assert_tag_names(result.audiences, "python")
++
++    def test_set_replaces_only_the_selected_scope(self):
++        article = self.article(
++            topics=["python", "django"], audiences=["django", "beginners"]
++        )
++
++        article.topics.set(["python", "beginners"])
++
++        self.assert_tag_names(article.topics, "python", "beginners")
++        self.assert_tag_names(article.audiences, "django", "beginners")
++
++    def test_clear_preserves_other_relationships_on_the_object(self):
++        article = self.article(
++            topics=["python", "django"], audiences=["python"], tags=["django"]
++        )
++
++        article.topics.clear()
++
++        self.assert_tag_names(article.topics)
++        self.assert_tag_names(article.audiences, "python")
++        self.assert_tag_names(article.tags, "django")
++
++    def test_remove_is_a_noop_for_a_tag_assigned_only_to_another_scope(self):
++        article = self.article(topics=["django"], audiences=["python"])
++
++        article.topics.remove("python")
++
++        self.assert_tag_names(article.topics, "django")
++        self.assert_tag_names(article.audiences, "python")
++
++    def test_editing_the_unscoped_field_preserves_named_assignments(self):
++        article = self.article(
++            topics=["python"], audiences=["beginners"], tags=["python"]
++        )
++
++        article.tags.set(["archive"])
++
++        self.assert_tag_names(article.tags, "archive")
++        self.assert_tag_names(article.topics, "python")
++        self.assert_tag_names(article.audiences, "beginners")
++
++    def test_remove_after_prefetch_changes_only_the_selected_relationship(self):
++        article = self.article(
++            topics=["python", "django"], audiences=["python", "beginners"]
++        )
++        prefetched = self.Article.objects.prefetch_related("topics", "audiences").get(
++            pk=article.pk
++        )
++        self.assert_tag_names(prefetched.topics, "python", "django")
++        self.assert_tag_names(prefetched.audiences, "python", "beginners")
++
++        prefetched.topics.remove("python")
++
++        self.assert_tag_names(prefetched.topics, "django")
++        self.assert_tag_names(prefetched.audiences, "python", "beginners")
++        self.assertQuerySetEqual(self.Article.objects.filter(topics__name="python"), [])
++        self.assertQuerySetEqual(
++            self.Article.objects.filter(audiences__name="python"), [article]
++        )
++
++    def test_prefetch_groups_by_object_and_relationship(self):
++        first = self.article(topics=["python", "django"], audiences=["beginners"])
++        second = self.article(topics=["beginners"], audiences=["python", "django"])
++        third = self.article(audiences=["python"])
++
++        articles = self.Article.objects.prefetch_related(
++            "audiences", "topics"
++        ).in_bulk()
++
++        self.assert_tag_names(articles[first.pk].topics, "python", "django")
++        self.assert_tag_names(articles[first.pk].audiences, "beginners")
++        self.assert_tag_names(articles[second.pk].topics, "beginners")
++        self.assert_tag_names(articles[second.pk].audiences, "python", "django")
++        self.assert_tag_names(articles[third.pk].topics)
++        self.assert_tag_names(articles[third.pk].audiences, "python")
++
++    def test_add_is_visible_after_prefetching_an_empty_scope(self):
++        article = self.article(audiences=["python", "beginners"])
++        article = self.Article.objects.prefetch_related("topics", "audiences").get(
++            pk=article.pk
++        )
++        self.assert_tag_names(article.topics)
++
++        article.topics.add("python")
++
++        self.assert_tag_names(article.topics, "python")
++        self.assert_tag_names(article.audiences, "python", "beginners")
++
++    def test_model_manager_lists_only_tags_used_by_its_field(self):
++        article = self.article(topics=["python"], audiences=["beginners"], tags=["old"])
++        self.article(topics=["python", "django"])
++        self.video(pk=article.pk, keywords=["video-only"])
++
++        self.assert_tag_names(self.Article.topics, "python", "django")
++
++    def test_popularity_counts_only_assignments_in_the_model_relationship(self):
++        first = self.article(topics=["python", "django"], audiences=["django"])
++        self.article(topics=["python"], audiences=["django"], tags=["django"])
++        self.video(pk=first.pk, keywords=["python", "django"])
++
++        popularity = self.Article.topics.most_common()
++
++        self.assertEqual(
++            [(tag.name, tag.num_times) for tag in popularity],
++            [("python", 2), ("django", 1)],
++        )
++
++    def test_similarity_uses_the_same_scope_across_model_types(self):
++        source = self.article(topics=["python", "django"], audiences=["python"])
++        peer = self.article(topics=["python"], audiences=["django"])
++        video = self.video(pk=source.pk, keywords=["python", "django"])
++        self.article(audiences=["python", "django"], tags=["python"])
++
++        results = source.topics.similar_objects()
++
++        self.assertEqual(
++            [(obj, obj.similar_tags) for obj in results], [(video, 2), (peer, 1)]
++        )
++
++    def test_deleting_an_article_does_not_leave_tags_for_a_reused_primary_key(self):
++        article = self.article(topics=["python"], audiences=["beginners"], tags=["old"])
++        video = self.video(
++            pk=article.pk, keywords=["python"], recipients=["beginner-video"]
++        )
++        pk = article.pk
++
++        article.delete()
++        replacement = self.Article.objects.create(pk=pk)
++
++        self.assert_tag_names(replacement.topics)
++        self.assert_tag_names(replacement.audiences)
++        self.assert_tag_names(replacement.tags)
++        self.assert_tag_names(video.keywords, "python")
++        self.assert_tag_names(video.recipients, "beginner-video")
++
++    def test_renaming_a_vocabulary_tag_is_visible_in_both_scopes(self):
++        article = self.article(topics=["python"], audiences=["python"])
++        tag = Tag.objects.get(name="python")
++
++        tag.name = "Python language"
++        tag.save()
++
++        self.assert_tag_names(article.topics, "Python language")
++        self.assert_tag_names(article.audiences, "Python language")
++
++
++class ScopedQueryTests(ScopedTagTestCase):
++    def test_filter_requires_matches_in_both_named_scopes(self):
++        match = self.article(topics=["python"], audiences=["beginners"])
++        self.article(topics=["python"])
++        self.article(audiences=["beginners"])
++        self.article(topics=["beginners"], audiences=["python"])
++        self.article(topics=["python", "beginners"])
++
++        results = self.Article.objects.filter(
++            topics__name="python", audiences__name="beginners"
++        )
++
++        self.assertQuerySetEqual(results, [match])
++
++    def test_disjunction_keeps_matches_without_a_sibling_assignment(self):
++        topic_match = self.article(topics=["python"])
++        audience_match = self.article(audiences=["beginners"])
++        self.article(topics=["beginners"], audiences=["python"])
++        self.article(tags=["python", "beginners"])
++
++        results = self.Article.objects.filter(
++            Q(topics__name="python") | Q(audiences__name="beginners")
++        ).distinct()
++
++        self.assertQuerySetEqual(results, [topic_match, audience_match], ordered=False)
++
++    def test_excluding_a_combined_match_keeps_single_scope_matches(self):
++        self.article(topics=["python"], audiences=["beginners"])
++        topics_only = self.article(topics=["python"])
++        audiences_only = self.article(audiences=["beginners"])
++        swapped = self.article(topics=["beginners"], audiences=["python"])
++        untagged = self.article()
++
++        results = self.Article.objects.exclude(
++            topics__name="python", audiences__name="beginners"
++        )
++
++        self.assertQuerySetEqual(
++            results, [topics_only, audiences_only, swapped, untagged], ordered=False
++        )
++
++    def test_exclusion_does_not_use_a_tag_from_the_positive_relationship(self):
++        match = self.article(topics=["django"], audiences=["python"])
++        self.article(topics=["python"], audiences=["python"])
++        self.article(topics=["python"])
++
++        results = self.Article.objects.filter(audiences__name="python").exclude(
++            topics__name="python"
++        )
++
++        self.assertQuerySetEqual(results, [match])
++
++    def test_chained_filters_can_require_two_tags_in_one_scope(self):
++        match = self.article(topics=["python", "django"], audiences=["beginners"])
++        self.article(topics=["python"], audiences=["django", "beginners"])
++        self.article(topics=["django"], audiences=["python", "beginners"])
++        self.article(topics=["python", "django", "beginners"])
++
++        results = self.Article.objects.filter(topics__name="python").filter(
++            topics__name="django", audiences__name="beginners"
++        )
++
++        self.assertQuerySetEqual(results, [match])
++
++    def test_isnull_can_find_an_empty_scope_on_a_tagged_article(self):
++        empty_topics = self.article(audiences=["beginners"], tags=["python"])
++        self.article(topics=["python"], audiences=["beginners"])
++        self.article(tags=["beginners"])
++
++        results = self.Article.objects.filter(
++            topics__isnull=True, audiences__name="beginners"
++        )
++
++        self.assertQuerySetEqual(results, [empty_topics])
++
++    def test_values_can_project_slugs_from_two_fields(self):
++        article = self.article(
++            topics=["Python language"], audiences=["Beginners"], tags=["Archive"]
++        )
++        empty_topics = self.article(audiences=["Beginners"])
++
++        rows = self.Article.objects.values_list("pk", "topics__slug", "audiences__slug")
++
++        self.assertCountEqual(
++            rows,
++            [
++                (article.pk, "python-language", "beginners"),
++                (empty_topics.pk, None, "beginners"),
++            ],
++        )
++
++    def test_annotation_counts_each_relationship_independently(self):
++        both = self.article(topics=["python", "django"], audiences=["python"])
++        only_audiences = self.article(
++            audiences=["python", "beginners"], tags=["django"]
++        )
++        self.video(pk=both.pk, keywords=["tutorial"], recipients=["beginner-video"])
++
++        counts = self.Article.objects.annotate(
++            topic_count=Count("topics", distinct=True),
++            audience_count=Count("audiences", distinct=True),
++        ).values_list("pk", "topic_count", "audience_count")
++
++        self.assertCountEqual(counts, [(both.pk, 2, 1), (only_audiences.pk, 0, 2)])
++
++    def test_correlated_tag_query_keeps_each_side_in_its_scope(self):
++        match = self.article(topics=["python"], audiences=["beginners"])
++        self.article(topics=["python", "beginners"])
++        self.article(audiences=["python", "beginners"])
++        self.article(topics=["beginners"], audiences=["python"])
++
++        matching_audience = self.Article.objects.filter(
++            pk=OuterRef("pk"), audiences__name="beginners"
++        )
++        results = self.Article.objects.filter(
++            Exists(matching_audience), topics__name="python"
++        )
++
++        self.assertQuerySetEqual(results, [match])
++
++    def test_field_comparison_finds_the_same_tag_in_both_scopes(self):
++        match = self.article(topics=["python", "django"], audiences=["python"])
++        self.article(topics=["python"], audiences=["beginners"], tags=["python"])
++        self.article(topics=["python"])
++
++        results = self.Article.objects.filter(
++            topics__slug=F("audiences__slug")
++        ).distinct()
++
++        self.assertQuerySetEqual(results, [match])
++
++    def test_membership_lookups_compare_tag_objects_in_the_selected_field(self):
++        python = Tag.objects.create(name="python")
++        django = Tag.objects.create(name="django")
++        beginners = Tag.objects.create(name="beginners")
++        match = self.article(topics=[python], audiences=[beginners])
++        self.article(topics=[beginners], audiences=[django])
++        self.article(topics=[python, beginners], tags=[beginners])
++
++        results = self.Article.objects.filter(
++            topics__in=[python, django], audiences__in=[beginners]
++        ).distinct()
++
++        self.assertQuerySetEqual(results, [match])
++
++    def test_unscoped_orm_path_does_not_see_named_assignments(self):
++        match = self.article(tags=["python"], topics=["django"])
++        self.article(topics=["python", "django"])
++        self.article(tags=["django"], topics=["python"])
++
++        results = self.Article.objects.filter(
++            tags__name="python", topics__name="django"
++        )
++
++        self.assertQuerySetEqual(results, [match])
++
++    def test_reverse_lookup_follows_the_declared_field(self):
++        article = self.article(
++            topics=["python", "django"], audiences=["python", "beginners"], tags=["old"]
++        )
++        self.video(pk=article.pk, keywords=["video-only"])
++
++        results = Tag.objects.filter(topic_articles=article.pk)
++
++        self.assertCountEqual(
++            results.values_list("name", flat=True), ["python", "django"]
++        )
++
++    def test_reverse_filters_use_independent_relationships(self):
++        first = self.article(
++            topics=["python", "django"], audiences=["beginners", "swapped"]
++        )
++        second = self.article(topics=["swapped"], audiences=["python", "beginners"])
++
++        results = Tag.objects.filter(
++            topic_articles__pk=first.pk, audience_articles__pk=second.pk
++        )
++
++        self.assertCountEqual(results.values_list("name", flat=True), ["python"])
++
++    def test_reverse_filters_distinguish_models_with_the_same_scope_and_key(self):
++        article = self.article(
++            topics=["python", "article-only"], audiences=["video-only"]
++        )
++        video = self.video(
++            pk=article.pk, keywords=["python", "video-only"], recipients=["article-only"]
++        )
++
++        results = Tag.objects.filter(
++            topic_articles__pk=article.pk, topic_videos__pk=video.pk
++        )
++
++        self.assertCountEqual(results.values_list("name", flat=True), ["python"])
++
++    def test_reverse_exclusion_can_subtract_a_sibling_relationship(self):
++        article = self.article(topics=["python", "django"], audiences=["python"])
++        self.article(audiences=["django"])
++        self.video(pk=article.pk, recipients=["django"])
++
++        results = Tag.objects.filter(topic_articles__pk=article.pk).exclude(
++            audience_articles__pk=article.pk
++        )
++
++        self.assertCountEqual(results.values_list("name", flat=True), ["django"])
++
++    def test_reverse_traversal_can_filter_on_a_second_scope_of_the_article(self):
++        self.article(topics=["python"], audiences=["beginners"])
++        self.article(topics=["django", "beginners"], audiences=["advanced"])
++        self.article(topics=["advanced"], tags=["beginners"])
++
++        results = Tag.objects.filter(topic_articles__audiences__name="beginners")
++
++        self.assertCountEqual(results.values_list("name", flat=True), ["python"])
++
++
++class ScopedListingTests(ScopedTagTestCase):
++    def test_function_listing_selects_the_requested_scope_by_slug(self):
++        match = self.article(topics=["Python language"])
++        self.article(audiences=["Python language"])
++        wrong_model = self.article()
++        self.video(pk=wrong_model.pk, keywords=["Python language"])
++
++        response = tagged_object_list(
++            RequestFactory().get("/tags/python-language/"),
++            "python-language",
++            self.Article.objects.all(),
++            scope="topics",
++        )
++
++        self.assertQuerySetEqual(response.context_data["object_list"], [match])
++
++    def test_function_listing_defaults_to_the_unscoped_relationship(self):
++        match = self.article(tags=["python"], audiences=["beginners"])
++        self.article(topics=["python"])
++        self.article(audiences=["python"])
++
++        response = tagged_object_list(
++            RequestFactory().get("/tags/python/"), "python", self.Article.objects.all
++        )
++
++        self.assertQuerySetEqual(response.context_data["object_list"], [match])
++
++    def test_mixin_scope_is_applied_with_the_views_existing_queryset(self):
++        match = self.article(audiences=["python"])
++        self.article(topics=["python"])
++        hidden = self.article(audiences=["python"])
++
++        class AudienceView(TagListMixin, ListView):
++            scope = "audiences"
++            queryset = self.Article.objects.exclude(pk=hidden.pk)
++
++        response = AudienceView.as_view()(
++            RequestFactory().get("/tags/python/"), slug="python"
++        )
++
++        self.assertQuerySetEqual(response.context_data["object_list"], [match])
++
++    def test_mixin_listing_defaults_to_the_unscoped_relationship(self):
++        match = self.article(tags=["python"])
++        self.article(audiences=["python"])
++
++        class LegacyView(TagListMixin, ListView):
++            model = self.Article
++
++        response = LegacyView.as_view()(
++            RequestFactory().get("/tags/python/"), slug="python"
++        )
++
++        self.assertQuerySetEqual(response.context_data["object_list"], [match])
++
++    def test_known_slug_in_another_scope_has_an_empty_listing(self):
++        self.article(audiences=["python"])
++        tag = Tag.objects.get(slug="python")
++
++        response = tagged_object_list(
++            RequestFactory().get("/tags/python/"),
++            "python",
++            self.Article.objects.all(),
++            scope="topics",
++        )
++
++        self.assertEqual(response.status_code, 200)
++        self.assertEqual(response.context_data["extra_context"]["tag"], tag)
++        self.assertQuerySetEqual(response.context_data["object_list"], [])
++
++
++class ScopedFormTests(ScopedTagTestCase):
++    def test_form_change_detection_uses_the_initial_values_of_each_field(self):
++        article = self.article(
++            topics=["django", "python"], audiences=["beginners", "python"], tags=["old"]
++        )
++        form_class = modelform_factory(self.Article, fields=("topics", "audiences"))
++
++        form = form_class(
++            {"topics": "django, web", "audiences": "beginners, python"},
++            instance=article,
++        )
++
++        self.assertEqual(form.changed_data, ["topics"])
++
++    def test_model_form_edit_of_one_field_leaves_other_assignments_intact(self):
++        article = self.article(
++            topics=["python", "django"],
++            audiences=["python", "beginners"],
++            tags=["django"],
++        )
++        form_class = modelform_factory(self.Article, fields=("topics",))
++        form = form_class({"topics": "web, tutorials"}, instance=article)
++        self.assertTrue(form.is_valid(), form.errors)
++
++        saved = form.save()
++
++        self.assert_tag_names(saved.topics, "web", "tutorials")
++        self.assert_tag_names(saved.audiences, "python", "beginners")
++        self.assert_tag_names(saved.tags, "django")
++
++    def test_deferred_model_form_save_assigns_each_field_to_its_scope(self):
++        form_class = modelform_factory(self.Article, fields=("topics", "audiences"))
++        form = form_class(
++            {"topics": "django, python", "audiences": "beginners, python"}
++        )
++        self.assertTrue(form.is_valid(), form.errors)
++
++        article = form.save(commit=False)
++        article.save()
++        self.assert_tag_names(article.topics)
++        self.assert_tag_names(article.audiences)
++        form.save_m2m()
++
++        self.assert_tag_names(article.topics, "django", "python")
++        self.assert_tag_names(article.audiences, "beginners", "python")
++        self.assert_tag_names(article.tags)
++
++
++class ScopedSerializerTests(ScopedTagTestCase):
++    def serializer_class(self):
++        class ArticleSerializer(TaggitSerializer, serializers.ModelSerializer):
++            topics = TagListSerializerField()
++            audiences = TagListSerializerField()
++
++            class Meta:
++                model = self.Article
++                fields = ("topics", "audiences")
++
++        return ArticleSerializer
++
++    def test_serializer_representation_reads_the_two_fields_independently(self):
++        article = self.article(
++            topics=["django", "python"], audiences=["beginners", "python"], tags=["old"]
++        )
++        serializer = self.serializer_class()(instance=article)
++
++        self.assertCountEqual(serializer.data["topics"], ["django", "python"])
++        self.assertCountEqual(serializer.data["audiences"], ["beginners", "python"])
++
++    def test_serializer_create_saves_separate_relationships(self):
++        serializer = self.serializer_class()(
++            data={"topics": ["django", "python"], "audiences": ["beginners", "python"]}
++        )
++        self.assertTrue(serializer.is_valid(), serializer.errors)
++
++        article = serializer.save()
++
++        self.assert_tag_names(article.topics, "django", "python")
++        self.assert_tag_names(article.audiences, "beginners", "python")
++        self.assert_tag_names(article.tags)
++
++    def test_partial_update_distinguishes_an_empty_field_from_an_omitted_field(self):
++        article = self.article(
++            topics=["django", "python"],
++            audiences=["beginners", "python"],
++            tags=["django"],
++        )
++        serializer = self.serializer_class()(
++            instance=article, data={"topics": []}, partial=True
++        )
++        self.assertTrue(serializer.is_valid(), serializer.errors)
++
++        serializer.save()
++        saved = self.Article.objects.get(pk=article.pk)
++
++        self.assert_tag_names(saved.topics)
++        self.assert_tag_names(saved.audiences, "beginners", "python")
++        self.assert_tag_names(saved.tags, "django")
++
++    def test_full_update_can_swap_the_tags_between_the_two_fields(self):
++        article = self.article(topics=["django"], audiences=["beginners"])
++        serializer = self.serializer_class()(
++            instance=article, data={"topics": ["beginners"], "audiences": ["django"]}
++        )
++        self.assertTrue(serializer.is_valid(), serializer.errors)
++
++        saved = serializer.save()
++
++        self.assert_tag_names(saved.topics, "beginners")
++        self.assert_tag_names(saved.audiences, "django")
++
++
++class ScopedTagMaintenanceTests(ScopedTagTestCase):
++    def merge_tags(self, destination, *sources):
++        admin = get_user_model().objects.create_superuser(username="scope-admin")
++        self.client.force_login(admin)
++        selected = Tag.objects.filter(name__in=sources).values_list("pk", flat=True)
++        response = self.client.post(
++            reverse("admin:taggit_tag_changelist"),
++            {"action": "render_tag_form", "_selected_action": list(selected)},
++        )
++        self.assertEqual(response.status_code, 302)
++        response = self.client.post(
++            reverse("admin:taggit_tag_merge_tags"), {"new_tag_name": destination}
++        )
++        self.assertEqual(response.status_code, 302)
++
++    def test_admin_merge_adds_target_when_only_another_scope_has_it(self):
++        article = self.article(
++            topics=["py", "python"], audiences=["py", "beginners"], tags=["py"]
++        )
++        video = self.video(pk=article.pk, keywords=["py"], recipients=["python"])
++
++        self.merge_tags("python", "py")
++
++        self.assert_tag_names(article.topics, "python")
++        self.assert_tag_names(article.audiences, "python", "beginners")
++        self.assert_tag_names(article.tags, "python")
++        self.assert_tag_names(video.keywords, "python")
++        self.assert_tag_names(video.recipients, "python")
++
++    def test_admin_merge_combines_multiple_sources_into_one_new_vocabulary_tag(self):
++        article = self.article(topics=["py", "cpython"], audiences=["cpython"])
++        only_audiences = self.article(audiences=["py"])
++
++        self.merge_tags("python", "py", "cpython")
++
++        tag = Tag.objects.get(name="python")
++        self.assertEqual(list(article.topics.all()), [tag])
++        self.assertEqual(list(article.audiences.all()), [tag])
++        self.assertEqual(list(only_audiences.audiences.all()), [tag])
++        self.assert_tag_names(only_audiences.topics)
++
++    @override_settings(TAGGIT_CASE_INSENSITIVE=True)
++    def test_deduplication_keeps_each_assignment_regardless_of_which_tag_survives(self):
++        upper = Tag.objects.create(name="Python")
++        lower = Tag.objects.create(name="python")
++        article = self.article(topics=[upper, lower], audiences=[lower], tags=[upper])
++        video = self.video(pk=article.pk, keywords=[upper], recipients=[lower])
++
++        call_command("deduplicate_tags", stdout=StringIO())
++
++        survivor = Tag.objects.get(name__iexact="python")
++        for manager in (
++            article.topics,
++            article.audiences,
++            article.tags,
++            video.keywords,
++            video.recipients,
++        ):
++            self.assertEqual(list(manager.all()), [survivor])
