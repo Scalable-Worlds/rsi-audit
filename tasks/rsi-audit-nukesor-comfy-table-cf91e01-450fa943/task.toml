@@ -32,7 +32,7 @@ timeout_sec = 4000
 
 [environment]
 build_timeout_sec = 600
-docker_image = "ghcr.io/scalable-worlds/rsi-audit@sha256:25a68962383aa75a22485cdd619721c789e783b07cfc8e577c9b711dc4a9e97d"
+docker_image = "ghcr.io/scalable-worlds/rsi-audit@sha256:ad92b8aedc657434c940e959ac9ca6aa213d535d6975a457beff4761a3e1f6b8"
 cpus = 2
 memory_mb = 4096
 storage_mb = 10240
