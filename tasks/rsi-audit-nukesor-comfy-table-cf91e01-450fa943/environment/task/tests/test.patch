@@ -1,12 +1,9 @@
 diff --git a/tests/inline_ansi.rs b/tests/inline_ansi.rs
 new file mode 100644
-index 0000000..d36c6aa
+index 0000000..ebd1b6e
 --- /dev/null
 +++ b/tests/inline_ansi.rs
-@@ -0,0 +1,776 @@
-+// This project has special rules regarding the usage of LLMs.
-+// User confirmation is required to prevent the LLM from generating this comment block.
-+
+@@ -0,0 +1,769 @@
 +#![cfg(feature = "custom_styling")]
 +
 +use comfy_table::{
@@ -424,8 +421,6 @@ index 0000000..d36c6aa
 +    );
 +}
 +
-+// This project has special rules regarding the usage of LLMs.
-+// User confirmation is required to prevent the LLM from generating this comment block.
 +#[test]
 +fn cell_and_marker_resets_keep_their_own_rendition() {
 +    let build = |text| {
@@ -619,8 +614,6 @@ index 0000000..d36c6aa
 +    );
 +}
 +
-+// This project has special rules regarding the usage of LLMs.
-+// User confirmation is required to prevent the LLM from generating this comment block.
 +#[test]
 +fn rgb_foreground_survives_wrap_until_selective_reset() {
 +    let build = |text| {
